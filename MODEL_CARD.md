@@ -19,6 +19,8 @@ tags:
 
 # Fovea-3B-v0.2
 
+![Fovea-3B-v0.2 Benchmark Overview](docs/assets/fovea_benchmark_card.png)
+
 **Fovea-3B-v0.2** is a single-pass, zero-output-token **Attention / Context-Compiler Model** designed to sit in front of frontier coding and reasoning LLMs. Given a task/intent and a long document or tool output (source code, unified diffs, logs, Markdown specs, structured dumps), it runs one forward pass over the full window and outputs:
 
 1. **Per-line calibrated relevance logits** for structural outlining, section folding, and window selection.
@@ -48,6 +50,8 @@ tags:
 
 Evaluated with `scripts/eval_longbench_v2.py` using a fixed downstream reader (`DeepSeek V4.1 Flash`, temperature 0) across all 5 domains (`Code Repo`, `Structured Data`, `Single-Doc QA`, `Multi-Doc QA`, `Long Dialogue`):
 
+![THUDM/LongBench-v2 Accuracy vs. Compression Frontier](docs/assets/longbench_v2_frontier.png)
+
 | Method | Overall Acc | Non-Dialogue Acc | Code Repo (`n=8`) | Structured Data (`n=5`) | Single-Doc (`n=10`) | Multi-Doc (`n=10`) | Dialogue (`n=7`) | Mean Compression |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **RAW (No Compression)** | `67.5%` | `63.6%` | `87.5%` | `60.0%` | `30.0%` | `80.0%` | `85.7%` | `1.00×` |
@@ -68,6 +72,12 @@ Evaluated with `scripts/eval_ruler_stress.py` (`Fovea-3B-v0.2-NF4-Packed`, `L22`
 | **NIAH-MK3** (1 target UUID among 40+ UUID distractors) | `100.0%` | **`100.0%`** / `100.0%` | — |
 | **NIAH-MV** (4 distinct values scattered across 32K–64K) | `100.0%` | **`100.0%`** / `100.0%` | — |
 | **VT-4hop** (4-hop variable chain across 8K window boundaries) | `0.0%` | `0.0%` / `28.1%` *(window-bound)* | **`50.0%`** / **`75.0%`** *(3.75 avg hops)* |
+
+### 3. End-to-End Coding Agent A/B Case Study (Dual Harnesses, `52/52` Blind Gold Parity)
+
+![Turn-by-Turn Coding Agent Context Window Trajectory](docs/assets/agent_context_trajectory.png)
+
+Across two independent coding-agent harnesses (**Pi `1.10` + `DeepSeek V4.1 Flash`** and **Antigravity + `Gemini Neon (XHigh)`**) solving 7 concurrent bugs on a 165K-LoC production Flutter/Dart repository (graded against 52 blind gold behavioral tests), transparent Fovea shaping preserved `52/52` parity while cutting tool output by `-48.0% / -48.7%`, cache-normalized uncached input by `-38.8% / -38.8%`, assistant output tokens by `-16.1% / -19.5%`, wall clock by `-4.9% / -15.6%`, Pi API cost by `-27.5%`, and eliminating Antigravity's mid-session 512K forced context compaction (`1 → 0`). Full methodology and fairness footnotes are in the [GitHub repository README](https://github.com/Lopution/Fovea#part-b--end-to-end-coding-agent-ab-case-study-closed-production-repo).
 
 ## Checkpoint Variants & Hardware Footprints
 

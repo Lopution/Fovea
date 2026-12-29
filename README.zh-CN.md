@@ -10,6 +10,8 @@ Fovea 是一套本地化、单次前向的 **注意力 / 上下文编译器模�
 - **全硬件 / 全系统开箱即用**：Linux NVIDIA Turing/Ampere/Ada/Hopper/Blackwell（`SM >= 7.5`）自动走 **Triton W4A8**（无需 `bitsandbytes`）；**Windows、macOS Apple Silicon (MPS)、AMD ROCm、Intel XPU 与 CPU** 自动无感回退到 **零依赖纯 PyTorch NF4** 或标准 **HuggingFace BF16/FP16**。
 - **面向 Agent 的安全优先裁剪**：将 `Fovea-3B` 行级相关性打分 + 三态风险路由（`SAFE_FOLD` / `FOCUS_MAP` / `ABSTAIN`）与源码结构大纲（`outline`）、保留全部标题的 Markdown 折叠（`docs`）、0 ms 确定性测试日志规则（`tests`）、无损数据转储压紧（`dump`）、跨轮 `↺` 去重及 **折行区间 100% 原样回读豁免** 深度融合。
 
+![Fovea-3B-v0.2 基准性能总览](docs/assets/fovea_benchmark_card.png)
+
 ---
 
 ## 快速开始
@@ -84,6 +86,8 @@ Fovea 不会粗暴截断工具输出，而是按输出类型分流处理：
 
 #### 1. `THUDM/LongBench-v2`（分层抽样 `n=40`，40K–310K 字符，0-shot MCQ）
 
+![THUDM/LongBench-v2 准确率与压缩率前沿及五领域分解](docs/assets/longbench_v2_frontier.png)
+
 复现脚本：[`scripts/eval_longbench_v2.py`](scripts/eval_longbench_v2.py)（固定下游模型：`DeepSeek V4.1 Flash`，`temperature=0`）：
 
 | 方法 | 总准确率 | 非对话准确率 | 代码仓库 (`n=8`) | 长结构化数据 (`n=5`) | 单文档问答 (`n=10`) | 多文档问答 (`n=10`) | 长对话历史 (`n=7`) | 平均压缩率 |
@@ -113,6 +117,8 @@ Fovea 不会粗暴截断工具输出，而是按输出类型分流处理：
 ### B. 端到端 Coding Agent 真实工程 A/B 案例研究（闭源生产仓库）
 
 > **评测说明**：在一个约 165K 行代码的真实 Flutter/Dart 生产仓库上并发排查并修复 7 个真实缺陷（缓存失效链路、防抖与 worker 异常兜底、原子落盘保护、远端同步镜像、异常收口、瀑布流深滑回顶重建卡顿、120Hz 毛玻璃图集节流），最终由 **52 条盲测金标行为测试** + 仓库架构不变量 + 静态分析验收。双组使用完全一致的初始快照与 Prompt，唯一变量为是否开启透明 Fovea 裁剪。
+
+![双平台 Coding Agent 逐轮上下文轨迹对比](docs/assets/agent_context_trajectory.png)
 
 #### 平台 1：Pi `1.10` + `DeepSeek V4.1 Flash`（`--thinking max`）
 

@@ -10,6 +10,8 @@ Fovea is a local, single-pass **Attention / Context-Compiler Model (`Fovea-3B-v0
 - **Runs anywhere**: auto-selects **Triton W4A8** on NVIDIA Turing/Ampere/Ada/Hopper/Blackwell (`SM >= 7.5`, zero `bitsandbytes`), and falls back seamlessly to **zero-dependency pure-PyTorch NF4** or standard **HuggingFace BF16/FP16** on **Windows, macOS Apple Silicon (MPS), AMD ROCm, Intel XPU, and CPU**.
 - **Safety-first shaping for agents**: combines `Fovea-3B` line-level relevance + three-way risk routing (`SAFE_FOLD` / `FOCUS_MAP` / `ABSTAIN`) with structural source outlining, heading-preserving Markdown folding, 0 ms deterministic test-log shaping, lossless dump compaction, cross-turn `↺` dedup, and **100% verbatim fold-recovery** when an agent expands any `… [lines A-B]` span.
 
+![Fovea-3B-v0.2 Benchmark Overview](docs/assets/fovea_benchmark_card.png)
+
 ---
 
 ## Quick Start
@@ -86,6 +88,8 @@ We separate **100% reproducible public benchmarks** (scripts included in `script
 
 Reproduce with [`scripts/eval_longbench_v2.py`](scripts/eval_longbench_v2.py) (fixed reader: `DeepSeek V4.1 Flash`, temperature 0):
 
+![THUDM/LongBench-v2 Accuracy vs. Compression Frontier](docs/assets/longbench_v2_frontier.png)
+
 | Method | Overall | Non-Dialogue | Code Repo (`n=8`) | Structured Data (`n=5`) | Single-Doc (`n=10`) | Multi-Doc (`n=10`) | Dialogue (`n=7`) | Mean Compression |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **RAW (Uncompressed)** | `67.5%` | `63.6%` | `87.5%` | `60.0%` | `30.0%` | `80.0%` | `85.7%` | `1.00×` |
@@ -113,6 +117,8 @@ Reproduce with [`scripts/eval_ruler_stress.py`](scripts/eval_ruler_stress.py) (`
 ### Part B — End-to-End Coding Agent A/B Case Study (Closed Production Repo)
 
 > **Methodology note**: Evaluated on an internal production Flutter/Dart codebase (~165K LoC) with 7 concurrent real bugs (state invalidation, debounce/worker fallback, atomic disk writes, remote-sync mirroring, exception handling, masonry-grid scroll-to-top performance, and 120Hz blur-atlas throttling), graded against **52 blind gold behavioral tests** + repo invariants + static analysis. Both arms received identical prompts and baselines; the sole variable was whether transparent Fovea shaping was enabled.
+
+![Turn-by-Turn Coding Agent Context Window Trajectory](docs/assets/agent_context_trajectory.png)
 
 #### Harness 1: Pi `1.10` + `DeepSeek V4.1 Flash` (`--thinking max`)
 
