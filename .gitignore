@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+data/
+artifacts/
+checkpoints/
+export/
+*.pt
+*.safetensors
+*.npz
+*.onnx
+*.gguf
+.venv/
+dist/
+build/
+*.egg-info/
