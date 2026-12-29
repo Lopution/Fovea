@@ -6,6 +6,8 @@ import numpy as np
 import torch
 
 from fovea.nf4_engine import PackedNF4Linear, resolve_device, resolve_dtype
+from fovea.prompt import build_sandwich_windows, expand_long_lines
+from fovea.server import _count_intent_hits, resolve_shape_risk_mode
 from fovea.omp_shaper import (
     collapse_carriage_returns,
     compact_data_dump,
@@ -123,3 +125,78 @@ def test_omp_shaper_outline_docs_tests_dump() -> None:
     out_w = shape_window_calibrated(w_lines, w_probs, budget_chars=1200, seen_lines=set(range(10, 30)), number_lines=True)
     assert "ConnectionRefusedError" in out_w.shaped_text
     assert "↺ [" in out_w.shaped_text
+
+
+class _DummyTokenizer:
+    bos_token_id = 1
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [10 + (i % 97) for i in range(max(1, len(text) // 4))]
+
+
+def test_expand_long_lines_and_dynamic_query_budget() -> None:
+    # Fast path: short lines return (lines, None) without copying
+    short = ["alpha", "beta", "gamma"]
+    out_s, lmap_s = expand_long_lines(short, max_line_chars=1200)
+    assert out_s is short and lmap_s is None
+
+    # Oversized single line (e.g. minified JSON) expands into virtual chunks mapped back to orig index
+    long_json = "{" + ",".join(f'"k{i}":"val_{i}"' for i in range(260)) + ',"target_secret":"needle_at_end"}'
+    assert len(long_json) > 3000
+    expanded, lmap = expand_long_lines(["header", long_json, "footer"], max_line_chars=1200)
+    assert lmap is not None
+    assert lmap[0] == 0 and lmap[-1] == 2
+    assert any("needle_at_end" in chunk for chunk in expanded)
+    assert all(idx == 1 for idx in lmap[1:-1])
+
+    # Dynamic query budget preserves >600-char intent while capping safely on small windows
+    tok = _DummyTokenizer()
+    long_q = "Investigate authentication token refresh failure across " + ("retry_policy_config " * 45)
+    wins = build_sandwich_windows(long_q, ["line 1", "line 2", "line 3"], tok, max_tokens=2048)
+    assert len(wins) == 1
+    assert len(wins[0].input_ids) <= 2048
+
+
+def test_risk_routing_three_way_no_match_vs_uncertain() -> None:
+    # 1. Ambiguous OOD search result with exact keyword hits MUST widen (`uncertain`), never shrink to 1400
+    hits = _count_intent_hits("ContextBench benchmark retrieval results for coding agents", "Check ContextBench details")
+    assert hits >= 1
+    mode_u, bud_u = resolve_shape_risk_mode(
+        abstain_prob=0.76,
+        safe_fold_prob=0.22,
+        max_logit=-1.30,
+        budget_chars=3000,
+        text_len=30_000,
+        is_explicit_file_read=False,
+        intent_hits=hits,
+    )
+    assert mode_u == "uncertain"
+    assert bud_u > 3000
+
+    # 2. High-confidence irrelevant output with zero intent hits folds aggressively (`no_match`)
+    hits_none = _count_intent_hits("unrelated webpack css bundle build succeeded in 4s", "Locate Postgres deadlock")
+    assert hits_none == 0
+    mode_nm, bud_nm = resolve_shape_risk_mode(
+        abstain_prob=0.91,
+        safe_fold_prob=0.10,
+        max_logit=-3.40,
+        budget_chars=3000,
+        text_len=25_000,
+        is_explicit_file_read=False,
+        intent_hits=hits_none,
+    )
+    assert mode_nm == "no_match"
+    assert bud_nm == 1400
+
+    # 3. Confident localized match keeps standard calibrated budget (`safe_fold`)
+    mode_sf, bud_sf = resolve_shape_risk_mode(
+        abstain_prob=0.04,
+        safe_fold_prob=0.78,
+        max_logit=4.20,
+        budget_chars=3000,
+        text_len=20_000,
+        is_explicit_file_read=True,
+        intent_hits=2,
+    )
+    assert mode_sf == "safe_fold"
+    assert bud_sf == 3000

@@ -28,7 +28,7 @@ from safetensors import safe_open
 from transformers import AutoModel, AutoTokenizer
 
 from fovea import triton_w4a8 as w4
-from fovea.prompt import PromptWindow, build_sandwich_windows
+from fovea.prompt import PromptWindow, build_sandwich_windows, expand_long_lines
 from fovea.runtime import CompiledResult, build_hop_query, load_heads_checkpoint, select_hop_anchors
 
 
@@ -391,9 +391,12 @@ class _FoveaBaseEngine:
         max_tokens: int = 8192,
         exit_layer: str | None = None,
     ) -> tuple[np.ndarray, float, float, float, int]:
-        windows = build_sandwich_windows(query, lines, self.tokenizer, source=source, max_tokens=max_tokens)
-        n = len(lines)
-        pass_logits = np.full(n, -1e9, dtype=np.float32)
+        work_lines, line_map = expand_long_lines(lines, max_line_chars=1200)
+        windows = build_sandwich_windows(
+            query, work_lines, self.tokenizer, source=source, max_tokens=max_tokens, max_line_chars=1200
+        )
+        n_work = len(work_lines)
+        pass_logits = np.full(n_work, -1e9, dtype=np.float32)
         abs_ps, safe_ps, esc_ps = [], [], []
         tok_total = 0
         for w in windows:
@@ -405,6 +408,10 @@ class _FoveaBaseEngine:
             abs_ps.append(float(ho.abstain_prob.item()))
             safe_ps.append(float(ho.safe_fold_prob.item()))
             esc_ps.append(float(ho.escalate_deep_prob.item()))
+        if line_map is not None:
+            orig_logits = np.full(len(lines), -1e9, dtype=np.float32)
+            np.maximum.at(orig_logits, np.asarray(line_map, dtype=np.int64), pass_logits)
+            pass_logits = orig_logits
         doc_abs = float(min(abs_ps)) if abs_ps else 1.0
         doc_safe = float(min(safe_ps)) if safe_ps else 0.0
         doc_esc = float(max(esc_ps)) if esc_ps else 0.0

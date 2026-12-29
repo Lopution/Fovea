@@ -43,12 +43,48 @@ def _encode_no_special(tokenizer: Any, text: str) -> list[int]:
     return list(tokenizer.encode(text, add_special_tokens=False))
 
 
+def expand_long_lines(
+    lines: list[str],
+    *,
+    max_line_chars: int = 1200,
+    max_chunks_per_line: int = 16,
+) -> tuple[list[str], list[int] | None]:
+    """Split oversized single lines into virtual chunks while tracking exact original line indices.
+
+    Returns `(lines, None)` with zero allocation on the common fast path where every line fits.
+    """
+    if not lines or all(len(ln) <= max_line_chars for ln in lines):
+        return lines, None
+    expanded: list[str] = []
+    line_map: list[int] = []
+    cap_chars = max_line_chars * max_chunks_per_line
+    for orig_idx, ln in enumerate(lines):
+        n = len(ln)
+        if n <= max_line_chars:
+            expanded.append(ln)
+            line_map.append(orig_idx)
+            continue
+        if n <= cap_chars:
+            for off in range(0, n, max_line_chars):
+                expanded.append(ln[off : off + max_line_chars])
+                line_map.append(orig_idx)
+        else:
+            # Mega-line (> cap_chars): sample evenly across full line including head and tail
+            step = max(1, (n - max_line_chars) // max(1, max_chunks_per_line - 1))
+            offsets = [min(n - max_line_chars, k * step) for k in range(max_chunks_per_line - 1)]
+            offsets.append(n - max_line_chars)
+            for off in offsets:
+                expanded.append(ln[off : off + max_line_chars])
+                line_map.append(orig_idx)
+    return expanded, line_map
+
+
 def _tokenize_block_with_offsets(
     tokenizer: Any,
     prefix_text: str,
     lines: list[str],
     *,
-    max_line_chars: int = 800,
+    max_line_chars: int = 1200,
 ) -> tuple[list[int], int, int, list[int], list[list[int]]]:
     """Tokenize `prefix_text + "\\n".join(lines)` once using exact char-offset mapping when available."""
     clipped = [ln[:max_line_chars] for ln in lines]
@@ -143,27 +179,35 @@ def build_sandwich_windows(
     source: str = "",
     max_tokens: int = 8192,
     window_overlap_lines: int = 16,
-    max_line_chars: int = 800,
+    max_line_chars: int = 1200,
+    max_query_chars: int = 1200,
     include_top_query: bool = True,
 ) -> list[PromptWindow]:
     """Tokenize document lines into one or more full-line Sandwich windows."""
     if not lines:
         return []
 
-    q_clean = " ".join(query.strip().split())[:600]
+    q_clean = " ".join(query.strip().split())[:max_query_chars]
     src_clean = source.strip()[:200] if source else "document"
 
-    if include_top_query:
-        header = f"Task: {q_clean}\nSource: {src_clean}\nOutput:\n"
-    else:
-        header = f"Source: {src_clean}\nOutput:\n"
-
     pre_probe = "\n\n"
-    probe_body = f"Question: {q_clean}\nThe most important line in this output is: `"
     pre_probe_ids = _encode_no_special(tokenizer, pre_probe)
-    probe_body_ids = _encode_no_special(tokenizer, probe_body)
-    suffix_ids = pre_probe_ids + probe_body_ids
     qm_start_in_probe = len(pre_probe_ids)
+
+    # Dynamic query budget guard: keep combined top+bottom query framing within <=25% of max_tokens
+    max_overhead_toks = max(128, max_tokens // 4)
+    while True:
+        if include_top_query:
+            header = f"Task: {q_clean}\nSource: {src_clean}\nOutput:\n"
+        else:
+            header = f"Source: {src_clean}\nOutput:\n"
+        probe_body = f"Question: {q_clean}\nThe most important line in this output is: `"
+        probe_body_ids = _encode_no_special(tokenizer, probe_body)
+        suffix_ids = pre_probe_ids + probe_body_ids
+        header_toks = len(_encode_no_special(tokenizer, header))
+        if header_toks + len(suffix_ids) <= max_overhead_toks or len(q_clean) <= 120:
+            break
+        q_clean = q_clean[: max(120, int(len(q_clean) * 0.72))]
 
     # Fast path: try full document in one pass first
     tok_ids, doc_start, doc_end, line_end_pos, line_rel_toks = _tokenize_block_with_offsets(
