@@ -1,5 +1,7 @@
 # Fovea
 
+**English** | [简体中文](README.zh-CN.md)
+
 **Cut coding-agent tool-output bloat in half — while finishing real multi-bug tasks faster and avoiding mid-session context compaction.**
 
 Fovea is a local, single-pass **Attention / Context-Compiler Model (`Fovea-3B-v0.2`)** paired with a deterministic structural shaper and drop-in coding-agent adapters (**Pi**, **Antigravity**, **`oh-my-pi`**, and **MCP**).
