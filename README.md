@@ -8,7 +8,7 @@ Fovea is a local, single-pass **Attention / Context-Compiler Model (`Fovea-3B-v0
 
 - **Zero output tokens, zero cloud API cost**: runs locally (~1.58 GB VRAM in packed NF4, auto-offloads to `0 MB` VRAM when idle, wakes in `~0.5s`).
 - **Runs anywhere**: auto-selects **Triton W4A8** on NVIDIA Turing/Ampere/Ada/Hopper/Blackwell (`SM >= 7.5`, zero `bitsandbytes`), and falls back seamlessly to **zero-dependency pure-PyTorch NF4** or standard **HuggingFace BF16/FP16** on **Windows, macOS Apple Silicon (MPS), AMD ROCm, Intel XPU, and CPU**.
-- **Safety-first shaping for agents**: combines `Fovea-3B` line-level relevance + three-way risk routing (`SAFE_FOLD` / `FOCUS_MAP` / `ABSTAIN`) with structural source outlining, heading-preserving Markdown folding, 0 ms deterministic test-log shaping, lossless dump compaction, cross-turn `↺` dedup, and **100% verbatim fold-recovery** when an agent expands any `… [lines A-B]` span.
+- **Safety-first shaping for coding agents**: scores each line and automatically widens or stays lossless whenever uncertain (never silently dropping critical code); pairs neural scoring with structural source outlines, heading-preserving Markdown folding, 0 ms test-log filtering, compact JSON/CSV dumps, cross-turn `↺` dedup, and **100% verbatim recovery** whenever an agent reads back a folded `… [lines A-B]` range.
 
 ![Fovea-3B-v0.2 Benchmark Overview](docs/assets/fovea_benchmark_card.png)
 
@@ -72,9 +72,9 @@ Fovea never blindly truncates tool output. Every call goes through a category-aw
 | Test / lint output (`>=40L`) | **Deterministic 0 ms CPU `tests` shaper** | Lossless `\r` progress collapse + all failures, assertions, stack traces, diffs, summaries, tail |
 | Large JSON / CSV / tables | **Lossless `dump` compaction** | Compacted 1-line records / pipe tables without dropping fields |
 | Search / logs / other (`>2.6K`–`3.9K`) | **Calibrated `window` + cross-turn `seen`** | High-scoring passages + rare intent hits; repeated lines collapse to `↺ [A-B]` |
-| Targeted range reads, fold expansions, diffs (`<=12K`), spill page-backs | **100% verbatim exemption** | Untouched (with lossless `\r` progress cleanup on noisy spill logs) |
+| Targeted range reads, fold expansions, diffs (`<=12K`), saved log reads | **100% verbatim exemption** | Untouched (only collapsing noisy `\r` progress bars on saved terminal logs) |
 
-All adapters track per-session `ShapeState` (folded spans, hidden witness lines, conversation identifiers) and automatically reset on context compaction or file edits — eliminating post-compaction `↺` black holes and agent frustration loops.
+All adapters track per-session state (folded spans, previously shown lines, symbols mentioned in chat) and automatically reset after context compaction or file edits — preventing stale `↺` dedup markers or repeated re-read loops.
 
 ---
 
@@ -110,7 +110,7 @@ Reproduce with [`scripts/eval_ruler_stress.py`](scripts/eval_ruler_stress.py) (`
 |---|---:|---:|---:|
 | **NIAH-MK3** (UUID in 40+ distractors) | `100.0%` | **`100.0%`** / `100.0%` | — |
 | **NIAH-MV** (4 scattered values) | `100.0%` | **`100.0%`** / `100.0%` | — |
-| **VT-4hop** (4-hop chain across 8K windows) | `0.0%` | `0.0%` / `28.1%` *(single-window limit)* | **`50.0%`** / **`75.0%`** *(3.75 avg hops)* |
+| **VT-4hop** (4-hop chain across 8K windows) | `0.0%` | `0.0%` / `28.1%` *(1 pass can't cross 8K windows)* | **`50.0%`** / **`75.0%`** *(avg 3.75 hops)* |
 
 ---
 
@@ -145,7 +145,7 @@ Reproduce with [`scripts/eval_ruler_stress.py`](scripts/eval_ruler_stress.py) (`
 | Peak Context | `512.0K` | **`391.4K`** | **`-23.6%`** |
 | Matched Pre-Compaction Context (`T10` / `T30` / `T40`) | `247K` / `452K` / `489K` | **`110K` / `281K` / `312K`** | **`-55.5%` / `-37.8%` / `-36.3%`** |
 | Total Prompt Tokens *(see note 1)* | `17.63M` *(post-T44 reset)* | **`15.26M`** | **`-13.4%`** *(~`-55%` uncompacted eq.)* |
-| Uncached Input *(full cache-hit eq., note 2)* | `639.9K` | **`391.4K`** | **`-38.8%`** |
+| Uncached Input *(ideal prefix-cache eq., note 2)* | `639.9K` | **`391.4K`** | **`-38.8%`** |
 | Output Tokens | `176.2K` | **`141.9K`** | **`-19.5%`** |
 | Tool Output Injected | `1,215.4K` chars | **`623.5K` chars** | **`-48.7%`** |
 | Total Session Chars (incl. `edit_file` args) | `1,378.4K` chars | **`760.1K` chars** | **`-44.9%`** |

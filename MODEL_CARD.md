@@ -24,7 +24,7 @@ tags:
 **Fovea-3B-v0.2** is a single-pass, zero-output-token **Attention / Context-Compiler Model** designed to sit in front of frontier coding and reasoning LLMs. Given a task/intent and a long document or tool output (source code, unified diffs, logs, Markdown specs, structured dumps), it runs one forward pass over the full window and outputs:
 
 1. **Per-line calibrated relevance logits** for structural outlining, section folding, and window selection.
-2. **Three-way risk routing (`SAFE_FOLD` / `FOCUS_MAP` / `ABSTAIN`)** governed by an offline conservative Expectile policy ($\tau = 0.88$) so absent-target scans collapse immediately while uncertain out-of-distribution inputs widen or stay lossless rather than dropping critical code.
+2. **Three-way risk routing** — `SAFE_FOLD` (target absent, collapse aggressively), `FOCUS_MAP` (target localized, keep top lines), or `ABSTAIN` (uncertain / out-of-distribution, widen or stay lossless) — governed by a calibrated conservative Expectile policy ($\tau = 0.88$) so critical code is never silently dropped.
 
 ## Model Architecture
 
@@ -33,7 +33,7 @@ tags:
 - **Matryoshka Dual-Exit Heads (`SpotlightHeads`)**:
   - `heads_l16` (Layer 16 early exit, ~2.15B active params): fast coarse/path ranking and large-doc screening.
   - `heads_l22` (Layer 22 full exit, 2.97B active params): default high-accuracy line scoring and calibrated risk estimation.
-  - Each exit attaches a lightweight pure hidden-state head (`Conv1d(k=5)` + 2-layer 4-head cross-line Transformer + bilinear query-line scorer + calibrated abstain/safe-fold risk head, `attn_dim=0` — zero attention-matrix hooks, 100% compatible with SDPA, FlashAttention, Triton W4A8, MPS, and CPU).
+  - Each exit attaches a lightweight pure hidden-state head (`Conv1d(k=5)` + 2-layer 4-head cross-line Transformer + bilinear query-line scorer + calibrated abstain/safe-fold risk head, with no attention-matrix hooks — 100% compatible with SDPA, FlashAttention, Triton W4A8, MPS, and CPU).
 - **Optional Multi-Hop Expansion**: Default mode is single-pass (`max_hops=1`); deep mode (`max_hops=4`) iteratively expands unseen frontier anchors across 8K window boundaries for multi-hop chains.
 
 ## Training Data & Zero-Leakage Hygiene
@@ -71,7 +71,7 @@ Evaluated with `scripts/eval_ruler_stress.py` (`Fovea-3B-v0.2-NF4-Packed`, `L22`
 |---|---:|---:|---:|
 | **NIAH-MK3** (1 target UUID among 40+ UUID distractors) | `100.0%` | **`100.0%`** / `100.0%` | — |
 | **NIAH-MV** (4 distinct values scattered across 32K–64K) | `100.0%` | **`100.0%`** / `100.0%` | — |
-| **VT-4hop** (4-hop variable chain across 8K window boundaries) | `0.0%` | `0.0%` / `28.1%` *(window-bound)* | **`50.0%`** / **`75.0%`** *(3.75 avg hops)* |
+| **VT-4hop** (4-hop variable chain across 8K window boundaries) | `0.0%` | `0.0%` / `28.1%` *(1 pass can't cross 8K windows)* | **`50.0%`** / **`75.0%`** *(avg 3.75 hops)* |
 
 ### 3. End-to-End Coding Agent A/B Case Study (Dual Harnesses, `52/52` Blind Gold Parity)
 
@@ -89,8 +89,9 @@ Across two independent coding-agent harnesses (**Pi `1.10` + `DeepSeek V4.1 Flas
 ## Quick Usage
 
 ```bash
-pip install "fovea[server]"              # universal (CUDA / ROCm / MPS / CPU)
-pip install "fovea[server,cuda-fast]"    # optional Triton W4A8 fast path on NVIDIA SM>=7.5
+git clone https://github.com/Lopution/Fovea.git && cd Fovea
+pip install -e ".[server]"              # universal (CUDA / ROCm / Apple MPS / CPU)
+pip install -e ".[server,cuda-fast]"    # optional Triton W4A8 fast path on NVIDIA SM>=7.5
 
 # Start local resident HTTP + MCP server (auto-selects hardware & kernel)
 fovea serve --model Lopution/Fovea --port 8787
@@ -112,7 +113,7 @@ Full code, coding-agent adapters (Pi, Antigravity, MCP, `oh-my-pi`), and reprodu
 
 ## Limitations
 
-- Single-pass inference uses sliding windows (default 8K tokens). Multi-hop chains whose intermediate hops cross separate windows require `max_hops > 1` (e.g. `thinking="max"`).
+- Single-pass inference uses sliding windows (default 8K tokens). Multi-hop chains whose intermediate hops cross separate windows require `max_hops > 1` (e.g. `max_hops=4`, or `thinking="max"` via MCP).
 - `Fovea-3B` scores and routes existing text; it does not generate prose summaries (`lm_head` is intentionally stripped).
 - For coding agents, best end-to-end results come from pairing `Fovea-3B` with structural outlining, deterministic test-log folding, and verbatim fold-recovery exemptions (all included in `fovea serve` and `adapters/`).
 
