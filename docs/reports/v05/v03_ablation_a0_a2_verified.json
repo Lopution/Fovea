@@ -1,0 +1,67 @@
+{
+  "note": "Observed verbatim from G4 Blackwell BF16 eval before Colab reclaimed browser-opened G4 runtime (~3.5h uptime) during A3_plus_xwin",
+  "eval_protocol": "3200 stratified v5_hf samples x 1 epoch, seed=42, grad_accum=16, max_tokens=8192",
+  "arms": [
+    {
+      "tag": "Fovea-3B-v0.2_baseline",
+      "squeez_l22_auc": 0.9564,
+      "squeez_tok_rec_10": 0.801,
+      "squeez_tok_rec_20": 0.899,
+      "span_p": 0.634,
+      "span_r": 0.749,
+      "span_f1": 0.620,
+      "fuzzy_f1": 0.630,
+      "neg_empty_recall": 0.863,
+      "long_ge30_r": 0.345,
+      "compression": 0.940
+    },
+    {
+      "tag": "A0_v5_data_only",
+      "v4_ood_l22_auc": 0.9059,
+      "v4_ood_l22_r15": 0.792,
+      "v4_ood_abs_auroc": 0.9131,
+      "squeez_l22_auc": 0.9714,
+      "squeez_tok_rec_10": 0.845,
+      "squeez_tok_rec_20": 0.926,
+      "span_p": 0.6818,
+      "span_r": 0.8793,
+      "span_f1": 0.7168,
+      "fuzzy_f1": 0.7250,
+      "neg_empty_recall": 0.9412,
+      "long_ge30_r": 0.6941,
+      "compression": 0.9122
+    },
+    {
+      "tag": "A1_calib_risk",
+      "v4_ood_l22_auc": 0.9055,
+      "v4_ood_l22_r15": 0.793,
+      "v4_ood_abs_auroc": 0.8999,
+      "squeez_l22_auc": 0.9734,
+      "squeez_tok_rec_10": 0.846,
+      "squeez_tok_rec_20": 0.926,
+      "span_p": 0.7278,
+      "span_r": 0.8383,
+      "span_f1": 0.7316,
+      "fuzzy_f1": 0.7412,
+      "neg_empty_recall": 0.9412,
+      "long_ge30_r": 0.6495,
+      "compression": 0.9283
+    },
+    {
+      "tag": "A2_multi_pool",
+      "v4_ood_l22_auc": 0.9202,
+      "v4_ood_l22_r15": 0.825,
+      "v4_ood_abs_auroc": 0.9110,
+      "squeez_l22_auc": 0.9751,
+      "squeez_tok_rec_10": 0.849,
+      "squeez_tok_rec_20": 0.929,
+      "span_p": 0.7313,
+      "span_r": 0.8343,
+      "span_f1": 0.7313,
+      "fuzzy_f1": 0.7431,
+      "neg_empty_recall": 0.9608,
+      "long_ge30_r": 0.6606,
+      "compression": 0.9293
+    }
+  ]
+}

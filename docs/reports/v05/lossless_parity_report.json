@@ -1,0 +1,90 @@
+{
+  "cross_window": false,
+  "test_lens": [
+    1836,
+    7983,
+    4323,
+    2843,
+    1358,
+    2918,
+    842,
+    1557,
+    1184,
+    8189,
+    7318,
+    1766,
+    4360,
+    3697,
+    5008,
+    2917
+  ],
+  "ref_legacy_b1": {
+    "n_micro_batches": 16,
+    "sec": 9.678,
+    "peak_alloc_gb": 50.3,
+    "peak_res_gb": 51.49,
+    "total_loss": 74.08721
+  },
+  "arms": {
+    "batch12k_hook_align64_auto": {
+      "n_micro_batches": 8,
+      "sec": 9.649,
+      "speedup_x": 1.0,
+      "peak_alloc_gb": 59.79,
+      "peak_res_gb": 69.05,
+      "loss_abs_diff": 0.001658,
+      "loss_rel_diff": 2.2e-05,
+      "l16_logit_max_diff": 0.00343,
+      "l22_logit_max_diff": 0.00516,
+      "l22_logit_mean_diff": 0.00016,
+      "grad_cos_sim": 0.999997,
+      "grad_rel_l2": 0.002578,
+      "grad_max_diff": 0.001227
+    },
+    "batch12k_hook_align64_cudnn": {
+      "n_micro_batches": 8,
+      "sec": 9.652,
+      "speedup_x": 1.0,
+      "peak_alloc_gb": 59.79,
+      "peak_res_gb": 69.05,
+      "loss_abs_diff": 0.001693,
+      "loss_rel_diff": 2.3e-05,
+      "l16_logit_max_diff": 0.00347,
+      "l22_logit_max_diff": 0.00513,
+      "l22_logit_mean_diff": 0.00016,
+      "grad_cos_sim": 0.999997,
+      "grad_rel_l2": 0.002581,
+      "grad_max_diff": 0.001236
+    },
+    "batch12k_hook_align64_flash": {
+      "n_micro_batches": 8,
+      "sec": 9.674,
+      "speedup_x": 1.0,
+      "peak_alloc_gb": 59.79,
+      "peak_res_gb": 69.05,
+      "loss_abs_diff": 0.001734,
+      "loss_rel_diff": 2.3e-05,
+      "l16_logit_max_diff": 0.00341,
+      "l22_logit_max_diff": 0.00523,
+      "l22_logit_mean_diff": 0.00016,
+      "grad_cos_sim": 0.999997,
+      "grad_rel_l2": 0.002574,
+      "grad_max_diff": 0.001208
+    },
+    "batch12k_hook_align64_cudnn_liger": {
+      "n_micro_batches": 8,
+      "sec": 8.772,
+      "speedup_x": 1.1,
+      "peak_alloc_gb": 52.77,
+      "peak_res_gb": 60.09,
+      "loss_abs_diff": 0.005762,
+      "loss_rel_diff": 7.8e-05,
+      "l16_logit_max_diff": 0.00681,
+      "l22_logit_max_diff": 0.01948,
+      "l22_logit_mean_diff": 0.00085,
+      "grad_cos_sim": 0.999992,
+      "grad_rel_l2": 0.004009,
+      "grad_max_diff": 0.001324
+    }
+  }
+}

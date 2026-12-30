@@ -2,6 +2,8 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
+> **v0.5 Development Progress (WIP):** Full controlled ablations (Loop-2 NO-GO, `Q@K` vs pure hidden states, multi-layer, 2026 agent trajectories), data-factory forensics, Epoch 1 verified results (`Squeez 618 AUC 0.9779`, `NegEmpty 100%`, `v4_OOD 0.9454`, `Utility_OOD 0.7891`), and raw JSON reports are tracked in [`docs/V05_PROGRESS.md`](docs/V05_PROGRESS.md) and [`docs/reports/v05/`](docs/reports/v05/). Public HF weights remain `Fovea-3B-v0.2` until Epoch 2 finishes.
+
 **Cut coding-agent tool-output bloat in half — while finishing real multi-bug tasks faster and avoiding mid-session context compaction.**
 
 Fovea is a local, single-pass **Attention / Context-Compiler Model (`Fovea-3B-v0.2`)** paired with a deterministic structural shaper and drop-in coding-agent adapters (**Pi**, **Antigravity**, **`oh-my-pi`**, and **MCP**).

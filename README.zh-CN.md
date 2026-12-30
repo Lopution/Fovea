@@ -2,6 +2,8 @@
 
 [English](README.md) | **简体中文**
 
+> **v0.5 研发进展（训练中）：** 完整受控消融结论（Loop-2 NO-GO、`Q@K` 与纯隐状态对照、多层融合、2026 真实 Agent 轨迹）、数据工厂排障、Epoch 1 实测成绩（`Squeez 618 AUC 0.9779`、`NegEmpty 100%`、`v4_OOD 0.9454`、`Utility_OOD 0.7891`）及原始 JSON 报告均已更新至 [`docs/V05_PROGRESS.md`](docs/V05_PROGRESS.md) 与 [`docs/reports/v05/`](docs/reports/v05/)；Epoch 2 跑完验收前 HuggingFace 仍维持 `Fovea-3B-v0.2`。
+
 **将 Coding Agent 的工具输出上下文直接砍半——同时在真实多缺陷工程任务中更快收尾，避免中途触发上下文强压失忆。**
 
 Fovea 是一套本地化、单次前向的 **注意力 / 上下文编译器模型（`Fovea-3B-v0.2`）**，配套确定性结构裁剪器与即插即用的 Coding Agent 适配器（**Pi**、**Antigravity**、**`oh-my-pi`** 与 **MCP**）。

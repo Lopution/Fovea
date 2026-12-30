@@ -1,0 +1,72 @@
+{
+  "train": 13553,
+  "val": 629,
+  "val_ood": 964,
+  "v5_base": 11953,
+  "tight_utility_rebench": 950,
+  "tight_utility_swesmith": 650,
+  "neg_ratio": 0.1427,
+  "long_ge30": 881,
+  "top15_domains": [
+    [
+      "utility_rebench_v21",
+      950
+    ],
+    [
+      "hotpot_multihop",
+      888
+    ],
+    [
+      "commit_code_loc",
+      734
+    ],
+    [
+      "musique_multihop",
+      702
+    ],
+    [
+      "utility_swesmith",
+      650
+    ],
+    [
+      "squad_v2_long",
+      637
+    ],
+    [
+      "codesearchnet",
+      611
+    ],
+    [
+      "cmrc2018_zh",
+      593
+    ],
+    [
+      "squeez_read_file",
+      574
+    ],
+    [
+      "tatqa_table",
+      552
+    ],
+    [
+      "qasper_paper",
+      552
+    ],
+    [
+      "multilang_explore",
+      490
+    ],
+    [
+      "dialogsum_hist",
+      457
+    ],
+    [
+      "commit_diff_review",
+      423
+    ],
+    [
+      "commit_multifile",
+      335
+    ]
+  ]
+}
