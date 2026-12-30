@@ -266,6 +266,10 @@ def eval_fixed_budget_curves(
     aucs: list[float] = []
     tok_rec: dict[str, list[float]] = {f"{int(b*100)}%": [] for b in budgets}
     tok_full: dict[str, list[float]] = {f"{int(b*100)}%": [] for b in budgets}
+    tok_soft_rec: dict[str, list[float]] = {f"{int(b*100)}%": [] for b in budgets}
+    tok_soft_full: dict[str, list[float]] = {f"{int(b*100)}%": [] for b in budgets}
+    tok_soft_overflow: dict[str, list[float]] = {f"{int(b*100)}%": [] for b in budgets}
+    tok_soft_actual_frac: dict[str, list[float]] = {f"{int(b*100)}%": [] for b in budgets}
     line_rec: dict[str, list[float]] = {f"{int(b*100)}%": [] for b in budgets}
     line_full: dict[str, list[float]] = {f"{int(b*100)}%": [] for b in budgets}
 
@@ -298,20 +302,37 @@ def eval_fixed_budget_curves(
 
         for b in budgets:
             bk = f"{int(b*100)}%"
-            # Token-budget selection
             lim_t = max(1, int(math.ceil(total_toks * b)))
-            acc_t = 0
-            kept_t: set[int] = set()
+
+            # Strict token-budget selection (0% budget overflow; lines exceeding lim_t are skipped)
+            acc_strict = 0
+            kept_strict: set[int] = set()
             for i in order:
-                if kept_t and acc_t + tlens[i] > lim_t:
+                if acc_strict + tlens[i] > lim_t:
                     continue
-                kept_t.add(i)
-                acc_t += tlens[i]
-                if acc_t >= lim_t:
+                kept_strict.add(i)
+                acc_strict += tlens[i]
+                if acc_strict >= lim_t:
                     break
-            rt = len(kept_t & non_empty_gold) / len(non_empty_gold)
+            rt = len(kept_strict & non_empty_gold) / len(non_empty_gold)
             tok_rec[bk].append(rt)
             tok_full[bk].append(1.0 if rt >= 0.9999 else 0.0)
+
+            # Soft at-least-1 token-budget selection (explicitly tracks overflow rate & real token spend)
+            acc_soft = 0
+            kept_soft: set[int] = set()
+            for i in order:
+                if kept_soft and acc_soft + tlens[i] > lim_t:
+                    continue
+                kept_soft.add(i)
+                acc_soft += tlens[i]
+                if acc_soft >= lim_t:
+                    break
+            rs = len(kept_soft & non_empty_gold) / len(non_empty_gold)
+            tok_soft_rec[bk].append(rs)
+            tok_soft_full[bk].append(1.0 if rs >= 0.9999 else 0.0)
+            tok_soft_overflow[bk].append(1.0 if acc_soft > lim_t else 0.0)
+            tok_soft_actual_frac[bk].append(acc_soft / float(total_toks))
 
             # Line-budget selection
             k_l = max(1, int(math.ceil(total_lines * b)))
@@ -326,6 +347,10 @@ def eval_fixed_budget_curves(
         "roc_auc": round(statistics.mean(aucs), 4) if aucs else 0.0,
         "token_budget_recall": {k: round(statistics.mean(v), 4) for k, v in tok_rec.items()},
         "token_budget_full_retention": {k: round(statistics.mean(v), 4) for k, v in tok_full.items()},
+        "token_budget_soft_recall": {k: round(statistics.mean(v), 4) for k, v in tok_soft_rec.items()},
+        "token_budget_soft_full_retention": {k: round(statistics.mean(v), 4) for k, v in tok_soft_full.items()},
+        "token_budget_soft_overflow_rate": {k: round(statistics.mean(v), 4) for k, v in tok_soft_overflow.items()},
+        "token_budget_soft_actual_frac": {k: round(statistics.mean(v), 4) for k, v in tok_soft_actual_frac.items()},
         "line_budget_recall": {k: round(statistics.mean(v), 4) for k, v in line_rec.items()},
         "line_budget_full_retention": {k: round(statistics.mean(v), 4) for k, v in line_full.items()},
     }

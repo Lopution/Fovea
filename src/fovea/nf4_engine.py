@@ -14,6 +14,7 @@ from __future__ import annotations
 import ctypes
 import gc
 import json
+import math
 import struct
 import sys
 import time
@@ -394,8 +395,10 @@ class _FoveaBaseEngine:
         source: str = "",
         max_tokens: int = 8192,
         exit_layer: str | None = None,
+        full_line_scan: bool = False,
     ) -> tuple[np.ndarray, float, float, float, int, list[float] | None]:
-        work_lines, line_map = expand_long_lines(lines, max_line_chars=1200)
+        max_chunks = 0 if full_line_scan else 16
+        work_lines, line_map = expand_long_lines(lines, max_line_chars=1200, max_chunks_per_line=max_chunks)
         windows = build_sandwich_windows(
             query, work_lines, self.tokenizer, source=source, max_tokens=max_tokens, max_line_chars=1200
         )
@@ -440,6 +443,7 @@ class _FoveaBaseEngine:
         exit_layer: str | None = None,
         max_hops: int = 1,
         global_rerank: bool = False,
+        full_line_scan: bool = False,
         hop_min_logit: float = 1.5,
         hop_peak_frac: float = 0.35,
         hop_rel_margin: float = 1.5,
@@ -447,7 +451,8 @@ class _FoveaBaseEngine:
     ) -> CompiledResult:
         if not self._resident_on_gpu:
             self.ensure_resident_on_gpu()
-        active_exit = (exit_layer or self.exit_layer).upper()
+        requested_exit = (exit_layer or self.exit_layer).upper()
+        active_exit = requested_exit
         if active_exit != "AUTO" and active_exit not in self.heads_by_exit:
             active_exit = self.exit_layer
 
@@ -456,41 +461,117 @@ class _FoveaBaseEngine:
 
         n = len(lines)
         max_hops = max(1, int(max_hops))
-        if global_rerank and "L16" in self.heads_by_exit and "L22" in self.heads_by_exit and n > 64:
+        actual_exit = active_exit
+        rerank_applied = False
+        rerank_cand_count = 0
+        windows_scored = 1
+
+        # Determine whether global cross-window rerank is actually needed:
+        # if tokenizer is available and the document fits in 1 window, run active_exit directly in 1 pass (never silently downgrade to L16!).
+        use_global_rerank = bool(global_rerank and "L16" in self.heads_by_exit and "L22" in self.heads_by_exit and n > 64)
+        if use_global_rerank and getattr(self, "tokenizer", None) is not None:
+            wl, _ = expand_long_lines(lines, max_line_chars=1200, max_chunks_per_line=(0 if full_line_scan else 16))
+            pre_wins = build_sandwich_windows(query, wl, self.tokenizer, source=source, max_tokens=max_tokens, max_line_chars=1200)
+            windows_scored = max(1, len(pre_wins))
+            if len(pre_wins) <= 1:
+                use_global_rerank = False
+
+        def _call_single_pass(q_in: str, ls_in: list[str], ex_in: str) -> tuple[np.ndarray, float, float, float, int, list[float] | None]:
+            if full_line_scan:
+                return self._score_single_pass(q_in, ls_in, source=source, max_tokens=max_tokens, exit_layer=ex_in, full_line_scan=True)
+            return self._score_single_pass(q_in, ls_in, source=source, max_tokens=max_tokens, exit_layer=ex_in)
+
+        if use_global_rerank:
             # Stage 1: L16 high-recall coarse scan across all windows
-            coarse_logits, doc_abs, doc_safe, doc_esc, total_toks, doc_brisk = self._score_single_pass(
-                query, lines, source=source, max_tokens=max_tokens, exit_layer="L16"
-            )
+            coarse_logits, doc_abs, doc_safe, doc_esc, total_toks, doc_brisk = _call_single_pass(query, lines, "L16")
             merged = coarse_logits.copy()
+            actual_exit = "L16"
+            windows_scored = max(windows_scored, max(1, int(math.ceil(total_toks / max(max_tokens, 1)))))
             # Only trigger Stage 2 global L22 rerank when doc actually spanned multiple windows (total_toks > max_tokens)
             if total_toks > max_tokens and doc_abs < abstain_thresh:
+                # Score-priority candidate packing (position-independent!):
+                # 1) Reserve top anchors in strict descending L16 score order + spatial window quotas so head/mid/tail evidence ALWAYS fits.
+                # 2) Expand +/-1..3 neighbor context ONLY with remaining char budget.
+                # 3) Sort selected lines by original line number for coherent L22 global rerank.
+                max_pack_chars = max(1024, int(max_tokens * 2.8))
                 k_cand = min(n, max(80, int(round(n * 0.28))))
-                top_c = np.argsort(-coarse_logits)[:k_cand].tolist()
-                cand_set = sorted({j for i in top_c for j in range(max(0, i - 3), min(n, i + 4))})
+                rank_order = np.argsort(-coarse_logits).tolist()
+                selected: set[int] = set()
+                used_chars = 0
+
+                def _try_add(idx_i: int) -> bool:
+                    nonlocal used_chars
+                    if idx_i in selected or idx_i < 0 or idx_i >= n:
+                        return False
+                    cost = min(len(lines[idx_i]), 1200) + 18  # +18 overhead headroom for gap markers/newlines
+                    if used_chars + cost > max_pack_chars and selected:
+                        return False
+                    selected.add(idx_i)
+                    used_chars += cost
+                    return True
+
+                # 1a. Guarantee global top anchors first (strict descending L16 score)
+                anchors_locked: list[int] = []
+                for idx_i in rank_order[:k_cand]:
+                    if _try_add(idx_i):
+                        anchors_locked.append(idx_i)
+                    elif used_chars >= max_pack_chars - 64:
+                        break
+
+                # 1b. Guarantee spatial segment quota (up to 2 strong anchors per segment) if budget remains
+                n_segs = max(2, min(8, n // 200))
+                top_score = float(coarse_logits[rank_order[0]]) if rank_order else 0.0
+                seg_sz = max(1, (n + n_segs - 1) // n_segs)
+                for s_i in range(n_segs):
+                    lo = s_i * seg_sz
+                    hi = min(n, (s_i + 1) * seg_sz)
+                    if lo >= hi:
+                        continue
+                    seg_top = np.argsort(-coarse_logits[lo:hi])[:2]
+                    for rel_j in seg_top:
+                        g_idx = lo + int(rel_j)
+                        if float(coarse_logits[g_idx]) >= max(0.0, top_score - 2.5):
+                            if _try_add(g_idx):
+                                anchors_locked.append(g_idx)
+
+                # 2. Adaptive context expansion (radius 1 -> 2 -> 3) around locked anchors in descending score order
+                for rad in (1, 2, 3):
+                    if used_chars >= max_pack_chars - 64:
+                        break
+                    for a_idx in anchors_locked:
+                        _try_add(a_idx - rad)
+                        _try_add(a_idx + rad)
+
+                cand_set = sorted(selected)
                 packed_lines: list[str] = []
                 packed_map: list[int] = []  # -1 for gap marker lines
                 prev_idx = -1
-                est_chars = 0
-                max_pack_chars = int(max_tokens * 3.0)
                 for idx_i in cand_set:
                     if prev_idx >= 0 and idx_i > prev_idx + 1:
                         packed_lines.append(f"… [lines {prev_idx + 2}-{idx_i}]")
                         packed_map.append(-1)
-                    ln = lines[idx_i]
-                    if est_chars + len(ln) + 1 > max_pack_chars and packed_lines:
-                        break
-                    packed_lines.append(ln)
+                    packed_lines.append(lines[idx_i])
                     packed_map.append(idx_i)
-                    est_chars += len(ln) + 1
                     prev_idx = idx_i
+
                 if packed_lines:
-                    rr_logits, rr_abs, rr_safe, rr_esc, rr_toks, rr_brisk = self._score_single_pass(
-                        query, packed_lines, source=source, max_tokens=max_tokens, exit_layer="L22"
-                    )
+                    rr_logits, rr_abs, rr_safe, rr_esc, rr_toks, rr_brisk = _call_single_pass(query, packed_lines, "L22")
                     total_toks += rr_toks
-                    # Replace candidate line logits with globally calibrated L22 scores; push non-candidates below floor
-                    rr_floor = float(np.min(rr_logits)) - 2.0
-                    merged = np.minimum(merged, rr_floor)
+                    actual_exit = "L22"
+                    rerank_applied = True
+                    rerank_cand_count = len(cand_set)
+                    windows_scored += max(1, int(math.ceil(rr_toks / max(max_tokens, 1))))
+                    # Preserve relative L16 ordering among non-reranked lines cleanly shifted below reranked minimum
+                    reranked_mask = np.zeros(n, dtype=bool)
+                    for orig_i in cand_set:
+                        reranked_mask[orig_i] = True
+                    rr_min = float(np.min(rr_logits))
+                    if not np.all(reranked_mask):
+                        non_cand_max = float(np.max(coarse_logits[~reranked_mask]))
+                        shift = max(0.0, non_cand_max - (rr_min - 1.0))
+                        merged = coarse_logits.astype(np.float32, copy=True) - shift
+                    else:
+                        merged = coarse_logits.astype(np.float32, copy=True)
                     for pi, orig_i in enumerate(packed_map):
                         if orig_i >= 0:
                             merged[orig_i] = float(rr_logits[pi])
@@ -500,9 +581,9 @@ class _FoveaBaseEngine:
                     if rr_brisk is not None:
                         doc_brisk = rr_brisk
         else:
-            merged, doc_abs, doc_safe, doc_esc, total_toks, doc_brisk = self._score_single_pass(
-                query, lines, source=source, max_tokens=max_tokens, exit_layer=active_exit
-            )
+            merged, doc_abs, doc_safe, doc_esc, total_toks, doc_brisk = _call_single_pass(query, lines, active_exit)
+            actual_exit = active_exit
+            windows_scored = max(windows_scored, max(1, int(math.ceil(total_toks / max(max_tokens, 1)))))
         hops_used = 1
 
         if max_hops > 1 and doc_abs < abstain_thresh and n > 0:
@@ -544,7 +625,7 @@ class _FoveaBaseEngine:
         _sync_device(self.device)
         ms = (time.perf_counter() - t0) * 1000.0
 
-        policy = self.policy_by_exit.get(active_exit, self.policy)
+        policy = self.policy_by_exit.get(actual_exit, self.policy_by_exit.get(active_exit, self.policy))
         if doc_abs >= abstain_thresh:
             mode = "ABSTAIN"
             kept: list[int] = []
@@ -564,8 +645,12 @@ class _FoveaBaseEngine:
             ms=ms,
             hops_used=hops_used,
             input_tokens=total_toks,
-            exit_layer=active_exit,
+            exit_layer=actual_exit,
             budget_risk_probs=doc_brisk,
+            requested_exit_layer=requested_exit,
+            rerank_applied=rerank_applied,
+            windows_scored=windows_scored,
+            rerank_candidate_count=rerank_cand_count,
         )
 
 

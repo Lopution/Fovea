@@ -22,7 +22,7 @@ Headline jump already measured on **`Fovea-3B-v0.5` Epoch 1 alone (BF16)**:
   - **`NegEmpty = 100.0% (51/51)`** across every threshold (`p>=0.30..0.70`) and every Viterbi setting (`Abstain AUROC = 0.9960`).
   - **Long contiguous blocks (`>=30` lines):** Recall **`78.3%–84.8%`**, F1 **`0.7641`** (`v0.2` was `34.5% / 0.3667` — **more than 2.2×**!).
   - **`Span F1 = 0.7378+`** (`Exact = 33.7%+`, `Fuzzy F1 = 0.7421+`) at `p>=0.70` — where **Recall is still `85.2%`** and F1 was still climbing steeply because the old sweep stopped at `0.70` (now expanded to `0.90` for Epoch 2).
-- **Risk Calibration (`VAL_OOD n=964`):** `Safe Fold Rate` doubled from `31.0%` (`A3`) / `36.1%` (`A4c`) to **`63.3%` at `99.92%` safe-fold `R@25%`** (L16: `63.4% @ 99.97%`).
+- **Risk Calibration (`VAL_OOD n=964`, calibration-set in-sample):** `Safe Fold Rate` doubled from `31.0%` (`A3`) / `36.1%` (`A4c`) to **`63.3%` at `99.92%` conditional `R@25%`** (L16: `63.4% @ 99.97%`). *(Note: these numbers are measured in-sample on the `VAL_OOD` calibration split also used for checkpoint selection; independent frozen held-out verification is required prior to v0.5 release.)*
 
 ---
 
@@ -51,9 +51,13 @@ Inspecting `v0.2`'s worst failures on Squeez 618 exposed **four concrete causes*
 | 8 | Cross-window bundles (`build_cross_window_bundles`) sometimes fit inside `<8K` tokens (single window!) and used `(part 1)/(part 2)` headers (lexical shortcut) | Enforced `>=36K` chars (`>=28K` mid distractors), randomized positions, neutral headers | Verified with Nanbeige tokenizer: **`40/40 (100%) >= 2` windows**, **`12/12 (100%)`** dual-pos scattered across `>=2` distinct positive windows |
 | 9 | Trivial/vague commits (`bump version`, `merge`, `lint`) polluted `v4_hf` commit supervision | Tightened `TRIVIAL_COMMIT_RE` + expanded 7 non-code & Chinese domains by `+30%` | Cleaner general OOD & Chinese (`cmrc2018_zh` `593` rows) |
 
-### 1.3 Two P0 Production Hang / Latency Bombs Fixed
+### 1.3 Production & Boundary Hardening Fixed (2 P0 Hang Bombs + 4 External-Review Boundary Fixes)
 1. **Minified-line window explosion ([`src/fovea/prompt.py`](../src/fovea/prompt.py)):** Fixed `window_overlap_lines=16` caused Squeez row 89 (a single 607 KB minified line) to explode into **51 × 8K sliding windows**. Capping overlap to `<=20%` of window line count cut it to **8 windows (`6.4×` speedup)**.
 2. **Catastrophic ReDoS hang ([`src/fovea/omp_shaper.py`](../src/fovea/omp_shaper.py)):** `r"[a-z0-9_]+(?:[:./-][a-z0-9_]+)+"` in `extract_words` + unguarded `LINE_PREFIX_RE` hung for **`>100s`** on a 620 KB minified line. Replaced with strictly linear $O(L)$ scanning (**`>100s → 0.05s`**).
+3. **Global Rerank candidate truncation & exit telemetry ([`src/fovea/nf4_engine.py`](../src/fovea/nf4_engine.py)):** Fixed position-biased `sorted(cand_set)` truncation that could drop middle/tail top anchors before L22 rerank, fixed single-window docs bypassing L22 while still reporting `exit_layer="L22"`, and preserved relative L16 ordering for non-reranked lines. Now packs top anchors in strict descending L16 score order + spatial segment quotas before adaptive neighborhood expansion, runs L22 directly on single-window docs, and records `requested_exit_layer`, actual `exit_layer`, `rerank_applied`, and `windows_scored`.
+4. **Uncertain-mode budget shrinkage ([`src/fovea/server.py`](../src/fovea/server.py)):** Fixed both `uncertain` branches (`min(..., 9000)`) that could shrink caller budgets of `12K–24K` down to `9K`; now strictly guarantees `effective_budget >= requested_budget` while keeping `no_match` compression intact.
+5. **Strict vs soft token-budget accounting ([`scripts/eval_squeez_618.py`](../scripts/eval_squeez_618.py)):** Fixed the first-line overflow loophole (`if kept_t and ...`) so primary `token_budget_recall` enforces **0% budget overflow**, while companion `token_budget_soft_*` fields explicitly report at-least-1 recall, overflow rate, and real token fraction.
+6. **Mega-line full-scan support ([`src/fovea/prompt.py`](../src/fovea/prompt.py)):** Added `max_chunks_per_line=0` (`full_line_scan=True`) for 100% single-line coverage with zero middle blind spots, plus `unscanned_long_line_spans()` for explicit skipped-range reporting in bounded fast mode.
 
 ### 1.4 Six-Gate Hard Verification Suite ([`scripts/preflight_gate.py`](../scripts/preflight_gate.py))
 Every training and release change must pass all 6 gates:
@@ -97,7 +101,7 @@ All arms use `Nanbeige4.3-3B` (22L Loop-1), `LoRA r=32, alpha=64` on all 7 atten
 | **`v0.2` baseline** ([json](reports/v05/v03_ablation_a0_a2_verified.json)) | Old `v4_hf` + line-end pooling + `pos_w_cap=12` | — | — | — | 0.9564 / — | 80.1 / 89.9 | 0.620 *(0.634/0.749)* | 86.3% | 34.5% / 0.367 |
 | **`A0_v5_data_only`** ([json](reports/v05/v03_ablation_a0_a2_verified.json)) | `v5_hf` data only (`pooling=end`, `pos_w_cap=12`) | 0.9059 / — | 79.2% / 0.9131 | — | 0.9714 / — | 84.5 / 92.6 | 0.717 *(0.682/0.879)* | 94.1% | 69.4% / — |
 | **`A1_calib_risk`** ([json](reports/v05/v03_ablation_a0_a2_verified.json)) | + `pos_w_cap=2.5, mult=1.0` + 4-bin budget risk | 0.9055 / — | 79.3% / 0.8999 | — | 0.9734 / — | 84.6 / 92.6 | 0.732 *(0.728/0.838)* | 94.1% | 65.0% / — |
-| **`A2_multi_pool`** ([json](reports/v05/v03_ablation_a0_a2_verified.json)) | + Multi-granularity pooling (`end+mean+q_attn+max`) | **0.9202** / — | **82.5%** / 0.9110 | — | **0.9751** / — | 84.9 / **92.9** | 0.731 *(0.731/0.834)* | 96.1% | 66.1% / — |
+| **`A2_multi_pool`** ([json](reports/v05/v03_ablation_a0_a2_verified.json)) | + 3-branch multi-granularity pooling (`end + mean + query-attn`) | **0.9202** / — | **82.5%** / 0.9110 | — | **0.9751** / — | 84.9 / **92.9** | 0.731 *(0.731/0.834)* | 96.1% | 66.1% / — |
 | **`A3_plus_xwin`** ([json](reports/v05/ablation_A3_plus_xwin.json)) | **+ Cross-Window Margin Loss (`xwin=0.5`) — WINNER** | **0.9202 / 0.9179** | 82.2% / 0.9180 | — | 0.9747 / 0.9739 | **85.0 / 92.6** | **0.736** *(0.752/0.816/31.1%)* | **98.0%** | 63.8% / 0.678 |
 | **`A4a_v6_multilayer`** ([json](reports/v05/ablation_A4a_v6_multilayer.json)) | `v6_agent_hf` (25% coarse 48L Agent) + `L12+L16+L22` + `boundary=0.20` | 0.9026 / 0.9037 | 79.6% / 0.9236 | **0.7752** | 0.9716 / 0.9714 | 83.9 / 91.9 | 0.695 *(0.691/0.822/25.9%)* | 96.1% | 66.2% / 0.693 |
 | **`A4b_plus_qk_probe`** ([json](reports/v05/ablation_A4b_plus_qk_probe.json)) | `A4a` + inline $O(L)$ `Q_probe @ K^T` + 50% Branch Dropout | 0.9034 / 0.9036 | 79.3% / 0.9166 | 0.7721 | 0.9709 / 0.9703 | 83.8 / 91.6 | 0.701 *(0.701/0.826/25.9%)* | 96.1% | 67.4% / 0.697 |
@@ -116,7 +120,7 @@ All arms use `Nanbeige4.3-3B` (22L Loop-1), `LoRA r=32, alpha=64` on all 7 atten
 1. **`Q_probe @ K^T` Attention Fusion (`A4b` vs `A4a`) — REJECTED WITH DOUBLE PROOF:**
    - 50% Branch Dropout **did cure** the catastrophic `-16pp / -39pp` OOD collapse seen earlier on frozen backbones (`0.9034` vs `0.9026`).
    - **However, on joint-LoRA L22 it yielded zero net gain** (`v4_OOD +0.08pp`, `Utility_OOD −0.31pp`, `Squeez AUC −0.07pp`, `heldout_31 −0.56pp`).
-   - **Crucially, testing `a_line=None` fallback** (simulating GGUF/ONNX/MLX backends without Q@K hooks) **dropped `v4_OOD L22 AUC` by `−5.72pp` (`0.9034 → 0.8462`) and `R@15%` by `−10.3pp` (`79.3% → 69.0%`)** even with 50% branch dropout! Keeping Fovea **100% pure hidden states** preserves universal cross-backend parity at zero accuracy cost.
+   - **Fallback caution (`a_line=None`, unpaired diagnostic):** Running `A4b` with `Q@K` disabled on the first 200 `v4_OOD` rows (`ood_rows[:200]`) scored `0.8462` L22 AUC (`R@15% = 69.0%`) vs `0.9034` on all 744 rows with `Q@K` active. *(Because `[:200]` vs `744` is unpaired, the exact drop magnitude is an unverified diagnostic rather than a paired delta; the primary reason for dropping `Q@K` is zero net lift on full `A4b` vs `A4a` combined with cross-backend simplicity.)*
 2. **Multi-Layer Residual Fusion `L12+L16+L22` (`A4c` vs `A3`) — REJECTED:**
    - Holding data and loss identical (`v5_hf`, `boundary=0.0`), adding `L12+L16` auxiliary projections **inverted L16 vs L22** (`v4_OOD L16=0.9174 > L22=0.9107`; `VAL_OOD L16=0.9296 > L22=0.9247`) and trailed pure single-layer `A3` (`0.9202`) by `-0.95pp`.
 3. **Why Broad 48L Agent Trajectories Hurt `v4_OOD` While Helping Hidden Bugs (`A4a` vs `A4c`):**
@@ -140,7 +144,7 @@ All arms use `Nanbeige4.3-3B` (22L Loop-1), `LoRA r=32, alpha=64` on all 7 atten
 - **Epoch 1 (completed, `138.9m` on Blackwell G4):** `13,553` samples, `grad_accum=16` (`848` steps), `lr_lora=8e-5`, `lr_heads=4e-4`, `seed=42`, `grad_ckpt_layers=4`, `liger=True`, `sdpa_backend=cudnn`. Train loss converged `4.1091 → 2.0709`.
 - **Epoch 2 (actively running on Blackwell G4):** Warm-started from `epoch_1_lora` (`--init-from-lora`), `lr_lora=4.5e-5`, `lr_heads=2.25e-4` (continuing the 2nd half of the 2-epoch cosine schedule with 42-step AdamW warmup), `seed=43`, **`--eval-every-steps 170 --save-every-steps 170 --keep-last-ckpts 6`** (evaluating `VAL + VAL_OOD` and saving atomic `latest_resume.pt` + rolling LoRA checkpoints at **Ep `1.00 / 1.20 / 1.40 / 1.60 / 1.80 / 2.00`**), anchored at Step-0 (`comp=0.93808`) so `best_dual_lora` can never regress below Epoch 1.
 
-### 3.3 Training-Internal `VAL` & `VAL_OOD` (Strict Same Split as `A4c`)
+### 3.3 Training-Internal `VAL` & `VAL_OOD` (Strict Same Split as `A4c`; Safe Fold = Calibration In-Sample)
 
 | Model | `VAL (629)` L16 / L22 AUC | `VAL_OOD (964)` L16 / L22 AUC | `VAL_OOD` L22 R15 / R25 | `VAL_OOD` Abs AUROC | `Safe Fold` @ `Safe R25` (L22) |
 | :--- | :---: | :---: | :---: | :---: | :---: |

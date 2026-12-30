@@ -151,11 +151,12 @@ def resolve_shape_risk_mode(
         or (is_explicit_file_read and safe_fold_prob < 0.50)
     )
     if is_uncertain:
-        widened = min(
-            max(budget_chars, int(budget_chars * 1.75)),
+        proposed = min(
+            int(budget_chars * 1.75),
             9000,
             max(budget_chars, int(text_len * 0.72)),
         )
+        widened = max(budget_chars, proposed)
         return "uncertain", widened
 
     # v0.3+/v0.4 budget-aware risk control: P(miss_90% | 10%, 20%, 30%, 50% token budget)
@@ -172,7 +173,7 @@ def resolve_shape_risk_mode(
                 if float(budget_risk_probs[bi]) < 0.25:
                     target_frac = bins[bi]
                     break
-            widened = min(max(budget_chars, int(text_len * target_frac)), 9000)
+            widened = max(budget_chars, min(int(text_len * target_frac), 9000))
             return "uncertain", widened
 
     if safe_fold_prob >= 0.50 and max_logit >= 1.0:
@@ -1412,7 +1413,7 @@ async def shape_http(request: Request) -> Response:
             for idx, sp in enumerate(base_shaped.line_spans)
             if sp[0] == sp[1] and sp[0] in named_set
         )
-        win_budget = min(EXEMPT_DIFF_MAX, max(budget_chars, 6500) + named_chars)
+        win_budget = max(budget_chars, min(EXEMPT_DIFF_MAX, max(budget_chars, 6500) + named_chars))
         win = shape_window_calibrated(
             lines=base_shaped.raw_view_lines,
             probs=view_probs,

@@ -472,3 +472,101 @@ def test_long_line_window_overlap_cap_and_span_boundary_loss() -> None:
     assert float(holey_blurry.grad[9].item()) < 0.0
     # Gradient at the blurry boundary spill (idx 4, neg side) should push logit DOWN (positive grad)!
     assert float(holey_blurry.grad[4].item()) > 0.0
+
+
+def test_p0_boundary_invariants_rerank_budget_risk_and_megaline() -> None:
+    """Permanent regression suite for 4 P0/P1 boundary bugs:
+    1) Global rerank packs high-score anchors at head/middle/tail (never truncates by line index)
+       and honestly reports actual `exit_layer` & `rerank_applied`.
+    2) `resolve_shape_risk_mode` NEVER shrinks requested budget on either `uncertain` branch
+       across 600..24000 chars while preserving `no_match` compression.
+    3) `eval_fixed_budget_curves` enforces 0% overflow in strict token budget while separately
+       reporting soft at-least-1 recall, overflow rate, and real token fraction.
+    4) `expand_long_lines(..., max_chunks_per_line=0)` covers 100% of mega-lines with zero
+       middle blind spots, while bounded fast mode explicitly reports `unscanned_long_line_spans`.
+    """
+    from fovea.nf4_engine import _FoveaBaseEngine
+    from fovea.prompt import expand_long_lines, unscanned_long_line_spans
+    from fovea.server import resolve_shape_risk_mode
+    from scripts.eval_squeez_618 import eval_fixed_budget_curves
+
+    # 1. Global rerank position-invariance + honest exit_layer telemetry
+    class _FixedScores(_FoveaBaseEngine):
+        def __init__(self) -> None:
+            self.device = "cpu"
+            self.exit_layer = "L22"
+            self._resident_on_gpu = True
+            self.heads_by_exit = {"L16": True, "L22": True}
+            self.policy_by_exit = {}
+            self.policy = {}
+            self.calls: list[tuple[str, int, bool]] = []
+
+        def _score_single_pass(self, query, lines, *, source="", max_tokens=8192, exit_layer=None, full_line_scan=False):
+            self.calls.append((str(exit_layer), len(lines), any("GOLD" in s for s in lines)))
+            scores = np.array(
+                [10.0 if "GOLD" in s else 1.0 if "TOP" in s else -1.0 for s in lines],
+                dtype=np.float32,
+            )
+            return scores, 0.01, 0.95, 0.0, 30 * len(lines), [0.15, 0.1, 0.05, 0.01]
+
+    # Single-window doc (100 lines * 30 = 3000 <= 8192) -> only L16 ran, must honestly report L16 & rerank_applied=False
+    eng_small = _FixedScores()
+    small_lines = [(f"{i}GOLD" if i == 50 else f"{i}TOP" if i % 4 == 0 else str(i)).ljust(99, "z") for i in range(100)]
+    res_small = eng_small.score_document("find", small_lines, max_tokens=8192, exit_layer="L22", global_rerank=True)
+    assert res_small.exit_layer == "L16"
+    assert res_small.requested_exit_layer == "L22"
+    assert res_small.rerank_applied is False
+
+    # Multi-window doc (1000 lines * 30 = 30000 > 8192): unique top anchor at head/mid/tail MUST enter L22 rerank!
+    for pos in (0, 500, 999):
+        lines = [(f"{i}GOLD" if i == pos else f"{i}TOP" if i % 4 == 0 else str(i)).ljust(99, "z") for i in range(1000)]
+        eng = _FixedScores()
+        res = eng.score_document("find", lines, max_tokens=8192, exit_layer="L22", global_rerank=True)
+        assert res.exit_layer == "L22"
+        assert res.rerank_applied is True
+        assert len(eng.calls) == 2 and eng.calls[1][0] == "L22" and eng.calls[1][2] is True
+        assert float(res.line_logits[pos]) == 10.0
+        assert pos in res.kept_indices
+
+    # 2. Risk routing never shrinks requested budget on either `uncertain` branch across 600..24000
+    for budget in (600, 3000, 9000, 12000, 18000, 24000):
+        for p_abs in (0.60, 0.10):
+            mode, eff = resolve_shape_risk_mode(
+                abstain_prob=p_abs,
+                safe_fold_prob=0.80,
+                max_logit=3.0,
+                budget_chars=budget,
+                text_len=60000,
+                is_explicit_file_read=True,
+                intent_hits=1,
+                budget_risk_probs=[0.6, 0.5, 0.4, 0.3],
+            )
+            assert mode == "uncertain", f"expected uncertain for budget={budget}, p={p_abs}, got {mode}"
+            assert eff >= budget, f"uncertain shrunk budget {budget} -> {eff}"
+    # Verify no_match still compresses aggressively
+    nm_mode, nm_eff = resolve_shape_risk_mode(
+        abstain_prob=0.95, safe_fold_prob=0.9, max_logit=-2.5,
+        budget_chars=12000, text_len=60000, is_explicit_file_read=False, intent_hits=0,
+    )
+    assert nm_mode == "no_match" and nm_eff == 1400
+
+    # 3. Strict token budget enforces 0% overflow while soft mode reports overflow honestly
+    row = {"tool_output": "big gold line\nsmall", "gold_spans": [{"start_line": 1, "end_line": 1}]}
+    rep = eval_fixed_budget_curves([row], [np.array([1.0, 0.0])], [[90, 10]], name="budget_strict_vs_soft")
+    for bk in ("10%", "20%", "30%", "50%"):
+        assert rep["token_budget_recall"][bk] == 0.0, f"strict budget overflowed at {bk}"
+        assert rep["token_budget_soft_recall"][bk] == 1.0
+        assert rep["token_budget_soft_overflow_rate"][bk] == 1.0
+        assert rep["token_budget_soft_actual_frac"][bk] == 0.9
+
+    # 4. Mega-line full scan covers 100% (no middle blind spot) + fast mode reports unscanned spans
+    mega = "a" * 30000 + "KEY" + "b" * 29997
+    fast_chunks, _ = expand_long_lines([mega], max_line_chars=1200, max_chunks_per_line=16)
+    assert len(fast_chunks) == 16
+    gaps = unscanned_long_line_spans([mega], max_line_chars=1200, max_chunks_per_line=16)
+    assert 0 in gaps and len(gaps[0]) > 0
+    full_chunks, full_map = expand_long_lines([mega], max_line_chars=1200, max_chunks_per_line=0)
+    assert full_map is not None and len(full_chunks) == 50
+    assert sum(len(c) for c in full_chunks) == len(mega)
+    assert "KEY" in "".join(full_chunks)
+    assert unscanned_long_line_spans([mega], max_line_chars=1200, max_chunks_per_line=0) == {}

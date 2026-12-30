@@ -29,6 +29,10 @@ class CompiledResult:
     input_tokens: int = 0
     exit_layer: str = "L22"
     budget_risk_probs: list[float] | None = None  # v0.3+ [P(miss_90% | 10%, 20%, 30%, 50% token budget)]
+    requested_exit_layer: str = "L22"
+    rerank_applied: bool = False
+    windows_scored: int = 1
+    rerank_candidate_count: int = 0
 
 
 def select_hop_anchors(

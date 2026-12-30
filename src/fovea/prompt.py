@@ -51,25 +51,27 @@ def expand_long_lines(
 ) -> tuple[list[str], list[int] | None]:
     """Split oversized single lines into virtual chunks while tracking exact original line indices.
 
+    - `max_chunks_per_line <= 0`: quality/full-scan mode — sequentially cover 100% of every long line with zero blind spots.
+    - `max_chunks_per_line > 0`: bounded fast mode — cover up to `max_line_chars * max_chunks_per_line` chars (strided when exceeded).
     Returns `(lines, None)` with zero allocation on the common fast path where every line fits.
     """
     if not lines or all(len(ln) <= max_line_chars for ln in lines):
         return lines, None
     expanded: list[str] = []
     line_map: list[int] = []
-    cap_chars = max_line_chars * max_chunks_per_line
+    cap_chars = (max_line_chars * max_chunks_per_line) if max_chunks_per_line > 0 else 0
     for orig_idx, ln in enumerate(lines):
         n = len(ln)
         if n <= max_line_chars:
             expanded.append(ln)
             line_map.append(orig_idx)
             continue
-        if n <= cap_chars:
+        if cap_chars <= 0 or n <= cap_chars:
             for off in range(0, n, max_line_chars):
                 expanded.append(ln[off : off + max_line_chars])
                 line_map.append(orig_idx)
         else:
-            # Mega-line (> cap_chars): sample evenly across full line including head and tail
+            # Mega-line (> cap_chars) in bounded fast mode: sample evenly across full line including head and tail
             step = max(1, (n - max_line_chars) // max(1, max_chunks_per_line - 1))
             offsets = [min(n - max_line_chars, k * step) for k in range(max_chunks_per_line - 1)]
             offsets.append(n - max_line_chars)
@@ -77,6 +79,38 @@ def expand_long_lines(
                 expanded.append(ln[off : off + max_line_chars])
                 line_map.append(orig_idx)
     return expanded, line_map
+
+
+def unscanned_long_line_spans(
+    lines: list[str],
+    *,
+    max_line_chars: int = 1200,
+    max_chunks_per_line: int = 16,
+) -> dict[int, list[tuple[int, int]]]:
+    """Return 0-based `orig_line_idx -> [(start_char, end_char), ...]` intervals skipped under bounded sampling."""
+    if max_chunks_per_line <= 0:
+        return {}
+    cap_chars = max_line_chars * max_chunks_per_line
+    gaps_by_line: dict[int, list[tuple[int, int]]] = {}
+    for orig_idx, ln in enumerate(lines):
+        n = len(ln)
+        if n <= cap_chars:
+            continue
+        step = max(1, (n - max_line_chars) // max(1, max_chunks_per_line - 1))
+        offsets = [min(n - max_line_chars, k * step) for k in range(max_chunks_per_line - 1)]
+        offsets.append(n - max_line_chars)
+        spans = sorted((off, min(n, off + max_line_chars)) for off in offsets)
+        gaps: list[tuple[int, int]] = []
+        cur = 0
+        for s, e in spans:
+            if s > cur:
+                gaps.append((cur, s))
+            cur = max(cur, e)
+        if cur < n:
+            gaps.append((cur, n))
+        if gaps:
+            gaps_by_line[orig_idx] = gaps
+    return gaps_by_line
 
 
 def _tokenize_block_with_offsets(
