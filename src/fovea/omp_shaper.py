@@ -219,30 +219,47 @@ class OmpShapeOutput:
 
 # ── Shared Helpers ───────────────────────────────────────────────────────────────────────────
 
+_WORD_RE = re.compile(r"[a-z_][a-z0-9_]{3,}")
+_COMPOUND_SPAN_RE = re.compile(r"[a-z0-9_.:/-]{4,}")
+_COMPOUND_SEP_RE = re.compile(r"[:./-]")
+_IDENT_RE = re.compile(r"[A-Za-z_$][\w$]{3,}")
+
+
 def norm_line(line: str) -> str:
     """Normalize a line for seen/re-ask comparison (strip line-number/grep prefixes & collapse spaces)."""
-    s = LINE_PREFIX_RE.sub("", line.strip())
-    return re.sub(r"\s+", " ", s).strip()
+    st = line.strip()
+    if len(st) > 256:
+        # Guard prefix regex against quadratic backtracking on giant minified/base64 lines
+        st = LINE_PREFIX_RE.sub("", st[:200]) + st[200:]
+    else:
+        st = LINE_PREFIX_RE.sub("", st)
+    return re.sub(r"\s+", " ", st).strip()
 
 
 def extract_words(text: str) -> set[str]:
-    """Lowercase content words (>=4 chars, non-stop) + compound tokens (gen:rpc, foo.dart, shard-3)."""
+    """Lowercase content words (>=4 chars, non-stop) + compound tokens (gen:rpc, foo.dart, shard-3).
+
+    Strictly O(L) linear time with zero nested-quantifier backtracking even on 1MB minified blobs.
+    """
     out: set[str] = set()
     low = text.lower()
-    for w in re.findall(r"[a-z_][a-z0-9_]{3,}", low):
-        if w not in STOP_WORDS:
+    for w in _WORD_RE.findall(low):
+        if len(w) <= 128 and w not in STOP_WORDS:
             out.add(w)
-    for w in re.findall(r"[a-z0-9_]+(?:[:./-][a-z0-9_]+)+", low):
-        if len(w) >= 4:
-            out.add(w)
+    for span in _COMPOUND_SPAN_RE.findall(low):
+        if len(span) > 128 or not _COMPOUND_SEP_RE.search(span):
+            continue
+        tok = span.strip(":./-")
+        if len(tok) >= 4 and _COMPOUND_SEP_RE.search(tok):
+            out.add(tok)
     return out
 
 
 def extract_identifiers(text: str) -> set[str]:
     """Exact-case identifiers (>=4 chars) for conversation-named body opening."""
     out: set[str] = set()
-    for ident in re.findall(r"[A-Za-z_$][\w$]*", text):
-        if len(ident) >= 4:
+    for ident in _IDENT_RE.findall(text):
+        if len(ident) <= 128:
             low = ident.lower()
             if low not in STOP_WORDS and low not in LANG_KEYWORDS:
                 out.add(ident)

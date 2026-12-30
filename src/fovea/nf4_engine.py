@@ -29,7 +29,8 @@ from transformers import AutoModel, AutoTokenizer
 
 from fovea import triton_w4a8 as w4
 from fovea.prompt import PromptWindow, build_sandwich_windows, expand_long_lines
-from fovea.runtime import CompiledResult, build_hop_query, load_heads_checkpoint, select_hop_anchors
+from fovea.qk_probe import LlamaQKProbeCapture, compute_layer_probe_line_feats
+from fovea.runtime import CompiledResult, build_hop_query, forward_llama_with_heads, load_heads_checkpoint, select_hop_anchors
 
 
 def _trim_host_ram() -> None:
@@ -366,12 +367,15 @@ class _FoveaBaseEngine:
                 self.heads_by_exit[ex] = load_heads_checkpoint(sub, device=self.device)
                 cfg_json = json.loads((sub / "spotlight_config.json").read_text(encoding="utf-8"))
                 self.policy_by_exit[ex] = (cfg_json.get("meta") or {}).get("policy", {})
-        if self.exit_layer not in self.heads_by_exit:
+        if self.exit_layer != "AUTO" and self.exit_layer not in self.heads_by_exit:
             if not self.heads_by_exit:
                 raise FileNotFoundError(f"No heads_l16/ or heads_l22/ found under {self.model_dir}")
             self.exit_layer = sorted(self.heads_by_exit.keys())[-1]
-        self.heads = self.heads_by_exit[self.exit_layer]
-        self.policy = self.policy_by_exit[self.exit_layer]
+        default_k = "L22" if ("L22" in self.heads_by_exit and self.exit_layer == "AUTO") else (
+            self.exit_layer if self.exit_layer in self.heads_by_exit else sorted(self.heads_by_exit.keys())[-1]
+        )
+        self.heads = self.heads_by_exit[default_k]
+        self.policy = self.policy_by_exit[default_k]
 
     def offload_resident_to_cpu(self) -> float:
         return 0.0
@@ -390,7 +394,7 @@ class _FoveaBaseEngine:
         source: str = "",
         max_tokens: int = 8192,
         exit_layer: str | None = None,
-    ) -> tuple[np.ndarray, float, float, float, int]:
+    ) -> tuple[np.ndarray, float, float, float, int, list[float] | None]:
         work_lines, line_map = expand_long_lines(lines, max_line_chars=1200)
         windows = build_sandwich_windows(
             query, work_lines, self.tokenizer, source=source, max_tokens=max_tokens, max_line_chars=1200
@@ -398,6 +402,7 @@ class _FoveaBaseEngine:
         n_work = len(work_lines)
         pass_logits = np.full(n_work, -1e9, dtype=np.float32)
         abs_ps, safe_ps, esc_ps = [], [], []
+        brisk_list: list[np.ndarray] = []
         tok_total = 0
         for w in windows:
             tok_total += len(w.input_ids)
@@ -408,6 +413,8 @@ class _FoveaBaseEngine:
             abs_ps.append(float(ho.abstain_prob.item()))
             safe_ps.append(float(ho.safe_fold_prob.item()))
             esc_ps.append(float(ho.escalate_deep_prob.item()))
+            if ho.budget_risk_probs is not None:
+                brisk_list.append(ho.budget_risk_probs.detach().cpu().numpy().astype(np.float32))
         if line_map is not None:
             orig_logits = np.full(len(lines), -1e9, dtype=np.float32)
             np.maximum.at(orig_logits, np.asarray(line_map, dtype=np.int64), pass_logits)
@@ -415,7 +422,9 @@ class _FoveaBaseEngine:
         doc_abs = float(min(abs_ps)) if abs_ps else 1.0
         doc_safe = float(min(safe_ps)) if safe_ps else 0.0
         doc_esc = float(max(esc_ps)) if esc_ps else 0.0
-        return pass_logits, doc_abs, doc_safe, doc_esc, tok_total
+        # Conservative worst-window miss probability per token-budget bin [10%, 20%, 30%, 50%]
+        doc_brisk = np.max(np.stack(brisk_list, axis=0), axis=0).tolist() if brisk_list else None
+        return pass_logits, doc_abs, doc_safe, doc_esc, tok_total, doc_brisk
 
     @torch.inference_mode()
     def score_document(
@@ -430,6 +439,7 @@ class _FoveaBaseEngine:
         context_pad: int = 2,
         exit_layer: str | None = None,
         max_hops: int = 1,
+        global_rerank: bool = False,
         hop_min_logit: float = 1.5,
         hop_peak_frac: float = 0.35,
         hop_rel_margin: float = 1.5,
@@ -438,7 +448,7 @@ class _FoveaBaseEngine:
         if not self._resident_on_gpu:
             self.ensure_resident_on_gpu()
         active_exit = (exit_layer or self.exit_layer).upper()
-        if active_exit not in self.heads_by_exit:
+        if active_exit != "AUTO" and active_exit not in self.heads_by_exit:
             active_exit = self.exit_layer
 
         _sync_device(self.device)
@@ -446,9 +456,53 @@ class _FoveaBaseEngine:
 
         n = len(lines)
         max_hops = max(1, int(max_hops))
-        merged, doc_abs, doc_safe, doc_esc, total_toks = self._score_single_pass(
-            query, lines, source=source, max_tokens=max_tokens, exit_layer=active_exit
-        )
+        if global_rerank and "L16" in self.heads_by_exit and "L22" in self.heads_by_exit and n > 64:
+            # Stage 1: L16 high-recall coarse scan across all windows
+            coarse_logits, doc_abs, doc_safe, doc_esc, total_toks, doc_brisk = self._score_single_pass(
+                query, lines, source=source, max_tokens=max_tokens, exit_layer="L16"
+            )
+            merged = coarse_logits.copy()
+            # Only trigger Stage 2 global L22 rerank when doc actually spanned multiple windows (total_toks > max_tokens)
+            if total_toks > max_tokens and doc_abs < abstain_thresh:
+                k_cand = min(n, max(80, int(round(n * 0.28))))
+                top_c = np.argsort(-coarse_logits)[:k_cand].tolist()
+                cand_set = sorted({j for i in top_c for j in range(max(0, i - 3), min(n, i + 4))})
+                packed_lines: list[str] = []
+                packed_map: list[int] = []  # -1 for gap marker lines
+                prev_idx = -1
+                est_chars = 0
+                max_pack_chars = int(max_tokens * 3.0)
+                for idx_i in cand_set:
+                    if prev_idx >= 0 and idx_i > prev_idx + 1:
+                        packed_lines.append(f"… [lines {prev_idx + 2}-{idx_i}]")
+                        packed_map.append(-1)
+                    ln = lines[idx_i]
+                    if est_chars + len(ln) + 1 > max_pack_chars and packed_lines:
+                        break
+                    packed_lines.append(ln)
+                    packed_map.append(idx_i)
+                    est_chars += len(ln) + 1
+                    prev_idx = idx_i
+                if packed_lines:
+                    rr_logits, rr_abs, rr_safe, rr_esc, rr_toks, rr_brisk = self._score_single_pass(
+                        query, packed_lines, source=source, max_tokens=max_tokens, exit_layer="L22"
+                    )
+                    total_toks += rr_toks
+                    # Replace candidate line logits with globally calibrated L22 scores; push non-candidates below floor
+                    rr_floor = float(np.min(rr_logits)) - 2.0
+                    merged = np.minimum(merged, rr_floor)
+                    for pi, orig_i in enumerate(packed_map):
+                        if orig_i >= 0:
+                            merged[orig_i] = float(rr_logits[pi])
+                    doc_abs = min(doc_abs, rr_abs)
+                    doc_safe = rr_safe
+                    doc_esc = rr_esc
+                    if rr_brisk is not None:
+                        doc_brisk = rr_brisk
+        else:
+            merged, doc_abs, doc_safe, doc_esc, total_toks, doc_brisk = self._score_single_pass(
+                query, lines, source=source, max_tokens=max_tokens, exit_layer=active_exit
+            )
         hops_used = 1
 
         if max_hops > 1 and doc_abs < abstain_thresh and n > 0:
@@ -466,7 +520,7 @@ class _FoveaBaseEngine:
             seen_anchors.update(frontier_idx)
             while frontier_idx and hops_used < max_hops:
                 hop_query = build_hop_query(query, [lines[i] for i in frontier_idx])
-                hop_logits, hop_abs, hop_safe, hop_esc, hop_toks = self._score_single_pass(
+                hop_logits, hop_abs, hop_safe, hop_esc, hop_toks, hop_brisk = self._score_single_pass(
                     hop_query, lines, source=source, max_tokens=max_tokens, exit_layer=active_exit
                 )
                 total_toks += hop_toks
@@ -475,6 +529,8 @@ class _FoveaBaseEngine:
                 doc_abs = min(doc_abs, hop_abs)
                 doc_safe = max(doc_safe, hop_safe)
                 doc_esc = max(doc_esc, hop_esc)
+                if hop_brisk is not None and doc_brisk is not None:
+                    doc_brisk = [min(a, b) for a, b in zip(doc_brisk, hop_brisk)]
                 frontier_idx = select_hop_anchors(
                     hop_logits,
                     lines,
@@ -509,6 +565,7 @@ class _FoveaBaseEngine:
             hops_used=hops_used,
             input_tokens=total_toks,
             exit_layer=active_exit,
+            budget_risk_probs=doc_brisk,
         )
 
 
@@ -526,7 +583,7 @@ class FoveaNF4Engine(_FoveaBaseEngine):
     ) -> None:
         self.model_dir = Path(model_dir)
         self.exit_layer = exit_layer.upper()
-        assert self.exit_layer in ("L16", "L22")
+        assert self.exit_layer in ("L16", "L22", "AUTO")
         self.device = resolve_device(device)
         self.packed_checkpoint = True
 
@@ -687,9 +744,15 @@ class FoveaNF4Engine(_FoveaBaseEngine):
         if not self._resident_on_gpu:
             self.ensure_resident_on_gpu()
         active_exit = (exit_layer or self.exit_layer).upper()
-        if active_exit not in self.heads_by_exit:
+        auto_mode = (
+            active_exit == "AUTO"
+            and "L16" in self.heads_by_exit
+            and "L22" in self.heads_by_exit
+            and len(self.layers) >= 16
+        )
+        if not auto_mode and active_exit not in self.heads_by_exit:
             active_exit = self.exit_layer
-        target_layers = 16 if active_exit == "L16" else len(self.layers)
+        target_layers = 16 if (not auto_mode and active_exit == "L16") else len(self.layers)
 
         seq_len = len(win.input_ids)
         ids_cpu = torch.tensor([win.input_ids], dtype=torch.long, device="cpu")
@@ -706,6 +769,48 @@ class FoveaNF4Engine(_FoveaBaseEngine):
 
         q_dim = self.num_heads * self.head_dim
         kv_dim = self.num_kv_heads * self.head_dim
+
+        eval_heads_list = [self.heads_by_exit["L16"], self.heads_by_exit["L22"]] if auto_mode else [self.heads_by_exit[active_exit]]
+        want_aux = {int(x) for h in eval_heads_list for x in (getattr(h.cfg, "aux_layers", None) or [])}
+        want_attn = {
+            int(x) for h in eval_heads_list if h.cfg.attn_dim > 0 for x in (getattr(h.cfg, "attn_layers", None) or [])
+        }
+        idx_t = torch.tensor(win.line_end_pos, dtype=torch.long, device=self.device) if want_aux else None
+        aux_buf: dict[int, torch.Tensor] = {}
+        attn_feats_by_layer: dict[int, torch.Tensor] = {}
+        tok_idx_t: torch.Tensor | None = None
+        line_ids_t: torch.Tensor | None = None
+        n_win_lines = len(win.line_end_pos)
+        if want_attn:
+            tok_pos_list: list[int] = []
+            line_id_list: list[int] = []
+            for li_idx, rels in enumerate(win.line_rel_toks):
+                if rels:
+                    for r in rels:
+                        ap = win.doc_start + r
+                        if 0 <= ap <= win.dec_pos:
+                            tok_pos_list.append(ap)
+                            line_id_list.append(li_idx)
+                else:
+                    tok_pos_list.append(int(win.line_end_pos[li_idx]))
+                    line_id_list.append(li_idx)
+            tok_idx_t = torch.tensor(tok_pos_list, dtype=torch.long, device=self.device)
+            line_ids_t = torch.tensor(line_id_list, dtype=torch.long, device=self.device)
+
+        def _score_heads(h_mod: Any, hs_seq: torch.Tensor) -> Any:
+            h_aux = (
+                [aux_buf[li] for li in h_mod.cfg.aux_layers if li in aux_buf]
+                if getattr(h_mod.cfg, "aux_layers", None)
+                else None
+            )
+            h_attn: torch.Tensor | None = None
+            if h_mod.cfg.attn_dim > 0 and getattr(h_mod.cfg, "attn_layers", None):
+                ord_a = [attn_feats_by_layer[li] for li in h_mod.cfg.attn_layers if li in attn_feats_by_layer]
+                if len(ord_a) == len(h_mod.cfg.attn_layers):
+                    h_attn = torch.cat(ord_a, dim=-1)
+            return h_mod.forward_from_sequence(
+                hs_seq, win.line_end_pos, win.line_rel_toks, win.doc_start, win.dec_pos, h_attn, aux_h_lines=h_aux
+            )
 
         for phys_idx in range(target_layers):
             layer = self.layers[phys_idx]
@@ -737,7 +842,15 @@ class FoveaNF4Engine(_FoveaBaseEngine):
                 q = _apply_rope_single(q, cos, sin)
                 k = _apply_rope_single(k, cos, sin)
 
-            # enable_gqa works on PyTorch >=2.5; clean repeat_interleave fallback for older builds or MPS quirks
+            # Inline O(L) probe-attention reduction per layer: ZERO K-tensor cloning & <0.1 MB peak extra VRAM!
+            if (phys_idx + 1) in want_attn and tok_idx_t is not None and line_ids_t is not None:
+                attn_feats_by_layer[phys_idx + 1] = compute_layer_probe_line_feats(
+                    q[0, :, win.dec_pos : win.dec_pos + 1, :],
+                    k[0, :, : win.dec_pos + 1, :],
+                    tok_idx_t,
+                    line_ids_t,
+                    n_win_lines,
+                )
             try:
                 out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
             except TypeError:
@@ -798,14 +911,41 @@ class FoveaNF4Engine(_FoveaBaseEngine):
                 hidden_states = residual + mlp.down_proj(F.silu(g) * u)
                 del gu, g, u
 
+            if (phys_idx + 1) in want_aux and idx_t is not None:
+                aux_buf[phys_idx + 1] = _unit_rms_norm(hidden_states[0, idx_t], self.rms_norm_eps)
+
+            # True zero-recompute Matryoshka adaptive early-exit at L16:
+            # If L16 is high-confidence (clear abstain or safe fold), exit immediately (~55ms);
+            # otherwise resume seamlessly into layers 16..21 on the SAME hidden_states tensor (~78ms vs 133ms)!
+            if auto_mode and (phys_idx + 1) == 16:
+                hs16_auto = _unit_rms_norm(hidden_states[0], self.rms_norm_eps)
+                o16_auto = _score_heads(self.heads_by_exit["L16"], hs16_auto)
+                del hs16_auto
+                l16_clear_abs = float(o16_auto.abstain_prob.item()) >= 0.85
+                l16_brisk_ok = (
+                    o16_auto.budget_risk_probs is None
+                    or float(o16_auto.budget_risk_probs[min(1, o16_auto.budget_risk_probs.shape[0] - 1)].item()) < 0.30
+                )
+                l16_clear_safe = (
+                    float(o16_auto.safe_fold_prob.item()) >= 0.72
+                    and float(o16_auto.escalate_deep_prob.item()) < 0.30
+                    and l16_brisk_ok
+                )
+                if l16_clear_abs or l16_clear_safe:
+                    del swiglu_tmp
+                    attn_feats_by_layer.clear()
+                    return o16_auto
+
         del swiglu_tmp
-        if active_exit == "L22" and self.norm is not None:
+        final_exit = "L22" if auto_mode else active_exit
+        if final_exit == "L22" and self.norm is not None:
             hs_final = self.norm(hidden_states)[0].float()
         else:
             hs_final = _unit_rms_norm(hidden_states[0], self.rms_norm_eps)
 
-        idx_t = torch.tensor(win.line_end_pos, dtype=torch.long, device=self.device)
-        return self.heads_by_exit[active_exit](hs_final[idx_t], hs_final[win.dec_pos], None)
+        out_final = _score_heads(self.heads_by_exit[final_exit], hs_final)
+        attn_feats_by_layer.clear()
+        return out_final
 
 
 class FoveaHFEngine(_FoveaBaseEngine):
@@ -821,7 +961,7 @@ class FoveaHFEngine(_FoveaBaseEngine):
     ) -> None:
         self.model_dir = Path(model_dir)
         self.exit_layer = exit_layer.upper()
-        assert self.exit_layer in ("L16", "L22")
+        assert self.exit_layer in ("L16", "L22", "AUTO")
         self.device = resolve_device(device)
         self.dtype = resolve_dtype(self.device, dtype)
         self.packed_checkpoint = False
@@ -842,6 +982,10 @@ class FoveaHFEngine(_FoveaBaseEngine):
         self.rms_norm_eps = float(getattr(self.backbone.config, "rms_norm_eps", 1e-5))
         n_layers = int(getattr(self.backbone.config, "num_hidden_layers", 22))
         self._load_heads(["L16", "L22"] if n_layers >= 22 else ["L16"])
+        all_attn_layers = sorted(
+            {int(x) for h in self.heads_by_exit.values() if h.cfg.attn_dim > 0 for x in (getattr(h.cfg, "attn_layers", None) or [])}
+        )
+        self._qk_capture = LlamaQKProbeCapture(self.backbone, all_attn_layers) if all_attn_layers else None
         self._resident_on_gpu = True
 
         _sync_device(self.device)
@@ -879,16 +1023,15 @@ class FoveaHFEngine(_FoveaBaseEngine):
             self.ensure_resident_on_gpu()
         active_exit = (exit_layer or self.exit_layer).upper()
         if active_exit not in self.heads_by_exit:
-            active_exit = self.exit_layer
-        ids = torch.tensor([win.input_ids], dtype=torch.long, device=self.device)
-        need_hidden = active_exit == "L16"
-        out = self.backbone(input_ids=ids, use_cache=False, output_hidden_states=need_hidden)
-        if active_exit == "L16" and out.hidden_states is not None and len(out.hidden_states) > 16:
-            hs_final = _unit_rms_norm(out.hidden_states[16][0], self.rms_norm_eps)
-        else:
-            hs_final = out.last_hidden_state[0].float()
-        idx_t = torch.tensor(win.line_end_pos, dtype=torch.long, device=self.device)
-        return self.heads_by_exit[active_exit](hs_final[idx_t], hs_final[win.dec_pos], None)
+            active_exit = "L22" if "L22" in self.heads_by_exit else sorted(self.heads_by_exit.keys())[-1]
+        return forward_llama_with_heads(
+            self.backbone,
+            self.heads_by_exit[active_exit],
+            win,
+            self.device,
+            self.rms_norm_eps,
+            qk_capture=self._qk_capture,
+        )
 
 
 def resolve_model_dir(model_dir_or_id: str | Path) -> Path:

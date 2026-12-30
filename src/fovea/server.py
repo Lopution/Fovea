@@ -125,13 +125,15 @@ def resolve_shape_risk_mode(
     is_explicit_file_read: bool,
     intent_hits: int,
     engine_mode: str = "FOCUS_MAP",
+    budget_risk_probs: list[float] | None = None,
 ) -> tuple[str, int]:
-    """Three-way risk router separating `no_match` (aggressive fold) from `uncertain` (widen budget).
+    """Three-way + budget-aware risk router separating `no_match` from `uncertain` / unsafe budgets.
 
     - `no_match`: high-confidence irrelevant output (`abstain>=0.85`, `max_logit<=-1.5`, zero intent hits,
       and not an explicit file read) -> compact to `min(budget_chars, 1400)`.
-    - `uncertain`: ambiguous/OOD/low-confidence (`abstain>=0.45`, `max_logit<0.8`, or low `safe_fold` on read)
-      -> WIDEN budget (`1.75x`, up to `9000` chars) so evidence is never silently dropped.
+    - `uncertain`: ambiguous/OOD/low-confidence (`abstain>=0.45`, `max_logit<0.8`, low `safe_fold` on read,
+      or v0.3 `budget_risk_probs` predicting high miss probability at current budget) -> adaptively WIDEN
+      budget to the smallest safe bin (up to `9000` chars) so evidence is never silently dropped.
     - `safe_fold` / `focus_map`: confident localized match -> normal calibrated budget.
     """
     is_no_match = (
@@ -155,6 +157,23 @@ def resolve_shape_risk_mode(
             max(budget_chars, int(text_len * 0.72)),
         )
         return "uncertain", widened
+
+    # v0.3+/v0.4 budget-aware risk control: P(miss_90% | 10%, 20%, 30%, 50% token budget)
+    if budget_risk_probs and len(budget_risk_probs) >= 4 and text_len > budget_chars:
+        bins = (0.10, 0.20, 0.30, 0.50)
+        cur_frac = budget_chars / max(text_len, 1)
+        cur_idx = 0
+        for bi, bf in enumerate(bins):
+            if cur_frac >= bf:
+                cur_idx = bi
+        if float(budget_risk_probs[cur_idx]) >= 0.35:
+            target_frac = 0.65
+            for bi in range(cur_idx + 1, len(bins)):
+                if float(budget_risk_probs[bi]) < 0.25:
+                    target_frac = bins[bi]
+                    break
+            widened = min(max(budget_chars, int(text_len * target_frac)), 9000)
+            return "uncertain", widened
 
     if safe_fold_prob >= 0.50 and max_logit >= 1.0:
         return "safe_fold", budget_chars
@@ -361,10 +380,12 @@ def _resolve_routing(
     max_hops_override: int | None = None,
 ) -> tuple[str, int]:
     t = (thinking or "low").strip().lower()
-    if exit_override and exit_override.upper() in ("L16", "L22"):
+    if exit_override and exit_override.upper() in ("L16", "L22", "AUTO"):
         ex = exit_override.upper()
     elif t == "fast":
         ex = "L16"
+    elif t in ("balanced", "auto"):
+        ex = "AUTO"
     else:
         ex = state.exit_layer
     if max_hops_override is not None:
@@ -1435,7 +1456,7 @@ async def shape_http(request: Request) -> Response:
             headers={"x-request-id": req_id, "x-spotlight-mode": mode_label},
         )
 
-    # 4. Calibrated Fovea Window Shaper with explicit 3-way risk routing (`no_match` / `uncertain` / `safe_fold`)
+    # 4. Calibrated Fovea Window Shaper with explicit 3-way + budget-aware risk routing
     intent_hits = _count_intent_hits(text, intent or query)
     eff_mode, eff_budget = resolve_shape_risk_mode(
         abstain_prob=float(res.abstain_prob),
@@ -1446,6 +1467,7 @@ async def shape_http(request: Request) -> Response:
         is_explicit_file_read=is_explicit_file_read,
         intent_hits=intent_hits,
         engine_mode=res.mode,
+        budget_risk_probs=res.budget_risk_probs,
     )
 
     prior_w_steps = tuple([*dump_step, *bash_prior_steps, *(("tests",) if existing_test_spill else ())])
@@ -1500,6 +1522,7 @@ async def shape_http(request: Request) -> Response:
             "saved_ratio": saved_ratio,
             "abstain_prob": round(res.abstain_prob, 3),
             "safe_fold_prob": round(res.safe_fold_prob, 3),
+            "budget_risk_probs": [round(float(x), 3) for x in res.budget_risk_probs] if res.budget_risk_probs else None,
             "max_logit": round(max_logit, 3),
             "mode": mode_label,
             "ms": wall_ms,
@@ -1587,7 +1610,7 @@ def main() -> None:
     ap.add_argument(
         "--exit-layer",
         default=os.getenv("FOVEA_EXIT_LAYER", os.getenv("SPOTLIGHT_EXIT_LAYER", "L22")),
-        choices=["L16", "L22"],
+        choices=["L16", "L22", "AUTO"],
     )
     ap.add_argument("--host", default=os.getenv("FOVEA_HOST", os.getenv("SPOTLIGHT_HOST", "127.0.0.1")))
     ap.add_argument("--port", type=int, default=int(os.getenv("FOVEA_PORT", os.getenv("SPOTLIGHT_PORT", "8787"))))

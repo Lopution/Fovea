@@ -57,7 +57,7 @@ Choices:
 Format your response strictly as follows: "The correct answer is (insert answer here)" where the answer is one of A, B, C, or D."""
 
 
-def select_stratified_40(min_chars: int = 40_000, max_chars: int = 310_000) -> list[dict[str, Any]]:
+def select_stratified_40(min_chars: int = 40_000, max_chars: int = 310_000, *, scale: int = 1) -> list[dict[str, Any]]:
     from datasets import load_dataset
 
     ds = load_dataset("THUDM/LongBench-v2", split="train")
@@ -71,7 +71,8 @@ def select_stratified_40(min_chars: int = 40_000, max_chars: int = 310_000) -> l
             by_dom[dom].append(dict(row))
 
     selected: list[dict[str, Any]] = []
-    for dom, quota in TARGET_QUOTAS.items():
+    for dom, base_quota in TARGET_QUOTAS.items():
+        quota = max(1, int(base_quota * max(1, scale)))
         pool = sorted(by_dom[dom], key=lambda r: (len(r["context"]), str(r.get("_id", ""))))
         if len(pool) <= quota:
             picked = pool
@@ -126,24 +127,44 @@ def compile_by_scores(lines: list[str], scores: np.ndarray, budget_chars: int, c
     return "\n".join(out)
 
 
-def run_compile(export_dir: Path, out_jsonl: Path, exit_layer: str = "L22", window_tokens: int = 12288) -> None:
+def run_compile(
+    export_dir: Path,
+    out_jsonl: Path,
+    exit_layer: str = "L22",
+    window_tokens: int = 12288,
+    *,
+    scale: int = 1,
+    global_rerank: bool = False,
+) -> None:
     import torch
     from transformers import AutoTokenizer, LlamaModel
+    from fovea.nf4_engine import load_fovea_engine
     from fovea.prompt import build_sandwich_windows
-    from fovea.runtime import load_heads_checkpoint
+    from fovea.runtime import forward_llama_with_heads, load_heads_checkpoint
     from scripts.eval_ruler_stress import _eval_expectile_policy
 
-    items = select_stratified_40()
-    print(f"Selected {len(items)} stratified LongBench-v2 samples (40K–310K chars)", flush=True)
+    items = select_stratified_40(scale=scale)
+    print(f"Selected {len(items)} stratified LongBench-v2 samples (40K–310K chars, scale={scale})", flush=True)
 
+    use_packed = (export_dir / "model_nf4_packed.safetensors").is_file()
+    engine = None
+    model = None
+    tok = None
+    heads = None
+    policy: dict[str, Any] = {}
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    tok = AutoTokenizer.from_pretrained(export_dir, use_fast=True)
-    model = LlamaModel.from_pretrained(export_dir, dtype=torch.bfloat16, attn_implementation="sdpa").to(device).eval()
-    eps = float(getattr(model.config, "rms_norm_eps", 1e-5))
-    sub = "heads_l16" if exit_layer == "L16" else "heads_l22"
-    heads = load_heads_checkpoint(export_dir / sub, device=device)
-    cfg_j = json.loads((export_dir / sub / "spotlight_config.json").read_text(encoding="utf-8"))
-    policy = (cfg_j.get("meta") or {}).get("policy", {})
+    eps = 1e-5
+    if use_packed:
+        engine = load_fovea_engine(export_dir, exit_layer=exit_layer)
+        policy = engine.policy_by_exit.get(exit_layer, engine.policy)
+    else:
+        tok = AutoTokenizer.from_pretrained(export_dir, use_fast=True)
+        model = LlamaModel.from_pretrained(export_dir, dtype=torch.bfloat16, attn_implementation="sdpa").to(device).eval()
+        eps = float(getattr(model.config, "rms_norm_eps", 1e-5))
+        sub = "heads_l16" if exit_layer == "L16" else "heads_l22"
+        heads = load_heads_checkpoint(export_dir / sub, device=device)
+        cfg_j = json.loads((export_dir / sub / "spotlight_config.json").read_text(encoding="utf-8"))
+        policy = (cfg_j.get("meta") or {}).get("policy", {})
 
     out_jsonl.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
@@ -159,28 +180,29 @@ def run_compile(export_dir: Path, out_jsonl: Path, exit_layer: str = "L22", wind
             # BM25 scores
             bm_sc = bm25_score_lines(q, lines)
 
-            # Fovea-3B scores across non-truncated sliding windows
-            wins = build_sandwich_windows(q, lines, tok, source=it["domain"], max_tokens=window_tokens)
-            merged = np.full(len(lines), -1e9, dtype=np.float32)
-            abs_ps, safe_ps = [], []
-            for w in wins:
-                ids = torch.tensor([w.input_ids], dtype=torch.long, device=device)
-                idx_t = torch.tensor(w.line_end_pos, dtype=torch.long, device=device)
-                out = model(input_ids=ids, use_cache=False, output_hidden_states=(exit_layer == "L16"))
-                if exit_layer == "L16":
-                    xf = out.hidden_states[16][0].float()
-                    hs = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
-                else:
-                    hs = out.last_hidden_state[0].float()
-                ho = heads(hs[idx_t], hs[w.dec_pos], None)
-                merged[w.line_start : w.line_end] = np.maximum(
-                    merged[w.line_start : w.line_end], ho.line_logits.cpu().numpy()
+            # Fovea-3B scores across non-truncated sliding windows (v0.2 & v0.3 pooling_mode compatible)
+            if engine is not None:
+                res = engine.score_document(
+                    q, lines, source=it["domain"], max_tokens=window_tokens, exit_layer=exit_layer, global_rerank=global_rerank
                 )
-                abs_ps.append(float(ho.abstain_prob.item()))
-                safe_ps.append(float(ho.safe_fold_prob.item()))
-
-            doc_abs = min(abs_ps) if abs_ps else 0.0
-            doc_safe = min(safe_ps) if safe_ps else 0.0
+                merged = res.line_logits
+                doc_abs = float(res.abstain_prob)
+                doc_safe = float(res.safe_fold_prob)
+                n_wins = max(1, int(round(res.input_tokens / max(window_tokens, 1))))
+            else:
+                wins = build_sandwich_windows(q, lines, tok, source=it["domain"], max_tokens=window_tokens)
+                n_wins = len(wins)
+                merged = np.full(len(lines), -1e9, dtype=np.float32)
+                abs_ps, safe_ps = [], []
+                for w in wins:
+                    ho = forward_llama_with_heads(model, heads, w, device, eps)
+                    merged[w.line_start : w.line_end] = np.maximum(
+                        merged[w.line_start : w.line_end], ho.line_logits.cpu().numpy()
+                    )
+                    abs_ps.append(float(ho.abstain_prob.item()))
+                    safe_ps.append(float(ho.safe_fold_prob.item()))
+                doc_abs = min(abs_ps) if abs_ps else 0.0
+                doc_safe = min(safe_ps) if safe_ps else 0.0
             is_dialogue = "dialogue" in it["domain"].lower()
             safe_fold = (not is_dialogue) and _eval_expectile_policy(policy, merged, doc_abs, doc_safe)
 
@@ -200,7 +222,7 @@ def run_compile(export_dir: Path, out_jsonl: Path, exit_layer: str = "L22", wind
                 "choice_D": it["choice_D"],
                 "answer": str(it["answer"]).strip().upper(),
                 "raw_chars": len(ctx),
-                "windows": len(wins),
+                "windows": n_wins,
                 "abstain_prob": round(doc_abs, 3),
                 "safe_fold_prob": round(doc_safe, 3),
                 "auto_folded": safe_fold,
@@ -216,7 +238,7 @@ def run_compile(export_dir: Path, out_jsonl: Path, exit_layer: str = "L22", wind
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
             f.flush()
             print(
-                f"  [{idx:2d}/{len(items)}] {it['domain'][:18]:18s} raw={len(ctx):6d} wins={len(wins):2d} "
+                f"  [{idx:2d}/{len(items)}] {it['domain'][:18]:18s} raw={len(ctx):6d} wins={n_wins:2d} "
                 f"4K={len(fovea_4k):5d} ({len(ctx)/max(len(fovea_4k),1):4.1f}x) safe={doc_safe:.2f} auto_fold={safe_fold} "
                 f"elapsed={time.perf_counter()-t0:.0f}s",
                 flush=True,
@@ -356,6 +378,8 @@ def main() -> None:
     ap.add_argument("--export-dir", type=Path, default=None)
     ap.add_argument("--exit-layer", default="L22", choices=["L16", "L22"])
     ap.add_argument("--window-tokens", type=int, default=12288)
+    ap.add_argument("--scale", type=int, default=1, help="Multiplier on stratified quotas (1=n40, 3=n120)")
+    ap.add_argument("--global-rerank", action="store_true", help="Enable L16->L22 two-stage global rerank for packed NF4")
     ap.add_argument("--compiled-jsonl", type=Path, default=Path("artifacts/longbench_v2_compiled.jsonl"))
     ap.add_argument("--report-out", type=Path, default=Path("artifacts/longbench_v2_report.json"))
     ap.add_argument("--backend", default="pi", choices=["pi", "openai"])
@@ -368,7 +392,14 @@ def main() -> None:
 
     if args.compile:
         assert args.export_dir is not None
-        run_compile(args.export_dir, args.compiled_jsonl, exit_layer=args.exit_layer, window_tokens=args.window_tokens)
+        run_compile(
+            args.export_dir,
+            args.compiled_jsonl,
+            exit_layer=args.exit_layer,
+            window_tokens=args.window_tokens,
+            scale=args.scale,
+            global_rerank=args.global_rerank,
+        )
     if args.grade:
         if args.backend == "openai":
             assert args.api_key, "Set --api-key or OPENAI_API_KEY"

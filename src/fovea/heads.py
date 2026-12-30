@@ -16,7 +16,7 @@ Components (~2.6M params = ~5.2 MB FP16, <1.5 ms on GPU for 500 lines):
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import torch
@@ -36,6 +36,11 @@ class HeadConfig:
     abstain_temp: float = 1.0  # post-hoc ECE calibration temperature
     risk_temp: float = 1.0
     layer_tag: str = "L16"  # "L16" or "L22"
+    pooling_mode: str = "end"  # "end" (v0.2), "end_mean", or "multi" (end + mean + query-aware token pooling)
+    num_budget_bins: int = 0  # 0 (v0.2) or 4 (v0.3 token-budget miss risk at 10%/20%/30%/50%)
+    aux_layers: list[int] = field(default_factory=list)  # e.g. [12] for L16, [12, 16] for L22 multi-layer fusion
+    attn_layers: list[int] = field(default_factory=list)  # 1-based layers for O(L) Q_probe @ K^T when attn_dim > 0
+    attn_branch_dropout: float = 0.0  # anti-collapse branch dropout (e.g. 0.50 during training -> dual-mode fallback)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -50,6 +55,7 @@ class SpotlightOutput:
     line_logits: torch.Tensor  # [N]
     abstain_logit: torch.Tensor  # scalar
     risk_logits: torch.Tensor  # [2] -> (safe_fold, escalate_deep)
+    budget_risk_logits: torch.Tensor | None = None  # optional [B] -> P(miss_90% | q, D, budget_b)
 
     @property
     def abstain_prob(self) -> torch.Tensor:
@@ -62,6 +68,10 @@ class SpotlightOutput:
     @property
     def escalate_deep_prob(self) -> torch.Tensor:
         return torch.sigmoid(self.risk_logits[1])
+
+    @property
+    def budget_risk_probs(self) -> torch.Tensor | None:
+        return torch.sigmoid(self.budget_risk_logits) if self.budget_risk_logits is not None else None
 
 
 class _LocalGlobalLineBlock(nn.Module):
@@ -130,13 +140,67 @@ class SpotlightHeads(nn.Module):
                 nn.LayerNorm(cfg.attn_dim),
                 nn.Linear(cfg.attn_dim, d),
                 nn.GELU(),
+                nn.Dropout(cfg.dropout),
                 nn.Linear(d, d),
             )
-            # Learnable fusion gate (starts modest so hidden + attn balance smoothly)
-            self.attn_gate = nn.Parameter(torch.tensor(0.5))
+            # Zero-init gate when anti-collapse dropout is enabled so hidden states lead safely
+            init_g = 0.0 if cfg.attn_branch_dropout > 0.0 else 0.5
+            self.attn_gate = nn.Parameter(torch.tensor(init_g))
         else:
             self.attn_proj = None
             self.register_parameter("attn_gate", None)
+
+        # Optional multi-layer pure hidden-state fusion (zero-init residual gates on e.g. L12 / L16)
+        if cfg.aux_layers:
+            self.aux_projs = nn.ModuleList(
+                [
+                    nn.Sequential(
+                        nn.LayerNorm(cfg.hidden_size),
+                        nn.Linear(cfg.hidden_size, d),
+                        nn.GELU(),
+                        nn.Dropout(cfg.dropout),
+                        nn.Linear(d, d),
+                    )
+                    for _ in cfg.aux_layers
+                ]
+            )
+            self.aux_gates = nn.Parameter(torch.zeros(len(cfg.aux_layers)))
+        else:
+            self.aux_projs = None
+            self.register_parameter("aux_gates", None)
+
+        # Optional v0.3 multi-granularity line pooling (100% pure hidden states, zero attention hooks)
+        if cfg.pooling_mode in ("end_mean", "multi"):
+            self.mean_proj = nn.Sequential(
+                nn.LayerNorm(cfg.hidden_size),
+                nn.Linear(cfg.hidden_size, d),
+                nn.GELU(),
+                nn.Dropout(cfg.dropout),
+                nn.Linear(d, d),
+            )
+            self.mean_gate = nn.Parameter(torch.tensor(0.25))
+        else:
+            self.mean_proj = None
+            self.register_parameter("mean_gate", None)
+
+        if cfg.pooling_mode == "multi":
+            self.qpool_dim = 128
+            self.qpool_q = nn.Sequential(nn.LayerNorm(cfg.hidden_size), nn.Linear(cfg.hidden_size, self.qpool_dim))
+            self.qpool_k = nn.Sequential(nn.LayerNorm(cfg.hidden_size), nn.Linear(cfg.hidden_size, self.qpool_dim))
+            self.qpool_proj = nn.Sequential(
+                nn.LayerNorm(cfg.hidden_size),
+                nn.Linear(cfg.hidden_size, d),
+                nn.GELU(),
+                nn.Dropout(cfg.dropout),
+                nn.Linear(d, d),
+            )
+            self.qpool_gate = nn.Parameter(torch.tensor(0.25))
+        else:
+            self.qpool_dim = 0
+            self.qpool_q = None
+            self.qpool_k = None
+            self.qpool_proj = None
+            self.register_parameter("qpool_gate", None)
 
         # Global-to-line bidirectional conditioning (FiLM-like gated interaction)
         self.g2l_gate = nn.Sequential(
@@ -177,6 +241,16 @@ class SpotlightHeads(nn.Module):
             nn.Dropout(cfg.dropout),
             nn.Linear(d // 2, 2),
         )
+        if cfg.num_budget_bins > 0:
+            self.budget_risk_head = nn.Sequential(
+                nn.LayerNorm(doc_feat_dim),
+                nn.Linear(doc_feat_dim, d // 2),
+                nn.GELU(),
+                nn.Dropout(cfg.dropout),
+                nn.Linear(d // 2, cfg.num_budget_bins),
+            )
+        else:
+            self.budget_risk_head = None
 
     def _pos_features(self, n_lines: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         if n_lines == 1:
@@ -191,20 +265,40 @@ class SpotlightHeads(nn.Module):
         h_line: torch.Tensor,
         h_dec: torch.Tensor,
         a_line: torch.Tensor | None = None,
+        *,
+        h_mean: torch.Tensor | None = None,
+        h_qpool: torch.Tensor | None = None,
+        aux_h_lines: list[torch.Tensor] | None = None,
     ) -> SpotlightOutput:
         """
         Args:
-            h_line: [N, hidden_size]
-            h_dec:  [hidden_size]
-            a_line: optional [N, attn_dim]
+            h_line:  [N, hidden_size] (line-end hidden states)
+            h_dec:   [hidden_size]    (document decision cursor hidden state)
+            a_line:  optional [N, attn_dim]
+            h_mean:  optional [N, hidden_size] (line mean-pooled hidden states)
+            h_qpool: optional [N, hidden_size] (query-aware token-pooled hidden states)
+            aux_h_lines: optional list of [N, hidden_size] auxiliary-layer line-end hidden states
         """
         h_line = h_line.float()
         h_dec = h_dec.float()
         n = h_line.shape[0]
 
         x = self.line_proj(h_line) + self.pos_proj(self._pos_features(n, h_line.device, h_line.dtype))
+        if self.mean_proj is not None and h_mean is not None:
+            x = x + self.mean_gate * self.mean_proj(h_mean.float())
+        if self.qpool_proj is not None and h_qpool is not None:
+            x = x + self.qpool_gate * self.qpool_proj(h_qpool.float())
+        if self.aux_projs is not None and aux_h_lines is not None:
+            for gi, (proj, ah) in enumerate(zip(self.aux_projs, aux_h_lines)):
+                x = x + self.aux_gates[gi] * proj(ah.float())
         if self.attn_proj is not None and a_line is not None:
-            x = x + self.attn_gate * self.attn_proj(a_line.float())
+            drop_attn = (
+                self.training
+                and self.cfg.attn_branch_dropout > 0.0
+                and float(torch.rand(()).item()) < self.cfg.attn_branch_dropout
+            )
+            if not drop_attn:
+                x = x + self.attn_gate * self.attn_proj(a_line.float())
 
         g = self.dec_proj(h_dec)  # [d]
         g_exp = g.unsqueeze(0).expand(n, -1)
@@ -233,13 +327,110 @@ class SpotlightHeads(nn.Module):
 
         doc_feat = torch.cat([g, p_vec, stats], dim=0)
         abstain_logit = self.abstain_head(doc_feat).squeeze(-1) / max(self.cfg.abstain_temp, 1e-4)
-        # Detach doc_feat into risk_head so dynamic risk targets don't distort line ranking representations
-        risk_logits = self.risk_head(doc_feat.detach()) / max(self.cfg.risk_temp, 1e-4)
-        return SpotlightOutput(line_logits=line_logits, abstain_logit=abstain_logit, risk_logits=risk_logits)
+        det_feat = doc_feat.detach()
+        risk_logits = self.risk_head(det_feat) / max(self.cfg.risk_temp, 1e-4)
+        budget_risk_logits = (
+            self.budget_risk_head(det_feat) / max(self.cfg.risk_temp, 1e-4)
+            if self.budget_risk_head is not None
+            else None
+        )
+        return SpotlightOutput(
+            line_logits=line_logits,
+            abstain_logit=abstain_logit,
+            risk_logits=risk_logits,
+            budget_risk_logits=budget_risk_logits,
+        )
+
+    def forward_from_sequence(
+        self,
+        hs_seq: torch.Tensor,
+        line_end_pos: list[int],
+        line_rel_toks: list[list[int]],
+        doc_start: int,
+        dec_pos: int,
+        a_line: torch.Tensor | None = None,
+        *,
+        precomputed_idx: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None = None,
+        aux_h_lines: list[torch.Tensor] | None = None,
+    ) -> SpotlightOutput:
+        """Vectorized single-pass line readout directly from sequence hidden states `[L, H]`."""
+        device = hs_seq.device
+        if precomputed_idx is not None:
+            idx_t, tok_idx, line_ids = precomputed_idx
+        else:
+            idx_t = torch.tensor(line_end_pos, dtype=torch.long, device=device)
+            tok_idx = None
+            line_ids = None
+        h_end = hs_seq[idx_t].float()
+        h_dec = hs_seq[dec_pos].float()
+        if self.cfg.pooling_mode == "end" or self.mean_proj is None:
+            return self.forward(h_end, h_dec, a_line, aux_h_lines=aux_h_lines)
+
+        n_lines = len(line_end_pos)
+        seq_len = hs_seq.shape[0]
+        if tok_idx is None or line_ids is None:
+            tok_pos_list: list[int] = []
+            line_id_list: list[int] = []
+            for li, rels in enumerate(line_rel_toks):
+                if rels:
+                    for r in rels:
+                        ap = doc_start + r
+                        if 0 <= ap < seq_len:
+                            tok_pos_list.append(ap)
+                            line_id_list.append(li)
+                else:
+                    tok_pos_list.append(int(line_end_pos[li]))
+                    line_id_list.append(li)
+            if not tok_pos_list:
+                return self.forward(h_end, h_dec, a_line, h_mean=h_end, h_qpool=h_end, aux_h_lines=aux_h_lines)
+            tok_idx = torch.tensor(tok_pos_list, dtype=torch.long, device=device)
+            line_ids = torch.tensor(line_id_list, dtype=torch.long, device=device)
+        elif tok_idx.numel() == 0:
+            return self.forward(h_end, h_dec, a_line, h_mean=h_end, h_qpool=h_end, aux_h_lines=aux_h_lines)
+
+        hs_tok = hs_seq[tok_idx].float()
+
+        h_mean = torch.zeros((n_lines, hs_tok.shape[-1]), dtype=torch.float32, device=device)
+        counts = torch.zeros((n_lines,), dtype=torch.float32, device=device)
+        h_mean.index_add_(0, line_ids, hs_tok)
+        counts.index_add_(0, line_ids, torch.ones_like(line_ids, dtype=torch.float32))
+        h_mean = h_mean / counts.clamp_min(1.0).unsqueeze(-1)
+
+        h_qpool: torch.Tensor | None = None
+        if self.cfg.pooling_mode == "multi" and self.qpool_q is not None and self.qpool_k is not None:
+            q_vec = self.qpool_q(h_dec)
+            k_tok = self.qpool_k(hs_tok)
+            raw_s = torch.matmul(k_tok, q_vec) / math.sqrt(self.qpool_dim)
+            line_max = torch.full((n_lines,), -1e9, dtype=torch.float32, device=device)
+            line_max.scatter_reduce_(0, line_ids, raw_s, reduce="amax", include_self=True)
+            exp_s = torch.exp((raw_s - line_max[line_ids]).clamp(-20.0, 0.0))
+            line_sum = torch.zeros((n_lines,), dtype=torch.float32, device=device)
+            line_sum.index_add_(0, line_ids, exp_s)
+            attn_w = exp_s / line_sum[line_ids].clamp_min(1e-6)
+            h_qpool = torch.zeros((n_lines, hs_tok.shape[-1]), dtype=torch.float32, device=device)
+            h_qpool.index_add_(0, line_ids, hs_tok * attn_w.unsqueeze(-1))
+
+        return self.forward(h_end, h_dec, a_line, h_mean=h_mean, h_qpool=h_qpool, aux_h_lines=aux_h_lines)
+
+
+def cross_window_margin_loss(
+    pos_gold_logits: torch.Tensor,
+    neg_win_logits: torch.Tensor,
+    *,
+    margin: float = 1.5,
+    k_hard: int = 32,
+) -> torch.Tensor:
+    """Align absolute logit scales across windows by separating positive-window gold lines from hard distractors in negative windows."""
+    if pos_gold_logits.numel() == 0 or neg_win_logits.numel() == 0:
+        return torch.tensor(0.0, device=pos_gold_logits.device if pos_gold_logits.numel() else neg_win_logits.device)
+    k = min(k_hard, int(neg_win_logits.numel()))
+    hard_neg = torch.topk(neg_win_logits, k=k).values
+    diff = pos_gold_logits.unsqueeze(1) - hard_neg.unsqueeze(0)
+    return F.softplus(margin - diff).mean()
 
 
 class SpotlightLoss(nn.Module):
-    """Multi-task ranking + calibrated BCE + abstention + self-calibrated risk gate loss."""
+    """Multi-task ranking + calibrated BCE + abstention + budget-aware risk gate loss."""
 
     def __init__(
         self,
@@ -247,21 +438,31 @@ class SpotlightLoss(nn.Module):
         rank_weight: float = 1.5,
         bce_weight: float = 1.0,
         smooth_weight: float = 0.05,
+        boundary_weight: float = 0.0,
         abstain_weight: float = 1.5,
         risk_weight: float = 0.5,
+        budget_risk_weight: float = 0.4,
         neg_spike_weight: float = 1.0,
         margin: float = 1.5,
         abstain_label_smooth: float = 0.05,
+        pos_weight_mult: float = 2.0,
+        pos_weight_cap: float = 12.0,
+        budget_bins: tuple[float, ...] = (0.10, 0.20, 0.30, 0.50),
     ) -> None:
         super().__init__()
         self.rank_weight = rank_weight
         self.bce_weight = bce_weight
         self.smooth_weight = smooth_weight
+        self.boundary_weight = boundary_weight
         self.abstain_weight = abstain_weight
         self.risk_weight = risk_weight
+        self.budget_risk_weight = budget_risk_weight
         self.neg_spike_weight = neg_spike_weight
         self.margin = margin
         self.abstain_label_smooth = abstain_label_smooth
+        self.pos_weight_mult = pos_weight_mult
+        self.pos_weight_cap = pos_weight_cap
+        self.budget_bins = budget_bins
 
     def forward(
         self,
@@ -270,13 +471,14 @@ class SpotlightLoss(nn.Module):
         is_negative: bool,
         *,
         train_risk: bool = True,
+        line_tok_lens: list[int] | None = None,
+        return_info: bool = True,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         logits = out.line_logits
         n = logits.shape[0]
         device = logits.device
 
         if is_negative:
-            # Force all line logits strongly negative and abstain_logit strongly positive
             zeros = torch.zeros_like(logits)
             l_bce = F.binary_cross_entropy_with_logits(logits, zeros)
             k_spike = min(10, n)
@@ -285,12 +487,16 @@ class SpotlightLoss(nn.Module):
             l_abs = F.binary_cross_entropy_with_logits(
                 out.abstain_logit, torch.tensor(1.0 - self.abstain_label_smooth, device=device)
             )
-            # Negative docs should NEVER safe-fold (or route to abstain, safe_fold target = 0)
             l_risk = (
-                F.binary_cross_entropy_with_logits(
-                    out.risk_logits[0], torch.tensor(0.0, device=device)
-                )
+                F.binary_cross_entropy_with_logits(out.risk_logits[0], torch.tensor(0.0, device=device))
                 if train_risk
+                else torch.tensor(0.0, device=device)
+            )
+            l_brisk = (
+                F.binary_cross_entropy_with_logits(
+                    out.budget_risk_logits, torch.zeros_like(out.budget_risk_logits)
+                )
+                if (train_risk and out.budget_risk_logits is not None)
                 else torch.tensor(0.0, device=device)
             )
             total = (
@@ -298,7 +504,10 @@ class SpotlightLoss(nn.Module):
                 + self.neg_spike_weight * l_spike
                 + 2.0 * self.abstain_weight * l_abs
                 + self.risk_weight * l_risk
+                + self.budget_risk_weight * l_brisk
             )
+            if not return_info:
+                return total, {}
             return total, {
                 "loss": float(total.item()),
                 "bce": float(l_bce.item()),
@@ -311,10 +520,10 @@ class SpotlightLoss(nn.Module):
         pos_idx = torch.nonzero(y > 0.5, as_tuple=False).squeeze(-1)
         neg_idx = torch.nonzero(y <= 0.5, as_tuple=False).squeeze(-1)
 
-        # 1. Focal-weighted BCE (capped pos_weight avoids gradient explosion on 1-line needles)
+        # 1. Calibrated Focal-weighted BCE (v0.3 lowers pos_weight_cap to prevent over-firing false positives)
         n_pos = max(int(pos_idx.numel()), 1)
         n_neg = max(int(neg_idx.numel()), 1)
-        pos_w = min(math.sqrt(n_neg / n_pos) * 2.0, 12.0)
+        pos_w = max(1.0, min(math.sqrt(n_neg / n_pos) * self.pos_weight_mult, self.pos_weight_cap))
         bce_raw = F.binary_cross_entropy_with_logits(
             logits, y, pos_weight=torch.tensor(pos_w, device=device), reduction="none"
         )
@@ -324,20 +533,34 @@ class SpotlightLoss(nn.Module):
 
         # 2. Hard-Negative Pairwise Soft-AUC Ranking Loss
         if pos_idx.numel() > 0 and neg_idx.numel() > 0:
-            s_pos = logits[pos_idx]  # [P]
-            s_neg_all = logits[neg_idx]  # [M]
-            # Focus on hardest top-25% negatives + random subsample for fast O(P * K) cost
+            s_pos = logits[pos_idx]
+            s_neg_all = logits[neg_idx]
             k_hard = min(max(16, int(math.ceil(neg_idx.numel() * 0.25))), 64, neg_idx.numel())
-            s_neg = torch.topk(s_neg_all, k=k_hard).values  # [K]
-            diff = s_pos.unsqueeze(1) - s_neg.unsqueeze(0)  # [P, K]
+            s_neg = torch.topk(s_neg_all, k=k_hard).values
+            diff = s_pos.unsqueeze(1) - s_neg.unsqueeze(0)
             l_rank = F.softplus(self.margin - diff).mean()
         else:
             l_rank = torch.tensor(0.0, device=device)
 
-        # 3. Same-label neighbor smoothness (encourages coherent spans without blurring boundaries)
+        # 3. 1D Span-Coherence & Boundary-Cliff Contrast (100% vectorized, zero GPU-CPU sync!)
+        # Normalizes positive-block coherence separately so long blocks aren't drowned out 20:1 by negative pairs,
+        # and sharpens exact span start/end cliffs (`y[i] != y[i+1]`) for crisp contiguous block decoding.
+        l_boundary = torch.tensor(0.0, device=device)
         if n > 1:
-            same = (y[:-1] == y[1:]).float()
-            l_smooth = (same * (logits[:-1] - logits[1:]).pow(2)).sum() / (same.sum() + 1.0)
+            y_l, y_r = y[:-1], y[1:]
+            diff_adj = logits[:-1] - logits[1:]
+            both_pos = ((y_l > 0.5) & (y_r > 0.5)).float()
+            both_neg = ((y_l <= 0.5) & (y_r <= 0.5)).float()
+            edge = (y_l != y_r).float()
+            l_pos_coh = (both_pos * F.smooth_l1_loss(logits[:-1], logits[1:], beta=0.5, reduction="none")).sum() / (
+                both_pos.sum() + 1.0
+            )
+            l_neg_coh = (both_neg * diff_adj.pow(2)).sum() / (both_neg.sum() + 1.0)
+            l_smooth = 2.0 * l_pos_coh + 0.5 * l_neg_coh
+            if self.boundary_weight > 0.0:
+                sign_edge = torch.where(y_l > 0.5, 1.0, -1.0)
+                signed_gap = sign_edge * diff_adj
+                l_boundary = (edge * F.softplus(self.margin - signed_gap)).sum() / (edge.sum() + 1.0)
         else:
             l_smooth = torch.tensor(0.0, device=device)
 
@@ -346,20 +569,42 @@ class SpotlightLoss(nn.Module):
             out.abstain_logit, torch.tensor(self.abstain_label_smooth, device=device)
         )
 
-        # 5. Self-calibrated Risk Gate target (detached!)
+        # 5. Self-calibrated Risk Gate target + Token-Budget Miss Risk targets (detached!)
+        l_brisk = torch.tensor(0.0, device=device)
         if train_risk and pos_idx.numel() > 0:
             with torch.no_grad():
-                k25 = max(1, int(math.ceil(n * 0.25)))
-                top25 = torch.topk(logits, k=k25).indices
+                order = torch.argsort(logits, descending=True).tolist()
                 gold_set = set(pos_idx.tolist())
-                hit = sum(1 for i in top25.tolist() if i in gold_set)
-                r25 = hit / len(gold_set)
+                tok_lens = line_tok_lens if (line_tok_lens and len(line_tok_lens) == n) else [1] * n
+                total_toks = max(1, sum(tok_lens))
+
+                def _tok_recall(frac: float) -> float:
+                    lim = max(1, int(math.ceil(total_toks * frac)))
+                    acc = 0
+                    hit = 0
+                    for idx_i in order:
+                        if acc > 0 and acc + tok_lens[idx_i] > lim:
+                            continue
+                        acc += tok_lens[idx_i]
+                        if idx_i in gold_set:
+                            hit += 1
+                        if acc >= lim:
+                            break
+                    return hit / len(gold_set)
+
+                r25 = _tok_recall(0.25)
                 y_safe = 1.0 if r25 >= 0.85 else 0.0
                 y_esc = 1.0 if r25 < 0.70 else 0.0
+                if out.budget_risk_logits is not None:
+                    bins = self.budget_bins[: int(out.budget_risk_logits.shape[0])]
+                    y_miss = [1.0 if _tok_recall(b) < 0.90 else 0.0 for b in bins]
+                    y_miss_t = torch.tensor(y_miss, device=device, dtype=torch.float32)
             l_risk = F.binary_cross_entropy_with_logits(
                 out.risk_logits,
                 torch.tensor([y_safe, y_esc], device=device, dtype=torch.float32),
             )
+            if out.budget_risk_logits is not None:
+                l_brisk = F.binary_cross_entropy_with_logits(out.budget_risk_logits, y_miss_t)
         else:
             l_risk = torch.tensor(0.0, device=device)
 
@@ -367,9 +612,13 @@ class SpotlightLoss(nn.Module):
             self.bce_weight * l_bce
             + self.rank_weight * l_rank
             + self.smooth_weight * l_smooth
+            + self.boundary_weight * l_boundary
             + self.abstain_weight * l_abs
             + self.risk_weight * l_risk
+            + self.budget_risk_weight * l_brisk
         )
+        if not return_info:
+            return total, {}
         return total, {
             "loss": float(total.item()),
             "bce": float(l_bce.item()),

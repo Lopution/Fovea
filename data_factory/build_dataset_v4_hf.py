@@ -36,7 +36,10 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from datasets import load_dataset
+try:
+    from datasets import load_dataset  # type: ignore[import-not-found]
+except ImportError:  # Allow importing pure helpers / `--help` in inference-only envs
+    load_dataset = None  # type: ignore[assignment]
 
 from data_factory.schema import SpotlightSample, save_jsonl
 
@@ -71,7 +74,7 @@ def _passes_clean_check(s: SpotlightSample, heldout_6grams: set[str]) -> bool:
         return False
     if any(g < 0 or g >= len(s.lines) for g in s.gold_lines):
         return False
-    if not s.is_negative and len(s.gold_lines) > max(40, int(len(s.lines) * 0.45)):
+    if not s.is_negative and len(s.gold_lines) > max(90, int(len(s.lines) * 0.78)):
         return False
     low = (s.query + "\n" + s.source + "\n" + "\n".join(s.lines[:40])).lower()
     if any(b in low for b in HARD_FORBIDDEN_SUBSTRINGS):
@@ -85,7 +88,7 @@ def _passes_clean_check(s: SpotlightSample, heldout_6grams: set[str]) -> bool:
     return True
 
 
-def _load_heldout_6grams(heldout_path: Path | None) -> set[str]:
+def _load_heldout_6grams(heldout_path: Path | None = None) -> set[str]:
     grams: set[str] = set()
     if heldout_path is None or not heldout_path.is_file():
         return grams
@@ -132,7 +135,7 @@ def _extract_skeleton(lang: str, lines: list[str], max_gold: int = 24) -> list[i
 
 
 TRIVIAL_COMMIT_RE = re.compile(
-    r"^(?:merge\b|wip\b|typo\b|bump\b|fmt\b|format\b|lint\b|update readme|initial commit|first commit|release\s+v?\d)",
+    r"^(?:merge\b|wip\b|typo\b|bump\b|fmt\b|format\b|lint\b|update readme|initial commit|first commit|release\s+v?\d|minor\s+(?:fix|changes?|updates?)$|fix\s+(?:bug|bugs|issue|typo|lint|build|ci)$|cleanup$|refactor(?:ing)?$)",
     re.IGNORECASE,
 )
 

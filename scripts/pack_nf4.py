@@ -15,7 +15,6 @@ import shutil
 import time
 from pathlib import Path
 
-import bitsandbytes as bnb
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
@@ -23,6 +22,8 @@ from transformers import AutoTokenizer, LlamaModel
 
 
 def _quantize_nf4_to_dict(w_fp16: torch.Tensor, prefix: str, out: dict[str, torch.Tensor]) -> None:
+    import bitsandbytes as bnb
+
     p = bnb.nn.Params4bit(
         w_fp16.contiguous(),
         requires_grad=False,
@@ -35,8 +36,8 @@ def _quantize_nf4_to_dict(w_fp16: torch.Tensor, prefix: str, out: dict[str, torc
     del p
 
 
-def _detect_massive_down_layers(src_dir: Path, threshold: float = 120.0) -> list[int]:
-    """Run one 1024-tok forward pass to identify layers with massive SwiGLU -> down_proj activations."""
+def _detect_massive_down_layers(src_dir: Path, threshold: float = 120.0, *, scan_loop2: bool = False) -> list[int]:
+    """Run one 1024-tok forward pass (and optional Loop-2 pass) to detect massive SwiGLU -> down_proj activations."""
     tok = AutoTokenizer.from_pretrained(src_dir)
     m = LlamaModel.from_pretrained(src_dir, dtype=torch.bfloat16, attn_implementation="sdpa").cuda().eval()
     peaks: dict[int, float] = {}
@@ -53,7 +54,9 @@ def _detect_massive_down_layers(src_dir: Path, threshold: float = 120.0) -> list
     sample = "Task: Find bug\nSource: app.py\nOutput:\n" + "\n".join(f"def fn_{i}(x): return x + {i}" for i in range(120))
     ids = torch.tensor([tok.encode(sample)], dtype=torch.long, device="cuda")
     with torch.no_grad():
-        _ = m(input_ids=ids, use_cache=False)
+        h1 = m(input_ids=ids, use_cache=False).last_hidden_state
+        if scan_loop2:
+            _ = m(inputs_embeds=h1, use_cache=False)
     for h in hooks:
         h.remove()
     del m
@@ -69,6 +72,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--src-dir", type=Path, required=True)
     ap.add_argument("--dst-dir", type=Path, required=True)
+    ap.add_argument("--model-version", default="Fovea-3B-v0.3")
+    ap.add_argument("--scan-loop2", action="store_true", help="Also scan Loop-2 (inputs_embeds=h1) down_proj outliers")
     args = ap.parse_args()
 
     t0 = time.perf_counter()
@@ -76,8 +81,8 @@ def main() -> None:
     cfg = json.loads((args.src_dir / "config.json").read_text(encoding="utf-8"))
     num_layers = int(cfg["num_hidden_layers"])
 
-    print("1/3 Scanning down_proj massive-activation layers...")
-    fp16_down_layers = _detect_massive_down_layers(args.src_dir)
+    print("1/3 Scanning down_proj massive-activation layers...", flush=True)
+    fp16_down_layers = _detect_massive_down_layers(args.src_dir, scan_loop2=args.scan_loop2)
 
     # Support either single `model.safetensors` or sharded `model.safetensors.index.json`
     idx_file = args.src_dir / "model.safetensors.index.json"
@@ -156,7 +161,7 @@ def main() -> None:
     )
     meta = {
         "format": "fovea_nf4_packed_v1",
-        "model": "Fovea-3B-v0.1",
+        "model": args.model_version,
         "quant_type": "nf4",
         "double_quant": True,
         "embed_quant": "per_row_int8",

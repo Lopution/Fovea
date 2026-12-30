@@ -13,11 +13,10 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from peft import PeftModel
 from transformers import AutoTokenizer, LlamaModel
 
 from fovea.prompt import build_sandwich_windows
-from fovea.runtime import load_heads_checkpoint, save_heads_checkpoint
+from fovea.runtime import forward_llama_with_heads, load_heads_checkpoint, save_heads_checkpoint
 from scripts.train_lora import load_nanbeige_as_native_llama
 
 
@@ -90,12 +89,7 @@ retry_policies:
 def _check_sanity_cases(model: LlamaModel, heads, tokenizer, device: torch.device, eps: float, tag: str) -> dict:
     def run_doc(q: str, lines: list[str], src: str, keep_frac: float) -> dict:
         w = build_sandwich_windows(q, lines, tokenizer, source=src, max_tokens=4096)[0]
-        ids = torch.tensor([w.input_ids], dtype=torch.long, device=device)
-        idx_t = torch.tensor(w.line_end_pos, dtype=torch.long, device=device)
-        with torch.no_grad():
-            out = model(input_ids=ids, use_cache=False, output_hidden_states=True)
-            hs = _unit_rms_norm(out.hidden_states[16][0], eps) if tag == "L16" else out.last_hidden_state[0].float()
-            ho = heads(hs[idx_t], hs[w.dec_pos], None)
+        ho = forward_llama_with_heads(model, heads, w, device, eps)
         logits = ho.line_logits.cpu().numpy()
         k = max(1, int(round(len(lines) * keep_frac)))
         top = set(np.argsort(-logits)[:k].tolist())
@@ -154,8 +148,10 @@ def main() -> None:
     ap.add_argument("--base-model", default="Nanbeige/Nanbeige4.3-3B")
     ap.add_argument("--ckpt-dir", type=Path, required=True, help="best_dual_lora dir produced by train_lora.py")
     ap.add_argument("--export-dir", type=Path, required=True)
-    ap.add_argument("--version", default="0.2")
+    ap.add_argument("--version", default="0.3")
     args = ap.parse_args()
+
+    from peft import PeftModel
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     heads_l16 = load_heads_checkpoint(args.ckpt_dir / "heads_l16", device=device)
@@ -176,14 +172,13 @@ def main() -> None:
     ]
     win = build_sandwich_windows("Locate timing side-channel in signature check", probe_lines, tokenizer)[0]
     ids = torch.tensor([win.input_ids], dtype=torch.long, device=device)
-    idx_t = torch.tensor(win.line_end_pos, dtype=torch.long, device=device)
 
     with torch.no_grad():
         out_ref = peft_model(input_ids=ids, use_cache=False, output_hidden_states=True)
         h16_ref = _unit_rms_norm(out_ref.hidden_states[16][0], eps)
         h22_ref = out_ref.last_hidden_state[0].float()
-        ref_l16 = heads_l16(h16_ref[idx_t], h16_ref[win.dec_pos], None).line_logits.cpu().numpy()
-        ref_l22 = heads_l22(h22_ref[idx_t], h22_ref[win.dec_pos], None).line_logits.cpu().numpy()
+        ref_l16 = forward_llama_with_heads(peft_model, heads_l16, win, device, eps).line_logits.cpu().numpy()
+        ref_l22 = forward_llama_with_heads(peft_model, heads_l22, win, device, eps).line_logits.cpu().numpy()
 
     merged = peft_model.merge_and_unload().eval()
     # merged is ALREADY a pure native LlamaModel (no lm_head, zero trust_remote_code!)
@@ -203,8 +198,8 @@ def main() -> None:
         out_new = reloaded(input_ids=ids, use_cache=False, output_hidden_states=True)
         h16_new = _unit_rms_norm(out_new.hidden_states[16][0], eps)
         h22_new = out_new.last_hidden_state[0].float()
-        new_l16 = heads_l16(h16_new[idx_t], h16_new[win.dec_pos], None).line_logits.cpu().numpy()
-        new_l22 = heads_l22(h22_new[idx_t], h22_new[win.dec_pos], None).line_logits.cpu().numpy()
+        new_l16 = forward_llama_with_heads(reloaded, heads_l16, win, device, eps).line_logits.cpu().numpy()
+        new_l22 = forward_llama_with_heads(reloaded, heads_l22, win, device, eps).line_logits.cpu().numpy()
 
     sanity_l16 = _check_sanity_cases(reloaded, heads_l16, tokenizer, device, eps, "L16")
     sanity_l22 = _check_sanity_cases(reloaded, heads_l22, tokenizer, device, eps, "L22")
@@ -216,6 +211,12 @@ def main() -> None:
         "license": "Apache-2.0",
         "exported_architecture": "LlamaModel (no lm_head, zero trust_remote_code, Matryoshka L16+L22)",
         "num_hidden_layers": int(reloaded.config.num_hidden_layers),
+        "pooling_mode": heads_l22.cfg.pooling_mode,
+        "num_budget_bins": int(heads_l22.cfg.num_budget_bins),
+        "aux_layers_l16": list(heads_l16.cfg.aux_layers),
+        "aux_layers_l22": list(heads_l22.cfg.aux_layers),
+        "attn_layers_l22": list(heads_l22.cfg.attn_layers),
+        "attn_dim_l22": int(heads_l22.cfg.attn_dim),
         "l16": {
             "hidden_max_diff": round(float((h16_ref - h16_new).abs().max().item()), 6),
             "line_logit_max_diff": round(float(np.max(np.abs(ref_l16 - new_l16))), 6),

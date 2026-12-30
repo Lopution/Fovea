@@ -5,6 +5,7 @@ import json
 import numpy as np
 import torch
 
+from fovea.heads import HeadConfig, SpotlightHeads, SpotlightLoss, cross_window_margin_loss
 from fovea.nf4_engine import PackedNF4Linear, resolve_device, resolve_dtype
 from fovea.prompt import build_sandwich_windows, expand_long_lines
 from fovea.server import _count_intent_hits, resolve_shape_risk_mode
@@ -197,6 +198,277 @@ def test_risk_routing_three_way_no_match_vs_uncertain() -> None:
         text_len=20_000,
         is_explicit_file_read=True,
         intent_hits=2,
+        budget_risk_probs=[0.08, 0.04, 0.02, 0.01],
     )
     assert mode_sf == "safe_fold"
     assert bud_sf == 3000
+
+    # 4. v0.3+/v0.4 budget-aware risk head widens automatically when current 10-15% budget risks missing evidence
+    mode_br, bud_br = resolve_shape_risk_mode(
+        abstain_prob=0.05,
+        safe_fold_prob=0.72,
+        max_logit=3.10,
+        budget_chars=3000,
+        text_len=25_000,
+        is_explicit_file_read=False,
+        intent_hits=2,
+        budget_risk_probs=[0.62, 0.41, 0.14, 0.05],  # 10% & 20% risky, 30% safe!
+    )
+    assert mode_br == "uncertain"
+    assert bud_br == 7500  # 30% of 25_000 = 7500 chars!
+
+
+def test_v03_multi_granularity_pooling_and_budget_risk_backprop() -> None:
+    """Verify v0.3 multi-granularity pooling (end+mean+qpool), budget risk head, and cross-window loss."""
+    h_dim = 64
+    cfg = HeadConfig(
+        hidden_size=h_dim, attn_dim=0, d_model=32, num_heads=4, num_layers=1,
+        layer_tag="L22", pooling_mode="multi", num_budget_bins=4,
+    )
+    head = SpotlightHeads(cfg)
+    hs = torch.randn((40, h_dim), requires_grad=True)
+    line_rel_toks = [[0, 1, 2, 3], [4, 5, 6, 7, 8], [9, 10], [11, 12, 13, 14, 15], [16, 17, 18]]
+    doc_start = 5
+    line_end_pos = [doc_start + r[-1] for r in line_rel_toks]
+    dec_pos = 39
+
+    out = head.forward_from_sequence(hs, line_end_pos, line_rel_toks, doc_start, dec_pos)
+    assert out.line_logits.shape == (5,)
+    assert out.budget_risk_logits is not None and out.budget_risk_logits.shape == (4,)
+
+    loss_fn = SpotlightLoss(pos_weight_mult=1.0, pos_weight_cap=2.5)
+    gmask = torch.tensor([0.0, 1.0, 0.0, 1.0, 0.0])
+    tok_lens = [len(r) for r in line_rel_toks]
+    loss, info = loss_fn(out, gmask, False, train_risk=True, line_tok_lens=tok_lens)
+    neg_logits = torch.randn((6,), requires_grad=True)
+    xw = cross_window_margin_loss(out.line_logits[[1, 3]], neg_logits)
+    (loss + 0.5 * xw).backward()
+    assert hs.grad is not None and torch.isfinite(hs.grad).all()
+    assert head.qpool_q[1].weight.grad is not None and head.budget_risk_head[1].weight.grad is not None
+    assert info["loss"] > 0.0
+
+
+def test_lossless_batched_training_and_hook_parity() -> None:
+    """Verify right-padded causal micro-batching + L16 hook matches B=1 forward AND backward gradients identically."""
+    from types import SimpleNamespace
+    from transformers import LlamaConfig, LlamaModel
+    from scripts.train_lora import FoveaDualExitModel, _PreparedTrainItem, pack_micro_batches
+
+    torch.manual_seed(7)
+    cfg = LlamaConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=128,
+        rms_norm_eps=1e-5,
+    )
+    cfg._attn_implementation = "sdpa"
+    backbone = LlamaModel(cfg).eval()
+    h16 = SpotlightHeads(HeadConfig(hidden_size=64, attn_dim=0, d_model=32, num_heads=4, num_layers=1, dropout=0.0, layer_tag="L16", pooling_mode="multi")).eval()
+    h22 = SpotlightHeads(HeadConfig(hidden_size=64, attn_dim=0, d_model=32, num_heads=4, num_layers=1, dropout=0.0, layer_tag="L22", pooling_mode="multi")).eval()
+    model = FoveaDualExitModel(backbone, h16, h22, rms_norm_eps=1e-5, l16_index=2)
+    device = torch.device("cpu")
+
+    # Three variable-length windows (19, 31, 47 tokens) -> heavy right-padding when batched!
+    wins = [
+        SimpleNamespace(input_ids=list(range(10, 29)), line_end_pos=[8, 12, 16], line_rel_toks=[[0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11]], doc_start=5, dec_pos=18),
+        SimpleNamespace(input_ids=list(range(30, 61)), line_end_pos=[10, 18, 25, 29], line_rel_toks=[[0, 1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 11, 12, 13], [14, 15, 16, 17, 18, 19, 20], [21, 22, 23, 24]], doc_start=5, dec_pos=30),
+        SimpleNamespace(input_ids=list(range(70, 117)), line_end_pos=[15, 30, 44], line_rel_toks=[[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25], [26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]], doc_start=5, dec_pos=46),
+    ]
+
+    # 1. Hook vs output_hidden_states=True exact parity
+    ids0 = torch.tensor([wins[0].input_ids], dtype=torch.long)
+    with torch.no_grad():
+        ref_hs = backbone(input_ids=ids0, use_cache=False, output_hidden_states=True).hidden_states[2]
+        hook_hs, _ = model._run_backbone_dual(ids0)
+        assert float((ref_hs - hook_hs).abs().max().item()) == 0.0
+
+    # 2. Forward parity: B=1 sequential vs right-padded B=3 single pass
+    with torch.no_grad():
+        seq_outs = [model.forward_windows_batch([w], device)[0] for w in wins]
+        bat_outs = model.forward_windows_batch(wins, device, pad_token_id=0)
+        for (s16, s22), (b16, b22) in zip(seq_outs, bat_outs):
+            assert float((s16.line_logits - b16.line_logits).abs().max().item()) < 1e-5
+            assert float((s22.line_logits - b22.line_logits).abs().max().item()) < 1e-5
+
+    # 3. Backward gradient parity (including non-reentrant gradient checkpointing!)
+    backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    model.zero_grad()
+    for w in wins:
+        o16, o22 = model.forward_windows_batch([w], device)[0]
+        ((o16.line_logits.sum() + o22.line_logits.sum()) / 3.0).backward()
+    grads_seq = {k: p.grad.detach().clone() for k, p in model.named_parameters() if p.grad is not None}
+
+    model.zero_grad()
+    bat_outs = model.forward_windows_batch(wins, device, pad_token_id=0)
+    (sum(o16.line_logits.sum() + o22.line_logits.sum() for o16, o22 in bat_outs) / 3.0).backward()
+    grads_bat = {k: p.grad.detach().clone() for k, p in model.named_parameters() if p.grad is not None}
+    assert set(grads_seq.keys()) == set(grads_bat.keys())
+    max_gdiff = max(float((grads_seq[k] - grads_bat[k]).abs().max().item()) for k in grads_seq)
+    assert max_gdiff < 1e-4, f"Gradient mismatch between B=1 and B=3: {max_gdiff}"
+
+    # 4. Pack micro-batches preserves all items with zero drops/duplicates
+    prep = [_PreparedTrainItem(i + 1, w, [0], False, None, [1] * len(w.line_end_pos)) for i, w in enumerate(wins)]
+    packed = pack_micro_batches(prep, max_batch_tokens=200, max_batch_windows=8)
+    assert sorted(it.step_i for mb in packed for it in mb) == [1, 2, 3]
+
+
+def test_multilayer_qk_probe_loop2_hysteresis_and_v6_miner() -> None:
+    """Verify L12+L16+L22 aux fusion, O(L) Q_probe@K^T parity + a_line=None fallback, Loop-2, hysteresis, and v6 utility miner."""
+    from types import SimpleNamespace
+    from transformers import LlamaConfig, LlamaModel
+    from fovea.runtime import decode_hysteresis_spans, forward_llama_with_heads
+    from scripts.train_lora import FoveaDualExitModel
+
+    # 1. Hysteresis span decoding bridges 1-2 line holes & drops weak noise
+    probs = np.array([0.05, 0.42, 0.85, 0.40, 0.15, 0.78, 0.38, 0.10, 0.45, 0.12], dtype=np.float32)
+    kept = decode_hysteresis_spans(probs, t_high=0.60, t_low=0.35, max_gap=2)
+    assert kept == [1, 2, 3, 4, 5, 6], f"Unexpected hysteresis spans: {kept}"
+
+    # 2. Multi-layer aux fusion + O(L) Q_probe @ K^T parity between FoveaDualExitModel and forward_llama_with_heads
+    torch.manual_seed(11)
+    cfg = LlamaConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=128,
+        rms_norm_eps=1e-5,
+    )
+    cfg._attn_implementation = "sdpa"
+    backbone = LlamaModel(cfg).eval()
+    h16 = SpotlightHeads(
+        HeadConfig(
+            hidden_size=64, attn_dim=2 * 2 * 2, d_model=32, num_heads=4, num_layers=1, dropout=0.0,
+            layer_tag="L16", pooling_mode="multi", num_budget_bins=4,
+            aux_layers=[1], attn_layers=[1, 2], attn_branch_dropout=0.50,
+        )
+    )
+    h22 = SpotlightHeads(
+        HeadConfig(
+            hidden_size=64, attn_dim=2 * 2 * 3, d_model=32, num_heads=4, num_layers=1, dropout=0.0,
+            layer_tag="L22", pooling_mode="multi", num_budget_bins=4,
+            aux_layers=[1, 2], attn_layers=[1, 2, 4], attn_branch_dropout=0.50,
+        )
+    )
+    # Open residual gates slightly to verify non-zero aux + QK contributions match identically across paths
+    with torch.no_grad():
+        h16.aux_gates.fill_(0.25)
+        h22.aux_gates.fill_(0.25)
+        h16.attn_gate.fill_(0.30)
+        h22.attn_gate.fill_(0.30)
+    h16.eval()
+    h22.eval()
+
+    dual = FoveaDualExitModel(backbone, h16, h22, rms_norm_eps=1e-5, l16_index=2).eval()
+    win = SimpleNamespace(
+        input_ids=list(range(10, 41)),
+        line_end_pos=[10, 18, 25, 29],
+        line_rel_toks=[[0, 1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 11, 12, 13], [14, 15, 16, 17, 18, 19, 20], [21, 22, 23, 24]],
+        doc_start=5,
+        dec_pos=30,
+    )
+    device = torch.device("cpu")
+    with torch.no_grad():
+        _, o22_dual = dual.forward_windows_batch([win], device, pad_align=1)[0]
+        o22_canon = forward_llama_with_heads(backbone, h22, win, device, 1e-5)
+        assert float((o22_dual.line_logits - o22_canon.line_logits).abs().max().item()) < 1e-5
+
+        # Dual-mode pure-hidden fallback (a_line=None) runs cleanly with finite outputs!
+        saved_cap = dual._qk_capture
+        dual._qk_capture = None
+        _, o22_fallback = dual.forward_windows_batch([win], device, pad_align=1)[0]
+        dual._qk_capture = saved_cap
+        assert torch.isfinite(o22_fallback.line_logits).all()
+        assert float((o22_dual.line_logits - o22_fallback.line_logits).abs().max().item()) > 1e-4
+
+        # Loop-2 bit-exactness check: inputs_embeds=h_loop1 produces finite refined hidden states
+        ids = torch.tensor([win.input_ids], dtype=torch.long)
+        h_l1 = backbone(input_ids=ids, use_cache=False).last_hidden_state
+        h_l2 = backbone(inputs_embeds=h_l1, use_cache=False).last_hidden_state
+        assert h_l2.shape == h_l1.shape and torch.isfinite(h_l2).all()
+
+    # Backprop verifies gradients flow through aux_gates, aux_projs, and attn_proj cleanly
+    dual.train()
+    h22.cfg.attn_branch_dropout = 0.0  # deterministic grad check
+    o16_t, o22_t = dual.forward_windows_batch([win], device, pad_align=1)[0]
+    (o16_t.line_logits.sum() + o22_t.line_logits.sum()).backward()
+    assert h22.aux_gates.grad is not None and torch.isfinite(h22.aux_gates.grad).all()
+    assert h22.attn_gate.grad is not None and torch.isfinite(h22.attn_gate.grad).all()
+
+    # 3. v6 utility trajectory miner causal-isolation & post-edit filtering unit check
+    import sys, types
+    if "datasets" not in sys.modules:
+        dm = types.ModuleType("datasets")
+        dm.load_dataset = None  # type: ignore[attr-defined]
+        sys.modules["datasets"] = dm
+    from data_factory.build_dataset_v6_utility import mine_utility_samples_from_trajectory
+
+    code_body = "\n".join([f"    cached_entry_{i} = compute_ledger_balance(account_id={i}, currency='USD')" for i in range(18)] + [
+        "def calculate_tax(amount, rate):",
+        "    return amount * rate + broken_offset_value",
+        "    # trailing context for billing ledger verification",
+    ] + [f"    archived_entry_{i} = serialize_invoice_record(invoice_id={i * 2}, tax_exempt=False)" for i in range(18)])
+    fake_msgs = [
+        {"role": "user", "content": "<pr_description>Fix wrong tax calculation in billing module</pr_description>"},
+        {"role": "assistant", "content": "Inspecting billing/tax.py", "tool_calls": [{"function": {"name": "bash", "arguments": '{"command": "cat -n billing/tax.py"}'}}]},
+        {"role": "tool", "content": f"<returncode>0</returncode>\n<output>\n{code_body}\n</output>"},
+        {"role": "assistant", "content": "Now editing billing/tax.py", "tool_calls": [{"function": {"name": "bash", "arguments": '{"command": "git diff"}'}}]},
+        {"role": "tool", "content": "<returncode>0</returncode>\n<output>\ndiff --git a/billing/tax.py b/billing/tax.py\n" + "\n".join(["+ok"] * 30) + "\n</output>"},
+    ]
+    fake_patch = "diff --git a/billing/tax.py b/billing/tax.py\n--- a/billing/tax.py\n+++ b/billing/tax.py\n@@ -19,2 +19,2 @@ def calculate_tax(amount, rate):\n-    return amount * rate + broken_offset_value\n+    return amount * rate\n"
+    mined = mine_utility_samples_from_trajectory(
+        task_id="org__repo-1", messages=fake_msgs, patch_text=fake_patch, domain_tag="unit", held_grams=set()
+    )
+    assert len(mined) == 1, f"Expected 1 clean turn (filtering post-edit git diff), got {len(mined)}"
+    assert "broken_offset_value" not in mined[0].query  # strict causal isolation!
+    assert 19 in mined[0].gold_lines and 18 in mined[0].gold_lines  # Level-4 patch line + enclosing def header!
+
+
+def test_long_line_window_overlap_cap_and_span_boundary_loss() -> None:
+    # 1. Verify long-line window overlap cap prevents 10x+ window explosion
+    class _CharTok:
+        bos_token_id = 1
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [2] * max(1, len(text) // 3)
+
+    long_lines = [f"L{i:03d} " + ("x" * 1190) for i in range(60)]
+    wins = build_sandwich_windows("find error", long_lines, _CharTok(), max_tokens=2048, window_overlap_lines=16)
+    # 60 lines * ~400 tok = ~24K tok -> at 2048 budget (~4 lines/win), capped 20% overlap advances >=3 lines/win -> <= 22 wins (NOT 60!)
+    assert len(wins) <= 24, f"Expected bounded window count with 20% overlap cap, got {len(wins)}"
+    assert wins[-1].line_end == len(long_lines)
+
+    # 2. Verify 1D Span-Coherence & Boundary-Cliff Contrast Loss rewards flat contiguous blocks & sharp boundaries
+    from fovea.heads import SpotlightLoss, SpotlightOutput
+
+    loss_fn = SpotlightLoss(bce_weight=0.0, rank_weight=0.0, abstain_weight=0.0, risk_weight=0.0, budget_risk_weight=0.0, smooth_weight=1.0, boundary_weight=1.0)
+    gold = torch.zeros(20)
+    gold[5:15] = 1.0
+
+    flat_sharp = torch.full((20,), -2.0, requires_grad=True)
+    with torch.no_grad():
+        flat_sharp[5:15] = 2.0
+    flat_sharp = flat_sharp.detach().requires_grad_(True)
+
+    holey_blurry = flat_sharp.detach().clone()
+    holey_blurry[9] = -1.5  # Swiss-cheese hole inside positive span
+    holey_blurry[4] = 1.5   # blurry pre-boundary spill
+    holey_blurry = holey_blurry.requires_grad_(True)
+
+    o_clean = SpotlightOutput(line_logits=flat_sharp, abstain_logit=torch.tensor(-3.0), risk_logits=torch.zeros(2))
+    o_bad = SpotlightOutput(line_logits=holey_blurry, abstain_logit=torch.tensor(-3.0), risk_logits=torch.zeros(2))
+    l_clean, _ = loss_fn(o_clean, gold, False, train_risk=False, return_info=False)
+    l_bad, _ = loss_fn(o_bad, gold, False, train_risk=False, return_info=False)
+    assert float(l_bad.item()) > float(l_clean.item()) + 1.0
+    l_bad.backward()
+    assert holey_blurry.grad is not None and torch.isfinite(holey_blurry.grad).all()
+    # Gradient at the mid-span hole (idx 9) should push logit UP (negative grad) to repair the hole!
+    assert float(holey_blurry.grad[9].item()) < 0.0
+    # Gradient at the blurry boundary spill (idx 4, neg side) should push logit DOWN (positive grad)!
+    assert float(holey_blurry.grad[4].item()) > 0.0

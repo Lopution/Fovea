@@ -280,7 +280,10 @@ def build_sandwich_windows(
         )
         if end >= n:
             break
-        step = max(1, (end - cur) - window_overlap_lines)
+        # Never let fixed line overlap eat >20% of a long-line window (prevents 10x+ window explosion!)
+        win_lines = end - cur
+        eff_overlap = min(window_overlap_lines, max(1, win_lines // 5)) if win_lines > 1 else 0
+        step = max(1, win_lines - eff_overlap)
         cur += step
 
     return windows

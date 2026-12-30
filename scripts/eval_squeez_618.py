@@ -31,6 +31,7 @@ from fovea.omp_shaper import (
     shape_test_run,
     shape_window_calibrated,
 )
+from fovea.runtime import decode_hysteresis_spans, decode_viterbi_spans
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -376,6 +377,7 @@ def main() -> None:
     ap.add_argument("--dtype", default="auto")
     ap.add_argument("--max-samples", type=int, default=0)
     ap.add_argument("--with-background", action="store_true", help="Append truncated background_task to query")
+    ap.add_argument("--global-rerank", action="store_true", help="Enable L16->L22 two-stage global rerank on multi-window docs")
     args = ap.parse_args()
 
     rows = [
@@ -429,7 +431,7 @@ def main() -> None:
 
         # Fovea L22
         t0 = time.perf_counter()
-        r22 = engine.score_document(q_full, lines, source=src, exit_layer="L22", max_hops=1)
+        r22 = engine.score_document(q_full, lines, source=src, exit_layer="L22", max_hops=1, global_rerank=args.global_rerank)
         ms22 = (time.perf_counter() - t0) * 1000.0
         l22_logits_all.append(r22.line_logits.astype(np.float32))
         l22_abs_all.append(float(r22.abstain_prob))
@@ -484,9 +486,10 @@ def main() -> None:
     abs_auc_l16 = abstain_auroc(is_neg_flags, l16_abs_all)
 
     # 2. Fixed-budget curves (Token-budget & Line-budget Recall + Full-Evidence Retention)
+    m_tag = pathlib.Path(args.model).name.replace("-NF4-Packed", "")
     budget_reports = [
-        eval_fixed_budget_curves(rows, l22_logits_all, line_tok_lens, name="Fovea-v0.2-L22 (Pure Neural)"),
-        eval_fixed_budget_curves(rows, l16_logits_all, line_tok_lens, name="Fovea-v0.2-L16 (Pure Neural)"),
+        eval_fixed_budget_curves(rows, l22_logits_all, line_tok_lens, name=f"{m_tag}-L22 (Pure Neural)"),
+        eval_fixed_budget_curves(rows, l16_logits_all, line_tok_lens, name=f"{m_tag}-L16 (Pure Neural)"),
         eval_fixed_budget_curves(rows, bm25_scores_all, line_tok_lens, name="BM25 Lexical"),
     ]
 
@@ -494,7 +497,7 @@ def main() -> None:
     squeez_tables: list[dict[str, Any]] = []
 
     # 3a. Pure Neural L22 probability threshold sweep (with & without abstain gate)
-    for prob_th in (0.30, 0.40, 0.50, 0.60, 0.70, 0.80):
+    for prob_th in (0.30, 0.40, 0.50, 0.60, 0.70, 0.75, 0.80, 0.85, 0.90):
         for abs_gate in (None, 0.50, 0.70):
             preds: list[list[str]] = []
             for row, lg, ab in zip(rows, l22_logits_all, l22_abs_all):
@@ -507,8 +510,34 @@ def main() -> None:
             tag = f"Fovea-L22 p>={prob_th:.2f}" + (f" abs<{abs_gate:.2f}" if abs_gate is not None else " (no abs)")
             squeez_tables.append(eval_predictions(rows, preds, name=tag))
 
-    # 3b. Pure Neural L16 at p>=0.50 & 0.60
-    for prob_th in (0.50, 0.60):
+    # 3b. Hysteresis & Structure-Aware Viterbi global MAP contiguous-span decoding (0.1 ms, zero extra model cost!)
+    for t_hi, t_lo, gap in ((0.65, 0.35, 2), (0.70, 0.40, 2), (0.75, 0.50, 2), (0.80, 0.55, 2), (0.85, 0.60, 1)):
+        preds = []
+        for row, lg, ab in zip(rows, l22_logits_all, l22_abs_all):
+            if ab >= 0.50:
+                preds.append([])
+                continue
+            lines = row["tool_output"].split("\n")
+            kept = decode_hysteresis_spans(_sigmoid(lg), t_high=t_hi, t_low=t_lo, max_gap=gap)
+            preds.append([lines[i] for i in kept])
+        squeez_tables.append(
+            eval_predictions(rows, preds, name=f"Fovea-L22 Hysteresis({t_hi:.2f}/{t_lo:.2f}/g{gap}) abs<0.50")
+        )
+    for tau, lam in ((0.0, 0.9), (0.3, 1.3), (0.8, 1.0), (1.2, 1.0), (1.6, 1.0), (1.2, 1.5)):
+        preds = []
+        for row, lg, ab in zip(rows, l22_logits_all, l22_abs_all):
+            if ab >= 0.50:
+                preds.append([])
+                continue
+            lines = row["tool_output"].split("\n")
+            kept = decode_viterbi_spans(lg, tau=tau, switch_penalty=lam, lines=lines, struct_aware=True)
+            preds.append([lines[i] for i in kept])
+        squeez_tables.append(
+            eval_predictions(rows, preds, name=f"Fovea-L22 StructViterbi(t={tau:+.1f}/l={lam:.1f}) abs<0.50")
+        )
+
+    # 3c. Pure Neural L16 at p>=0.50..0.80
+    for prob_th in (0.50, 0.60, 0.75, 0.80):
         preds = []
         for row, lg, ab in zip(rows, l16_logits_all, l16_abs_all):
             if ab >= 0.50:
@@ -539,8 +568,11 @@ def main() -> None:
             preds.append(apply_omp_shaper(row, _sigmoid(lg), budget_ratio=br))
         squeez_tables.append(eval_predictions(rows, preds, name=f"Fovea-L22 + omp_shaper ({int(br*100)}% budget)"))
 
-    # Pick best Pure Neural L22 config by span_f1 for worst-20 error analysis
-    l22_only = [t for t in squeez_tables if t["name"].startswith("Fovea-L22 p>=")]
+    # Pick best Pure Neural L22 config (single-threshold OR hysteresis span decoding) by span_f1
+    l22_only = [
+        t for t in squeez_tables
+        if t["name"].startswith(("Fovea-L22 p>=", "Fovea-L22 Hysteresis(", "Fovea-L22 StructViterbi("))
+    ]
     best_l22 = max(l22_only, key=lambda x: x["span_f1"])
 
     # Worst-20 positive samples by ROC-AUC

@@ -27,7 +27,7 @@ from transformers import AutoTokenizer, LlamaModel
 from fovea.metrics import bm25_score_lines
 from fovea.nf4_engine import FoveaNF4Engine
 from fovea.prompt import build_sandwich_windows
-from fovea.runtime import build_hop_query, load_heads_checkpoint, select_hop_anchors
+from fovea.runtime import build_hop_query, forward_llama_with_heads, load_heads_checkpoint, select_hop_anchors
 
 HAYSTACK_SENTENCES = [
     "Distributed consensus protocols balance tail latency against strict linearizability during network partitions.",
@@ -291,15 +291,7 @@ def main() -> None:
             m_arr = np.full(len(lines_in), -1e9, dtype=np.float32)
             a_ps, s_ps = [], []
             for w in wins:
-                ids = torch.tensor([w.input_ids], dtype=torch.long, device=device)
-                idx_t = torch.tensor(w.line_end_pos, dtype=torch.long, device=device)
-                out = model(input_ids=ids, use_cache=False, output_hidden_states=(args.exit_layer == "L16"))
-                if args.exit_layer == "L16":
-                    xf = out.hidden_states[16][0].float()
-                    hs = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
-                else:
-                    hs = out.last_hidden_state[0].float()
-                ho = heads(hs[idx_t], hs[w.dec_pos], None)
+                ho = forward_llama_with_heads(model, heads, w, device, eps)
                 m_arr[w.line_start : w.line_end] = np.maximum(
                     m_arr[w.line_start : w.line_end], ho.line_logits.cpu().numpy()
                 )
