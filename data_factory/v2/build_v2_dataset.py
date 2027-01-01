@@ -28,7 +28,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from data_factory.schema import SpotlightSample, save_jsonl
+from data_factory.schema import FoveaSample, save_jsonl
 from data_factory.v2.audit_dataset import audit_dataset
 from data_factory.v2.builders_l0 import (
     build_l0_code_patch_ast,
@@ -66,15 +66,15 @@ def _load_default_quarantine() -> QuarantineRegistry:
 
 
 def _stratified_split_by_entity(
-    all_samples: list[SpotlightSample],
+    all_samples: list[FoveaSample],
     *,
     val_select_frac: float = 0.08,
     val_calib_frac: float = 0.14,
     seed: int = 42,
-) -> tuple[list[SpotlightSample], list[SpotlightSample], list[SpotlightSample]]:
+) -> tuple[list[FoveaSample], list[FoveaSample], list[FoveaSample]]:
     """Split cleanly by coarse entity (`repo` or `doc_id`) so no document/repo EVER straddles splits."""
     rng = random.Random(seed)
-    entity_groups: dict[str, list[SpotlightSample]] = {}
+    entity_groups: dict[str, list[FoveaSample]] = {}
     for s in all_samples:
         ek = str((s.meta or {}).get("repo") or (s.meta or {}).get("doc_id") or s.sample_id).lower()
         entity_groups.setdefault(ek, []).append(s)
@@ -125,7 +125,7 @@ def main() -> None:
     qreg.save(args.out_dir / "quarantine_registry.json")
     print(f"[Quarantine] Loaded {len(qreg.blocked_repos)} blocked repos, {len(qreg.red_13grams)} red 13-grams", flush=True)
 
-    all_samples: list[SpotlightSample] = []
+    all_samples: list[FoveaSample] = []
     expected_domains = [
         "l0_academic_qasper",
         "l0_legal_contracts",

@@ -336,7 +336,7 @@ def test_split_crc_infeasible_and_stage01_fixes() -> None:
 
 def test_redteam_blockers_mb1_mb2_mb3_mb4_regressions(tmp_path: Path) -> None:
     """Verify M-B2 BPE query offset bounds, M-B3/has_line_labels loss+eval, M-B4 server+calibration roundtrip."""
-    from data_factory.schema import SpotlightSample, save_jsonl
+    from data_factory.schema import FoveaSample, save_jsonl
     from fovea.server import resolve_shape_risk_mode
     from fovea.v1 import FoveaV1Output
     from scripts.fit_v1_calibration import calibrate_v1_bundle
@@ -434,13 +434,13 @@ def test_redteam_blockers_mb1_mb2_mb3_mb4_regressions(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     calib_samples = [
-        SpotlightSample(sample_id=f"p{i}", domain="code", source="a.py", query="find bug", lines=["a = 1", "return 1/0", "b = 2"], gold_lines=[1], is_negative=False, meta={"cognitive": {"is_closed": 1.0, "conflict_or_override": 0.0}})
+        FoveaSample(sample_id=f"p{i}", domain="code", source="a.py", query="find bug", lines=["a = 1", "return 1/0", "b = 2"], gold_lines=[1], is_negative=False, meta={"cognitive": {"is_closed": 1.0, "conflict_or_override": 0.0}})
         for i in range(6)
     ] + [
-        SpotlightSample(sample_id=f"n{i}", domain="code", source="b.py", query="find auth", lines=["x = 1", "y = 2", "z = 3"], gold_lines=[], is_negative=True, meta={"cognitive": {"is_closed": 1.0, "conflict_or_override": 0.0}})
+        FoveaSample(sample_id=f"n{i}", domain="code", source="b.py", query="find auth", lines=["x = 1", "y = 2", "z = 3"], gold_lines=[], is_negative=True, meta={"cognitive": {"is_closed": 1.0, "conflict_or_override": 0.0}})
         for i in range(6)
     ] + [
-        SpotlightSample(sample_id=f"u{i}", domain="meeting", source="m.txt", query="summarize all", lines=["m1", "m2", "m3"], gold_lines=[], is_negative=False, meta={"cognitive": {"is_closed": 0.0, "conflict_or_override": 0.0}})
+        FoveaSample(sample_id=f"u{i}", domain="meeting", source="m.txt", query="summarize all", lines=["m1", "m2", "m3"], gold_lines=[], is_negative=False, meta={"cognitive": {"is_closed": 0.0, "conflict_or_override": 0.0}})
         for i in range(2)
     ]
     cal_path = tmp_path / "val_calib.jsonl"

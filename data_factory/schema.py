@@ -8,7 +8,7 @@ from typing import Any
 
 
 @dataclass
-class SpotlightSample:
+class FoveaSample:
     sample_id: str
     domain: str  # code_lookup | hard_bug | diff | log | config_doc | path_find | compact
     source: str
@@ -24,12 +24,12 @@ class SpotlightSample:
         return json.dumps(asdict(self), ensure_ascii=False)
 
     @classmethod
-    def from_json(cls, line: str) -> "SpotlightSample":
+    def from_json(cls, line: str) -> "FoveaSample":
         d = json.loads(line)
         return cls(**d)
 
 
-def save_jsonl(samples: list[SpotlightSample], path: str | Path) -> None:
+def save_jsonl(samples: list[FoveaSample], path: str | Path) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("w", encoding="utf-8") as f:
@@ -37,12 +37,12 @@ def save_jsonl(samples: list[SpotlightSample], path: str | Path) -> None:
             f.write(s.to_json() + "\n")
 
 
-def load_jsonl(path: str | Path) -> list[SpotlightSample]:
+def load_jsonl(path: str | Path) -> list[FoveaSample]:
     p = Path(path)
-    out: list[SpotlightSample] = []
+    out: list[FoveaSample] = []
     with p.open("r", encoding="utf-8") as f:
         for ln in f:
             ln = ln.strip()
             if ln:
-                out.append(SpotlightSample.from_json(ln))
+                out.append(FoveaSample.from_json(ln))
     return out

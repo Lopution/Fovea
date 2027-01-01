@@ -15,7 +15,7 @@ if TYPE_CHECKING:
         register_backend,
     )
     from fovea.device import resolve_device, resolve_dtype
-    from fovea.heads import HeadConfig, SpotlightHeads, SpotlightLoss, SpotlightOutput
+    from fovea.heads import HeadConfig, FoveaHeads, FoveaLoss, FoveaOutput
     from fovea.metrics import abstain_auroc, compute_ece, recall_at_frac, roc_auc_score
     from fovea.nf4_engine import FoveaHFEngine, FoveaNF4Engine, load_fovea_engine
     from fovea.prompt import PromptWindow, build_sandwich_windows
@@ -31,9 +31,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "resolve_device": ("fovea.device", "resolve_device"),
     "resolve_dtype": ("fovea.device", "resolve_dtype"),
     "HeadConfig": ("fovea.heads", "HeadConfig"),
-    "SpotlightHeads": ("fovea.heads", "SpotlightHeads"),
-    "SpotlightLoss": ("fovea.heads", "SpotlightLoss"),
-    "SpotlightOutput": ("fovea.heads", "SpotlightOutput"),
+    "FoveaHeads": ("fovea.heads", "FoveaHeads"),
+    "FoveaLoss": ("fovea.heads", "FoveaLoss"),
+    "FoveaOutput": ("fovea.heads", "FoveaOutput"),
     "abstain_auroc": ("fovea.metrics", "abstain_auroc"),
     "compute_ece": ("fovea.metrics", "compute_ece"),
     "recall_at_frac": ("fovea.metrics", "recall_at_frac"),

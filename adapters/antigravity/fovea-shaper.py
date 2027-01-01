@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Antigravity PostToolUse transparent `omp`-grade Spotlight shaper.
+"""Antigravity PostToolUse transparent `omp`-grade Fovea shaper.
 
 Automatically shapes large `read_file` / `view_file`, `run_command`, and MCP (`call_mcp_tool` /
-`read_resource`) results in place via `overwriteResult` using the local Fovea-3B-v0.2 daemon
+`read_resource`) results in place via `overwriteResult` using the local Fovea daemon
 (`http://127.0.0.1:8787/v1/shape`):
   - Full `oh-my-pi` safety invariants:
       * Structural code outlining (`source_whole` >200L & >5.5K, incl. `.dart`) + `<=9K` outline exemption.
@@ -32,11 +32,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-SPOTLIGHT_URL = os.getenv("FOVEA_URL", os.getenv("SPOTLIGHT_LOCAL_URL", "http://127.0.0.1:8787")).rstrip("/") + "/v1/shape"
+FOVEA_URL = os.getenv("FOVEA_URL", "http://127.0.0.1:8787").rstrip("/") + "/v1/shape"
 HTTP_TIMEOUT_S = 15.0
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-_SEEN_DIR = Path("/tmp/spotlight-hook-seen")
+_SEEN_DIR = Path("/tmp/fovea-hook-seen")
 _MAX_FILE_BYTES = 8 * 1024 * 1024
 _MAX_READ_GPU_CHARS = 256_000
 _MAX_CMD_GPU_CHARS = 64_000
@@ -115,9 +115,9 @@ _SOURCE_EXT_RE = re.compile(
 _DOC_EXT_RE = re.compile(r"\.(?:md|mdx|rst)$", re.IGNORECASE)
 _BARE_DELIM_RE = re.compile(r"^[{}()\[\];,.*|:=+\-`\"'\\/#\s]*$")
 _SEARCH_CMD_RE = re.compile(r"(?:^|[;&|]\s*)(?:rg|grep|egrep|fgrep|fd|find|git\s+grep|git\s+ls-files)\b")
-_SPOTLIGHT_CMD_RE = re.compile(r"(?:^|[|;&]\s*)(?:[^\s|;&]*\/)?spotlight(?:\s|$)")
+_FOVEA_CMD_RE = re.compile(r"(?:^|[|;&]\s*)(?:[^\s|;&]*\/)?fovea(?:\s|$)")
 _SPILL_PATH_RE = re.compile(
-    r"(?:\.local/share/(?:fovea|local-spotlight)/spills/spotlight-[a-zA-Z0-9_-]+\.log|\.system_generated/steps/\d+/output\.txt)"
+    r"(?:\.local/share/fovea/spills/fovea-[a-zA-Z0-9_-]+\.log|\.system_generated/steps/\d+/output\.txt)"
 )
 _TEST_CMD_RE = re.compile(
     r"(?:^|[;&|\n]\s*)(?:[A-Za-z_]\w*=\S+\s+|systemd-run\s+(?:--\S+(?:=\S+)?|-p\s+\S+|\s)+|"
@@ -841,7 +841,7 @@ def _call_shape(body: dict[str, Any], timeout: float = HTTP_TIMEOUT_S) -> dict[s
     if len(raw) >= 16384:
         data = gzip.compress(raw, compresslevel=1)
         headers["Content-Encoding"] = "gzip"
-    req = urllib.request.Request(SPOTLIGHT_URL, data=data, headers=headers, method="POST")
+    req = urllib.request.Request(FOVEA_URL, data=data, headers=headers, method="POST")
     try:
         with _OPENER.open(req, timeout=timeout) as resp:
             if resp.status != 200:
@@ -857,7 +857,7 @@ def _clip_for_gpu(text: str, max_chars: int = _MAX_CMD_GPU_CHARS) -> tuple[str, 
     half = max_chars // 2 - 100
     head = text[:half]
     tail = text[-half:]
-    return f"{head}\n… [middle {len(text) - 2 * half:,} chars omitted before Spotlight ranking]\n{tail}", True
+    return f"{head}\n… [middle {len(text) - 2 * half:,} chars omitted before Fovea ranking]\n{tail}", True
 
 
 def handle_read_file(
@@ -1090,7 +1090,7 @@ def handle_read_file(
     step_label = "outline" if "outline" in steps else ("doc-fold" if "docs" in steps else "shaped")
     dedup_note = ", `↺ [A-B]` = already shown" if "↺ [" in shaped_body else ""
     header = (
-        f"[Spotlight-{step_label} read_file: {raw_path} (lines {first_line}-{last_line}/{total_file_lines}, "
+        f"[Fovea-{step_label} read_file: {raw_path} (lines {first_line}-{last_line}/{total_file_lines}, "
         f"kept {res.get('kept_lines')}/{res.get('total_lines')}, -{saved_ratio * 100:.0f}%, "
         f"{float(res.get('latency_ms') or 0):.0f}ms)]\n"
         f"# `… [lines A-B]` / `… [A-B]` = folded/omitted{dedup_note}. Batch any needed `[A-B]` range reads in parallel.\n"
@@ -1156,7 +1156,7 @@ def handle_mcp_result(
         return {}
 
     server = str(args.get("ServerName") or "").strip()
-    if server.lower() == "spotlight":
+    if server.lower() == "fovea":
         return {}
 
     if tool_name == "call_mcp_tool":
@@ -1241,7 +1241,7 @@ def handle_mcp_result(
 
     final_spill = spill_ref or res.get("spill_path")
     footer = (
-        f"\n# [Spotlight-shaped {label}: kept {res.get('kept_lines')}/{len(body_lines)} lines "
+        f"\n# [Fovea-shaped {label}: kept {res.get('kept_lines')}/{len(body_lines)} lines "
         f"(-{saved_ratio * 100:.0f}%, {float(res.get('latency_ms') or 0):.0f}ms)"
         + (f" | full output: {final_spill} | read a specific `… [A-B]` range only if needed]" if final_spill else "]")
     )
@@ -1393,7 +1393,7 @@ def handle_run_command(
     shape_fn=_call_shape,
 ) -> dict[str, str]:
     cmd = str(args.get("CommandLine") or args.get("command") or "").strip()
-    if not cmd or _SPOTLIGHT_CMD_RE.search(cmd) or args.get("IsDaemon"):
+    if not cmd or _FOVEA_CMD_RE.search(cmd) or args.get("IsDaemon"):
         return {}
     is_page_back = _is_page_back_cmd(cmd)
 
@@ -1660,7 +1660,7 @@ def handle_run_command(
     final_spill = spill_ref or res.get("spill_path")
     step_tag = "+".join(steps) if steps else "shaped"
     footer = (
-        f"\n# [Spotlight-{step_tag} run_command: kept {res.get('kept_lines')}/{len(body_lines)} lines "
+        f"\n# [Fovea-{step_tag} run_command: kept {res.get('kept_lines')}/{len(body_lines)} lines "
         f"(-{saved_ratio * 100:.0f}%, {float(res.get('latency_ms') or 0):.0f}ms)"
         + (f" | full output: {final_spill} | read a specific `… [A-B]` range only if needed]" if final_spill else "]")
     )
@@ -1708,7 +1708,7 @@ def _self_test() -> int:
         # 1. Whole source >200L & >5.5K -> routes as `source_whole` (outline!)
         fake_called.clear()
         r = handle_read_file({"conversationId": cid, "lastUserInput": "find line_99"}, {"Path": str(big)}, shape_fn=fake_shape)
-        if "overwriteResult" not in r or "Spotlight-outline read_file" not in r["overwriteResult"] or fake_called[-1]["shape_kind"] != "source_whole":
+        if "overwriteResult" not in r or "Fovea-outline read_file" not in r["overwriteResult"] or fake_called[-1]["shape_kind"] != "source_whole":
             failures += 1; print("FAIL 1: whole source >200L should route as source_whole outline", r)
 
         # 2. Fold recovery: re-reading a range overlapping folded_spans (<=12K) -> 100% verbatim untouched (0 calls!)
@@ -1720,7 +1720,7 @@ def _self_test() -> int:
         # 3. Whole Markdown doc >100L & >6K -> routes as `doc_whole`
         fake_called.clear()
         r = handle_read_file({"conversationId": cid, "lastUserInput": "check Heading 40"}, {"Path": str(doc)}, shape_fn=fake_shape)
-        if "overwriteResult" not in r or "Spotlight-doc-fold read_file" not in r["overwriteResult"] or fake_called[-1]["shape_kind"] != "doc_whole":
+        if "overwriteResult" not in r or "Fovea-doc-fold read_file" not in r["overwriteResult"] or fake_called[-1]["shape_kind"] != "doc_whole":
             failures += 1; print("FAIL 3: whole doc >100L should route as doc_whole", r)
 
         # 4. Small source (180L <= 200L) -> untouched {}
@@ -1790,7 +1790,7 @@ def _self_test() -> int:
 
         # 10. Spill page-back via bash `sed -n` -> 100% verbatim; `grep` on spill path still shapes!
         fake_called.clear()
-        spill_fake = str(Path.home() / ".local" / "share" / "fovea" / "spills" / "spotlight-abc123.log")
+        spill_fake = str(Path.home() / ".local" / "share" / "fovea" / "spills" / "fovea-abc123.log")
         r_pb = handle_run_command(
             {"conversationId": cid, "result": big_out},
             {"CommandLine": f"sed -n '1,150p' {spill_fake}"},
@@ -1825,7 +1825,7 @@ def _self_test() -> int:
         if "1." not in ct or "4." not in ct or "7." not in ct:
             failures += 1; print("FAIL 12a: multi-issue compaction should preserve items 1..7", ct)
 
-        # 13. Large MCP result shapes Task-First & spotlight MCP untouched
+        # 13. Large MCP result shapes Task-First & fovea MCP untouched
         big_doc = "\n".join(f"Section {i}: documentation details about SliverMasonryGrid layout padding_{i}" for i in range(150))
         fake_called.clear()
         r_mcp = handle_mcp_result(
@@ -1836,8 +1836,8 @@ def _self_test() -> int:
         )
         if "overwriteResult" not in r_mcp or fake_called[-1].get("allow_prefix_cache") is not False:
             failures += 1; print("FAIL 13a: MCP should shape Task-First", r_mcp)
-        if handle_mcp_result({"result": big_doc}, "call_mcp_tool", {"ServerName": "spotlight", "ToolName": "spotlight_read"}, shape_fn=fake_shape) != {}:
-            failures += 1; print("FAIL 13b: spotlight MCP should never double-shape")
+        if handle_mcp_result({"result": big_doc}, "call_mcp_tool", {"ServerName": "fovea", "ToolName": "fovea_read"}, shape_fn=fake_shape) != {}:
+            failures += 1; print("FAIL 13b: fovea MCP should never double-shape")
 
         # 14. Spill/step output.txt page-back: lossless \r progress collapse without GPU shaping, clean spill untouched
         step_dir = Path(td) / ".system_generated" / "steps" / "99"
@@ -1861,7 +1861,7 @@ def _self_test() -> int:
                 if sf.exists():
                     sf.unlink()
 
-    print(f"{19 - failures}/19 omp-grade spotlight-shaper self-test cases passed")
+    print(f"{19 - failures}/19 omp-grade fovea-shaper self-test cases passed")
     return 1 if failures else 0
 
 

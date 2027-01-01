@@ -48,15 +48,15 @@ fovea serve --model Lopution/Fovea --port 8787
 
 单个常驻进程同时提供四类接口：
 - `POST /v1/shape` — 神经打分 + 结构化裁剪接口（Pi 与 Antigravity 适配器接入）
-- `GET/POST /v1/spotlight` — 100% 协议兼容 [`oh-my-pi`](https://github.com/can1357/oh-my-pi)
-- `POST /mcp` — Streamable HTTP MCP 工具（`spotlight_read`、`spotlight_find`、`spotlight_search`、`spotlight_rank`）
+- `GET/POST /v1/rank` — 多探针语义排序端点
+- `POST /mcp` — Streamable HTTP MCP 工具（`fovea_read`、`fovea_find`、`fovea_search`、`fovea_rank`）
 - `POST /v1/offload` 与 `GET /health` — 手动/自动显存卸载与健康诊断
 
 ### 3. 接入 Coding Agent
 
 - **Pi (`1.10+`)**：`pi -e adapters/pi/fovea-pi-ext.ts ...`
 - **Antigravity**：在 `hooks.json` 的 `PostToolUse` 中挂载 `adapters/antigravity/fovea-shaper.py`
-- **MCP 客户端 / `oh-my-pi`**：指向 `http://127.0.0.1:8787/mcp` 或 `http://127.0.0.1:8787/v1/spotlight`
+- **MCP 客户端 / HTTP 调用方**：指向 `http://127.0.0.1:8787/mcp` 或 `http://127.0.0.1:8787/v1/rank`
 - **命令行管道**：`fovea shape -i "排查重试退避配置" src/client.py`
 
 完整配置片段见 [`adapters/README.md`](adapters/README.md)，独立 Python 调用样例见 [`examples/`](examples/)。
@@ -179,9 +179,9 @@ Fovea/
 │   ├── nf4_engine.py       # 通用推理引擎：打包 NF4（Triton W4A8 + 纯 PyTorch）与标准 HF AutoModel
 │   ├── triton_w4a8.py      # 可选 Triton W4A8 与 NF4->FP16 加速核（NVIDIA SM>=7.5）
 │   ├── omp_shaper.py       # 源码大纲、Markdown 折叠、0ms 测试规则、无损转储压紧、跨轮 seen 去重
-│   ├── server.py           # 常驻 HTTP + MCP + /v1/spotlight 服务
+│   ├── server.py           # 常驻 HTTP + MCP + /v1/rank 服务
 │   ├── cli.py              # `fovea serve | shape | doctor`
-│   ├── heads.py            # Matryoshka SpotlightHeads 与校准损失
+│   ├── heads.py            # Matryoshka FoveaHeads 与校准损失
 │   ├── prompt.py           # 精确行尾对齐的三明治滑窗构造
 │   ├── runtime.py          # 多跳前沿锚点扩展与 Checkpoint 读写
 │   └── metrics.py          # 精确平局处理 ROC-AUC、Recall@frac、ECE 与 Okapi BM25
@@ -199,4 +199,4 @@ Fovea/
 
 ## 许可证与致谢
 
-本项目基于 [Apache-2.0 协议](LICENSE) 开源。模型基于 [Nanbeige4.3-3B](https://huggingface.co/Nanbeige/Nanbeige4.3-3B) 微调；工具输出安全不变量与 `/v1/spotlight` 协议兼容设计受 [`can1357/oh-my-pi`](https://github.com/can1357/oh-my-pi) 启发。
+本项目基于 [Apache-2.0 协议](LICENSE) 开源；工具输出安全不变量设计受 [`can1357/oh-my-pi`](https://github.com/can1357/oh-my-pi) 启发。

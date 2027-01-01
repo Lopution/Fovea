@@ -41,7 +41,7 @@ try:
 except ImportError:  # Allow importing pure helpers / `--help` in inference-only envs
     load_dataset = None  # type: ignore[assignment]
 
-from data_factory.schema import SpotlightSample, save_jsonl
+from data_factory.schema import FoveaSample, save_jsonl
 
 # Optional contamination guard substrings (extend via env/config if evaluating private repos)
 HARD_FORBIDDEN_SUBSTRINGS: tuple[str, ...] = ()
@@ -65,7 +65,7 @@ def _is_ood_hash(key: str, mod: int = 10) -> bool:
     return int(hashlib.md5(key.encode("utf-8", errors="ignore")).hexdigest()[:8], 16) % mod == 0
 
 
-def _passes_clean_check(s: SpotlightSample, heldout_6grams: set[str]) -> bool:
+def _passes_clean_check(s: FoveaSample, heldout_6grams: set[str]) -> bool:
     if len(s.lines) < 3 or not s.query.strip():
         return False
     if not s.is_negative and not s.gold_lines:
@@ -150,10 +150,10 @@ def build_commitpack_domains(
     n_multi_per_lang: int = 56,
     n_explore_per_lang: int = 64,
     n_path_total: int = 320,
-) -> tuple[list[SpotlightSample], list[SpotlightSample]]:
+) -> tuple[list[FoveaSample], list[FoveaSample]]:
     langs = ["python", "go", "rust", "typescript", "dart", "c++", "java", "shell"]
-    train_out: list[SpotlightSample] = []
-    ood_out: list[SpotlightSample] = []
+    train_out: list[FoveaSample] = []
+    ood_out: list[FoveaSample] = []
 
     all_paths_tr: list[tuple[str, str]] = []
     all_paths_oo: list[tuple[str, str]] = []
@@ -260,7 +260,7 @@ def build_commitpack_domains(
                 if rng.random() < 0.15:
                     q = f"sed -n '1,{len(r['old_lines'])}p' {r['file']} | {q}"
                 dst_list.append(
-                    SpotlightSample(
+                    FoveaSample(
                         sample_id=f"cploc_{lang}_{split_name}_{i:04d}",
                         domain="commit_code_loc",
                         difficulty="hard",
@@ -281,7 +281,7 @@ def build_commitpack_domains(
                 if q_toks and any(w in joined1 for w in q_toks[:3]):
                     continue
                 dst_list.append(
-                    SpotlightSample(
+                    FoveaSample(
                         sample_id=f"cploc_neg_{lang}_{split_name}_{i:04d}",
                         domain="commit_code_loc",
                         difficulty="hard",
@@ -331,7 +331,7 @@ def build_commitpack_domains(
                 if len(combined) < 35 or ((not is_neg) and not gold_d):
                     continue
                 dst_list.append(
-                    SpotlightSample(
+                    FoveaSample(
                         sample_id=f"cpdiff_{lang}_{split_name}_{i:04d}",
                         domain="commit_diff_review",
                         difficulty="hard",
@@ -367,7 +367,7 @@ def build_commitpack_domains(
                 if len(combined) < 350 or len(combined) > 1550 or ((not is_neg) and not gold_m):
                     continue
                 dst_list.append(
-                    SpotlightSample(
+                    FoveaSample(
                         sample_id=f"cpmulti_{lang}_{split_name}_{i:04d}",
                         domain="commit_multifile",
                         difficulty="hard",
@@ -402,7 +402,7 @@ def build_commitpack_domains(
                     f"sed -n '1,{len(flines)}p' {fpath} | Understand the main structure and key functions in {fname}",
                 ])
                 dst_list.append(
-                    SpotlightSample(
+                    FoveaSample(
                         sample_id=f"explore_{lang}_{split_name}_{exp_cnt:04d}",
                         domain="multilang_explore",
                         difficulty="medium",
@@ -437,7 +437,7 @@ def build_commitpack_domains(
             rng.shuffle(listing)
             gold = [] if is_neg else [listing.index(target_path)]
             dst_list.append(
-                SpotlightSample(
+                FoveaSample(
                     sample_id=f"cppath_{split_name}_{i:04d}",
                     domain="commit_path_find",
                     difficulty="medium",
@@ -453,7 +453,7 @@ def build_commitpack_domains(
     return train_out, ood_out
 
 
-def build_codesearchnet_domain(rng: random.Random, n_train: int = 640, n_ood: int = 56) -> tuple[list[SpotlightSample], list[SpotlightSample]]:
+def build_codesearchnet_domain(rng: random.Random, n_train: int = 640, n_ood: int = 56) -> tuple[list[FoveaSample], list[FoveaSample]]:
     t0 = time.perf_counter()
     ds = load_dataset("sentence-transformers/codesearchnet", "pair", split="train", streaming=True)
     pool_tr: list[tuple[str, list[str]]] = []
@@ -496,7 +496,7 @@ def build_codesearchnet_domain(rng: random.Random, n_train: int = 640, n_ood: in
             if len(lines) < 80 or ((not is_neg) and not gold):
                 continue
             dst.append(
-                SpotlightSample(
+                FoveaSample(
                     sample_id=f"csn_{split_name}_{i:04d}",
                     domain="codesearchnet",
                     difficulty="medium",
@@ -511,12 +511,12 @@ def build_codesearchnet_domain(rng: random.Random, n_train: int = 640, n_ood: in
     return out_tr, out_oo
 
 
-def build_hotpot_domain(rng: random.Random, n_train: int = 720, n_ood: int = 64) -> tuple[list[SpotlightSample], list[SpotlightSample]]:
+def build_hotpot_domain(rng: random.Random, n_train: int = 720, n_ood: int = 64) -> tuple[list[FoveaSample], list[FoveaSample]]:
     out = {}
     for split_name, hf_split, target_n in (("tr", "train", n_train), ("oo", "validation", n_ood)):
         t0 = time.perf_counter()
         ds = load_dataset("hotpotqa/hotpot_qa", "distractor", split=hf_split, streaming=True)
-        res: list[SpotlightSample] = []
+        res: list[FoveaSample] = []
         n_neg = max(2, int(round(target_n * 0.20)))
         n_pos = target_n - n_neg
         pos_c = neg_c = 0
@@ -547,7 +547,7 @@ def build_hotpot_domain(rng: random.Random, n_train: int = 720, n_ood: int = 64)
             if len(lines) < 30 or ((not make_neg) and len(gold) < 2):
                 continue
             res.append(
-                SpotlightSample(
+                FoveaSample(
                     sample_id=f"hotpot_{split_name}_{len(res):04d}",
                     domain="hotpot_multihop",
                     difficulty="hard",
@@ -568,12 +568,12 @@ def build_hotpot_domain(rng: random.Random, n_train: int = 720, n_ood: int = 64)
     return out["tr"], out["oo"]
 
 
-def build_musique_domain(rng: random.Random, n_train: int = 560, n_ood: int = 56) -> tuple[list[SpotlightSample], list[SpotlightSample]]:
+def build_musique_domain(rng: random.Random, n_train: int = 560, n_ood: int = 56) -> tuple[list[FoveaSample], list[FoveaSample]]:
     out = {}
     for split_name, hf_split, target_n in (("tr", "train", n_train), ("oo", "validation", n_ood)):
         t0 = time.perf_counter()
         ds = load_dataset("bdsaglam/musique", "default", split=hf_split, streaming=True)
-        res: list[SpotlightSample] = []
+        res: list[FoveaSample] = []
         n_neg_cap = max(4, int(round(target_n * 0.28)))
         n_pos_cap = target_n - n_neg_cap
         pos_c = neg_c = 0
@@ -604,7 +604,7 @@ def build_musique_domain(rng: random.Random, n_train: int = 560, n_ood: int = 56
             if len(lines) < 40 or (ans_able and not gold):
                 continue
             res.append(
-                SpotlightSample(
+                FoveaSample(
                     sample_id=f"musique_{split_name}_{len(res):04d}",
                     domain="musique_multihop",
                     difficulty="hard",
@@ -625,13 +625,13 @@ def build_musique_domain(rng: random.Random, n_train: int = 560, n_ood: int = 56
     return out["tr"], out["oo"]
 
 
-def build_qasper_domain(rng: random.Random, n_train: int = 440, n_ood: int = 48) -> tuple[list[SpotlightSample], list[SpotlightSample]]:
+def build_qasper_domain(rng: random.Random, n_train: int = 440, n_ood: int = 48) -> tuple[list[FoveaSample], list[FoveaSample]]:
     out = {}
     for split_name, pq_split, target_n in (("tr", "train", n_train), ("oo", "validation", n_ood)):
         t0 = time.perf_counter()
         url = f"hf://datasets/allenai/qasper@refs/convert/parquet/qasper/{pq_split}/0000.parquet"
         ds = load_dataset("parquet", data_files=url, split="train", streaming=True)
-        res: list[SpotlightSample] = []
+        res: list[FoveaSample] = []
         n_neg_cap = max(4, int(round(target_n * 0.22)))
         n_pos_cap = target_n - n_neg_cap
         pos_c = neg_c = 0
@@ -664,7 +664,7 @@ def build_qasper_domain(rng: random.Random, n_train: int = 440, n_ood: int = 48)
                     if neg_c >= n_neg_cap:
                         continue
                     res.append(
-                        SpotlightSample(
+                        FoveaSample(
                             sample_id=f"qasper_{split_name}_{len(res):04d}",
                             domain="qasper_paper",
                             difficulty="hard",
@@ -690,7 +690,7 @@ def build_qasper_domain(rng: random.Random, n_train: int = 440, n_ood: int = 48)
                     if not (1 <= len(gold) <= 18):
                         continue
                     res.append(
-                        SpotlightSample(
+                        FoveaSample(
                             sample_id=f"qasper_{split_name}_{len(res):04d}",
                             domain="qasper_paper",
                             difficulty="hard",
@@ -708,7 +708,7 @@ def build_qasper_domain(rng: random.Random, n_train: int = 440, n_ood: int = 48)
     return out["tr"], out["oo"]
 
 
-def build_squad_v2_domain(rng: random.Random, n_train: int = 520, n_ood: int = 56) -> tuple[list[SpotlightSample], list[SpotlightSample]]:
+def build_squad_v2_domain(rng: random.Random, n_train: int = 520, n_ood: int = 56) -> tuple[list[FoveaSample], list[FoveaSample]]:
     """Packed long docs with 50% official SQuAD v2 adversarial unanswerables (same paragraph IS present!)."""
     out = {}
     for split_name, hf_split, target_n in (("tr", "train", n_train), ("oo", "validation", n_ood)):
@@ -729,7 +729,7 @@ def build_squad_v2_domain(rng: random.Random, n_train: int = 520, n_ood: int = 5
             if len(pos_rows) >= target_n and len(neg_rows) >= target_n and len(all_paras) >= 350:
                 break
 
-        res: list[SpotlightSample] = []
+        res: list[FoveaSample] = []
         half = target_n // 2
         for is_neg, src_rows in ((False, pos_rows[:half]), (True, neg_rows[: target_n - half])):
             for r in src_rows:
@@ -754,7 +754,7 @@ def build_squad_v2_domain(rng: random.Random, n_train: int = 520, n_ood: int = 5
                 if (not is_neg) and not gold:
                     continue
                 res.append(
-                    SpotlightSample(
+                    FoveaSample(
                         sample_id=f"squad2_{split_name}_{len(res):04d}",
                         domain="squad_v2_long",
                         difficulty="hard" if is_neg else "medium",
@@ -771,7 +771,7 @@ def build_squad_v2_domain(rng: random.Random, n_train: int = 520, n_ood: int = 5
     return out["tr"], out["oo"]
 
 
-def build_cmrc2018_domain(rng: random.Random, n_train: int = 440, n_ood: int = 48) -> tuple[list[SpotlightSample], list[SpotlightSample]]:
+def build_cmrc2018_domain(rng: random.Random, n_train: int = 440, n_ood: int = 48) -> tuple[list[FoveaSample], list[FoveaSample]]:
     out = {}
     for split_name, hf_split, target_n in (("tr", "train", n_train), ("oo", "validation", n_ood)):
         t0 = time.perf_counter()
@@ -790,7 +790,7 @@ def build_cmrc2018_domain(rng: random.Random, n_train: int = 440, n_ood: int = 4
             if len(rows) >= target_n * 2 and len(all_ctxs) >= 200:
                 break
         rng.shuffle(rows)
-        res: list[SpotlightSample] = []
+        res: list[FoveaSample] = []
         n_neg = max(2, int(round(target_n * 0.20)))
         for idx, r in enumerate(rows):
             if len(res) >= target_n:
@@ -820,7 +820,7 @@ def build_cmrc2018_domain(rng: random.Random, n_train: int = 440, n_ood: int = 4
             if (not is_neg) and not gold:
                 continue
             res.append(
-                SpotlightSample(
+                FoveaSample(
                     sample_id=f"cmrc_zh_{split_name}_{len(res):04d}",
                     domain="cmrc2018_zh",
                     difficulty="medium",
@@ -837,7 +837,7 @@ def build_cmrc2018_domain(rng: random.Random, n_train: int = 440, n_ood: int = 4
     return out["tr"], out["oo"]
 
 
-def build_tatqa_domain(rng: random.Random, n_train: int = 440, n_ood: int = 48) -> tuple[list[SpotlightSample], list[SpotlightSample]]:
+def build_tatqa_domain(rng: random.Random, n_train: int = 440, n_ood: int = 48) -> tuple[list[FoveaSample], list[FoveaSample]]:
     out = {}
     for split_name, pq_split, target_n in (("tr", "train", n_train), ("oo", "validation", n_ood)):
         t0 = time.perf_counter()
@@ -854,7 +854,7 @@ def build_tatqa_domain(rng: random.Random, n_train: int = 440, n_ood: int = 48) 
             if len(docs) >= max(180, target_n // 2):
                 break
 
-        res: list[SpotlightSample] = []
+        res: list[FoveaSample] = []
         n_neg = max(2, int(round(target_n * 0.20)))
         for idx in range(target_n * 2):
             if len(res) >= target_n:
@@ -896,7 +896,7 @@ def build_tatqa_domain(rng: random.Random, n_train: int = 440, n_ood: int = 48) 
             if (not is_neg) and len(gold) < 1:
                 continue
             res.append(
-                SpotlightSample(
+                FoveaSample(
                     sample_id=f"tatqa_{split_name}_{len(res):04d}",
                     domain="tatqa_table",
                     difficulty="hard",
@@ -913,7 +913,7 @@ def build_tatqa_domain(rng: random.Random, n_train: int = 440, n_ood: int = 48) 
     return out["tr"], out["oo"]
 
 
-def build_dialogsum_domain(rng: random.Random, n_train: int = 360, n_ood: int = 36) -> tuple[list[SpotlightSample], list[SpotlightSample]]:
+def build_dialogsum_domain(rng: random.Random, n_train: int = 360, n_ood: int = 36) -> tuple[list[FoveaSample], list[FoveaSample]]:
     out = {}
     for split_name, hf_split, target_n in (("tr", "train", n_train), ("oo", "validation", n_ood)):
         t0 = time.perf_counter()
@@ -928,7 +928,7 @@ def build_dialogsum_domain(rng: random.Random, n_train: int = 360, n_ood: int = 
                 pool.append((topic, summ, dlines))
             if len(pool) >= max(240, target_n):
                 break
-        res: list[SpotlightSample] = []
+        res: list[FoveaSample] = []
         n_neg = max(2, int(round(target_n * 0.20)))
         for idx in range(target_n):
             is_neg = idx >= (target_n - n_neg)
@@ -953,7 +953,7 @@ def build_dialogsum_domain(rng: random.Random, n_train: int = 360, n_ood: int = 
                 f"Which turns in this dialogue history cover: {t_summ[:180]}",
             ])
             res.append(
-                SpotlightSample(
+                FoveaSample(
                     sample_id=f"dlgsum_{split_name}_{idx:04d}",
                     domain="dialogsum_hist",
                     difficulty="medium",
@@ -982,8 +982,8 @@ def main() -> None:
     heldout_6grams = _load_heldout_6grams(args.heldout_fixture if args.heldout_fixture.is_file() else None)
     print(f"Loaded {len(heldout_6grams)} heldout 6-gram leakage guards.", flush=True)
 
-    raw_tr: list[SpotlightSample] = []
-    raw_oo: list[SpotlightSample] = []
+    raw_tr: list[FoveaSample] = []
+    raw_oo: list[FoveaSample] = []
 
     builders = [
         lambda: build_commitpack_domains(rng),
@@ -1007,7 +1007,7 @@ def main() -> None:
     rng.shuffle(clean_oo)
 
     # Hold out 7% of train as in-dist `val.jsonl`, keep official `clean_oo` strictly as `val_ood.jsonl`!
-    buckets: dict[tuple[str, bool], list[SpotlightSample]] = {}
+    buckets: dict[tuple[str, bool], list[FoveaSample]] = {}
     for s in clean_tr:
         buckets.setdefault((s.domain, s.is_negative), []).append(s)
     train_s, val_s = [], []

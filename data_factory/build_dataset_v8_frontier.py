@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from data_factory.build_dataset_v4_hf import _load_heldout_6grams, _passes_clean_check
-from data_factory.schema import SpotlightSample, load_jsonl, save_jsonl
+from data_factory.schema import FoveaSample, load_jsonl, save_jsonl
 from fovea.runtime import build_hop_query
 
 _DEF_IDENT_RE = re.compile(r"\b(def|async def|class|fn|func|function)\s+([A-Za-z_][A-Za-z0-9_]{2,})")
@@ -68,11 +68,11 @@ def _mutate_to_legacy_distractor(block: list[str], rng: random.Random) -> list[s
 
 def build_hard_distant_distractors(
     rng: random.Random,
-    train_pool: list[SpotlightSample],
+    train_pool: list[FoveaSample],
     *,
     n_samples: int = 550,
     held_grams: set[str],
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     """Construct hard distant-distractor samples (distractor placed >=20 lines from gold, gold=0)."""
     target_doms = ("squeez_read_file", "commit_code_loc", "codesearchnet", "utility_rebench_v21", "utility_swesmith")
     code_pool = [
@@ -87,7 +87,7 @@ def build_hard_distant_distractors(
     if len(code_pool) < 20:
         return []
 
-    by_dom: dict[str, list[SpotlightSample]] = defaultdict(list)
+    by_dom: dict[str, list[FoveaSample]] = defaultdict(list)
     for s in code_pool:
         by_dom[s.domain].append(s)
     # Long filler pool (>=22 lines) so legacy trap is GUARANTEED >=20 lines from gold
@@ -98,14 +98,14 @@ def build_hard_distant_distractors(
     # Round-robin stratified order across source domains so squeez_read_file & commit_code_loc get full share
     for dl in by_dom.values():
         rng.shuffle(dl)
-    ordered_pool: list[SpotlightSample] = []
+    ordered_pool: list[FoveaSample] = []
     max_len = max(len(v) for v in by_dom.values())
     for i in range(max_len):
         for d in target_doms:
             if i < len(by_dom[d]):
                 ordered_pool.append(by_dom[d][i])
 
-    out: list[SpotlightSample] = []
+    out: list[FoveaSample] = []
     dom_counts: Counter[str] = Counter()
     max_per_dom = max(25, int(n_samples * 0.30))
     for idx, base in enumerate(ordered_pool):
@@ -172,7 +172,7 @@ def build_hard_distant_distractors(
             if base.meta.get("repo"):
                 meta_copy["repo"] = base.meta["repo"]
 
-        cand = SpotlightSample(
+        cand = FoveaSample(
             sample_id=f"v8_hdist_{idx:04d}",
             domain=f"hard_distant_{base.domain}",
             difficulty="hard",
@@ -191,11 +191,11 @@ def build_hard_distant_distractors(
 
 def build_multihop_frontier_chains(
     rng: random.Random,
-    train_pool: list[SpotlightSample],
+    train_pool: list[FoveaSample],
     *,
     n_samples: int = 500,
     held_grams: set[str],
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     """Build real-text Hop-1 -> Hop-2 frontier bridge samples using production `build_hop_query`.
 
     Uses ONLY real multi-section HotpotQA / MuSiQue / multi-file code training samples:
@@ -212,7 +212,7 @@ def build_multihop_frontier_chains(
         and 30 <= len(s.lines) <= 900
     ]
     rng.shuffle(mh_pool)
-    out: list[SpotlightSample] = []
+    out: list[FoveaSample] = []
 
     for idx, s in enumerate(mh_pool):
         if len(out) >= n_samples:
@@ -245,7 +245,7 @@ def build_multihop_frontier_chains(
             # Remove hop2 cluster lines so the chain has no further unseen evidence -> learn clean hop termination!
             drop_set = set(hop2_gold)
             neg_lines = [ln for i, ln in enumerate(s.lines) if i not in drop_set]
-            cand = SpotlightSample(
+            cand = FoveaSample(
                 sample_id=f"v8_mhfront_neg_{idx:04d}",
                 domain="multihop_frontier",
                 difficulty="hard",
@@ -257,7 +257,7 @@ def build_multihop_frontier_chains(
                 meta={"parent_domain": s.domain, "hop_stage": 2},
             )
         else:
-            cand = SpotlightSample(
+            cand = FoveaSample(
                 sample_id=f"v8_mhfront_pos_{idx:04d}",
                 domain="multihop_frontier",
                 difficulty="hard",
@@ -275,11 +275,11 @@ def build_multihop_frontier_chains(
 
 def build_longtail_engineering_samples(
     rng: random.Random,
-    train_pool: list[SpotlightSample],
+    train_pool: list[FoveaSample],
     *,
     n_samples: int = 360,
     held_grams: set[str],
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     """Harvest & enrich non-Python engineering slices (Rust/Go/TS/C++/Java diffs, configs, DevOps CLI).
 
     Strictly uses real non-Python training samples from `commit_*`, `multilang_explore`, and rare
@@ -310,7 +310,7 @@ def build_longtail_engineering_samples(
         return []
 
     rng.shuffle(non_py_code)
-    out: list[SpotlightSample] = []
+    out: list[FoveaSample] = []
     for idx in range(min(n_samples, len(non_py_code))):
         target = non_py_code[idx]
         # Stitch 2-3 unrelated real non-Python tool/code outputs as realistic multi-step CI pipeline output!
@@ -332,7 +332,7 @@ def build_longtail_engineering_samples(
                 gold = [off + g for g in target.gold_lines if g < len(clip)]
         if (not is_neg) and not gold:
             continue
-        cand = SpotlightSample(
+        cand = FoveaSample(
             sample_id=f"v8_longtail_{idx:04d}",
             domain="longtail_eng_ci",
             difficulty="hard",
@@ -371,7 +371,7 @@ def main() -> None:
     n_swapped = 0
     if args.relabelled_utility is not None and args.relabelled_utility.is_file():
         relabelled = {s.sample_id: s for s in load_jsonl(args.relabelled_utility)}
-        merged_tr: list[SpotlightSample] = []
+        merged_tr: list[FoveaSample] = []
         for s in v7_train:
             if s.sample_id in relabelled and _passes_clean_check(relabelled[s.sample_id], held_grams):
                 merged_tr.append(relabelled[s.sample_id])

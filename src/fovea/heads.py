@@ -1,4 +1,4 @@
-"""Lightweight single-pass Spotlight heads + calibrated multi-task loss.
+"""Lightweight single-pass Fovea heads + calibrated multi-task loss.
 
 Components (~2.6M params = ~5.2 MB FP16, <1.5 ms on GPU for 500 lines):
   1. Line + Decision projection with global-to-line conditioning (fixes causal blindness
@@ -54,7 +54,7 @@ class HeadConfig:
 
 
 @dataclass
-class SpotlightOutput:
+class FoveaOutput:
     line_logits: torch.Tensor  # [N]
     abstain_logit: torch.Tensor  # scalar
     risk_logits: torch.Tensor  # [2] -> (safe_fold, escalate_deep)
@@ -115,7 +115,7 @@ class _LocalGlobalLineBlock(nn.Module):
         return x
 
 
-class SpotlightHeads(nn.Module):
+class FoveaHeads(nn.Module):
     """Single-pass line scorer + abstention + risk gate on top of Nanbeige4.3-3B."""
 
     def __init__(self, cfg: HeadConfig) -> None:
@@ -297,7 +297,7 @@ class SpotlightHeads(nn.Module):
         h_qpool: torch.Tensor | None = None,
         aux_h_lines: list[torch.Tensor] | None = None,
         struct_feats: torch.Tensor | None = None,
-    ) -> SpotlightOutput:
+    ) -> FoveaOutput:
         """
         Args:
             h_line:  [N, hidden_size] (line-end hidden states)
@@ -385,7 +385,7 @@ class SpotlightHeads(nn.Module):
             tau_feat = torch.cat([g.detach(), p_vec.detach(), tau_stats], dim=0)
             delta_below_peak = 0.15 + 5.85 * torch.sigmoid(self.tau_head(tau_feat).squeeze(-1))
             doc_threshold = t_max - delta_below_peak
-        return SpotlightOutput(
+        return FoveaOutput(
             line_logits=line_logits,
             abstain_logit=abstain_logit,
             risk_logits=risk_logits,
@@ -405,7 +405,7 @@ class SpotlightHeads(nn.Module):
         precomputed_idx: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None = None,
         aux_h_lines: list[torch.Tensor] | None = None,
         struct_feats: torch.Tensor | None = None,
-    ) -> SpotlightOutput:
+    ) -> FoveaOutput:
         """Vectorized single-pass line readout directly from sequence hidden states `[L, H]`."""
         device = hs_seq.device
         if precomputed_idx is not None:
@@ -482,7 +482,7 @@ def cross_window_margin_loss(
     return F.softplus(margin - diff).mean()
 
 
-class SpotlightLoss(nn.Module):
+class FoveaLoss(nn.Module):
     """Multi-task ranking + calibrated BCE + abstention + budget-aware risk gate loss."""
 
     def __init__(
@@ -527,7 +527,7 @@ class SpotlightLoss(nn.Module):
 
     def forward(
         self,
-        out: SpotlightOutput,
+        out: FoveaOutput,
         gold_mask: torch.Tensor,
         is_negative: bool,
         *,

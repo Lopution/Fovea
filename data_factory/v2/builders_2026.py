@@ -26,7 +26,7 @@ import pyarrow.parquet as pq
 from bs4 import BeautifulSoup
 from huggingface_hub import HfApi, hf_hub_download
 
-from data_factory.schema import SpotlightSample
+from data_factory.schema import FoveaSample
 from data_factory.v2 import normalize_lines
 from data_factory.v2.builders_l0 import char_spans_to_lines, make_l0_sample, wrap_lines_and_remap
 from data_factory.v2.quarantine import QuarantineRegistry
@@ -243,9 +243,9 @@ def build_2026_open_swe_traces(
     pilot_mode: bool = False,
     use_cached_shards_only: bool = False,
     seed: int = 42,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     rng = random.Random(seed)
-    out: list[SpotlightSample] = []
+    out: list[FoveaSample] = []
     counts = Counter()
     repo_counts = Counter()
     harnesses = ("claudecode", "openhands", "sweagent", "opencode")
@@ -742,9 +742,9 @@ def _flatten_lines_and_remap(chunks: list[str], core_indices: set[int]) -> tuple
     return phys_lines, phys_core
 
 
-def sanitize_embedded_newlines(samples: list[SpotlightSample]) -> list[SpotlightSample]:
+def sanitize_embedded_newlines(samples: list[FoveaSample]) -> list[FoveaSample]:
     """Ensure ZERO embedded `\\n`/`\\r` inside `s.lines[i]` on cached samples, faithfully remapping `gold_lines`."""
-    cleaned: list[SpotlightSample] = []
+    cleaned: list[FoveaSample] = []
     for s in samples:
         if not any("\n" in ln or "\r" in ln for ln in s.lines):
             cleaned.append(s)
@@ -773,9 +773,9 @@ def build_2026_longcite(
     max_doc_chars: int = 200000,
     max_rows: int = 18000,
     seed: int = 42,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     rng = random.Random(seed)
-    buckets: dict[str, list[SpotlightSample]] = defaultdict(list)
+    buckets: dict[str, list[FoveaSample]] = defaultdict(list)
     targets = {
         "en_loc": target_en_loc,
         "en_uncl": target_en_unclosed,
@@ -857,7 +857,7 @@ def build_2026_longcite(
         if resp_handle is not None:
             resp_handle.close()
 
-    out: list[SpotlightSample] = []
+    out: list[FoveaSample] = []
     for bk, tgt in targets.items():
         items = buckets[bk]
         # Prefer >=40K docs for 60% of quota to ensure strong G-09 long-doc representation while keeping full length spectrum
@@ -875,13 +875,13 @@ def build_2026_longcite(
 
 
 def augment_longcite_crossdoc_negatives(
-    longcite_pos: list[SpotlightSample],
+    longcite_pos: list[FoveaSample],
     quarantine: QuarantineRegistry,
     *,
     target_en_neg: int = 480,
     target_zh_neg: int = 160,
     seed: int = 42,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     """Deterministic 0-LLM cross-document `exists=0` hard negatives for LongCite-45k (EN & ZH).
 
     Pairs real LongCite queries with distinct same-language real LongCite documents whose body has
@@ -900,7 +900,7 @@ def augment_longcite_crossdoc_negatives(
         stop = {"what", "which", "where", "when", "about", "there", "their", "these", "those", "would", "could", "should", "according", "document", "based", "mentioned", "following", "describe", "explain"}
         return {w for w in re.findall(r"[a-z]{5,}", q.lower()) if w not in stop}
 
-    out_negs: list[SpotlightSample] = []
+    out_negs: list[FoveaSample] = []
     for lang, pool, target in (("en", en_pool, target_en_neg), ("zh", zh_pool, target_zh_neg)):
         if len(pool) < 10 or target <= 0:
             continue
@@ -982,9 +982,9 @@ def build_2026_verbatim_spans(
     target_wiki_ctrl: int = 450,
     target_yn_ctrl: int = 2400,
     seed: int = 42,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     rng = random.Random(seed)
-    out: list[SpotlightSample] = []
+    out: list[FoveaSample] = []
     counts = Counter()
     _YN_Q_RE = re.compile(
         r"^(?:can|does|is|was|do|did|are|should|will|has|have|were|could|would|when|who|where)\b",
@@ -1459,7 +1459,7 @@ def build_2026_multidoc_2025(
     target_conflict: int = 297,
     cache_dir: Path = Path("/tmp/fovea_md2025_md_cache"),
     seed: int = 42,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     rng = random.Random(seed)
     rows: list[dict[str, Any]] = []
     # Strictly train + val ONLY (test.json is frozen blind benchmark!)
@@ -1485,7 +1485,7 @@ def build_2026_multidoc_2025(
         rng.shuffle(grp)
         ordered_rows.extend(grp)
 
-    out: list[SpotlightSample] = []
+    out: list[FoveaSample] = []
     counts = Counter()
     html_cache: dict[str, list[str] | None] = {}
 
@@ -1849,9 +1849,9 @@ def build_2026_meetings_and_science(
     target_sci_global: int = 800,
     cache_dir: Path = Path("/root/fovea/data/v2_2026/cache"),
     seed: int = 42,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     rng = random.Random(seed)
-    out: list[SpotlightSample] = []
+    out: list[FoveaSample] = []
     counts = Counter()
 
     # --- 5A: jazzypajamas/mytown-local-gov-meetings (gzipped parallel datasets-server + local JSONL cache!) ---
@@ -2189,10 +2189,10 @@ def build_2026_real_conflicts(
     max_wiki_contradict: int = 253,
     cache_dir: Path = Path("/root/fovea/data/v2_2026/cache"),
     seed: int = 42,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     rng = random.Random(seed)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    out: list[SpotlightSample] = []
+    out: list[FoveaSample] = []
     counts = Counter()
 
     # 6A: google-research-datasets/rag_conflicts (CONFLICTS, Apache-2.0)

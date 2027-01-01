@@ -35,7 +35,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from data_factory.schema import SpotlightSample, load_jsonl
+from data_factory.schema import FoveaSample, load_jsonl
 from fovea.bundle import (
     MANIFEST_FILENAME,
     load_policy_from_bundle,
@@ -159,7 +159,7 @@ class FoveaV1TrainModel(nn.Module):
 
 
 def _expand_sample_aligned(
-    s: SpotlightSample,
+    s: FoveaSample,
     *,
     max_line_chars: int = 1200,
     max_chunks_per_line: int = 16,
@@ -175,7 +175,7 @@ def _expand_sample_aligned(
     return work_lines, exp_gold, line_map
 
 
-def _extract_cognitive_targets(s: SpotlightSample) -> tuple[float | None, float | None]:
+def _extract_cognitive_targets(s: FoveaSample) -> tuple[float | None, float | None]:
     """Read optional `(is_closed, conflict_or_override)` targets from `s.meta['cognitive']`."""
     meta = s.meta or {}
     cog = meta.get("cognitive") or {}
@@ -189,7 +189,7 @@ def _extract_cognitive_targets(s: SpotlightSample) -> tuple[float | None, float 
     return is_closed, cf
 
 
-def _sample_has_line_labels(s: SpotlightSample) -> bool:
+def _sample_has_line_labels(s: FoveaSample) -> bool:
     meta = s.meta or {}
     if "has_line_labels" in meta and meta["has_line_labels"] is not None:
         return bool(meta["has_line_labels"])
@@ -210,7 +210,7 @@ def _init_pretok_worker(base_model: str, max_tokens: int, include_bm25: bool = F
 
 
 def _pretok_train_one(
-    s: SpotlightSample,
+    s: FoveaSample,
 ) -> tuple[list[tuple[Any, np.ndarray, np.ndarray, bool, tuple[float | None, float | None], bool]], list[int], list[int]] | None:
     if not s.lines:
         return None
@@ -248,8 +248,8 @@ def _pretok_train_one(
 
 
 def _pretok_val_one(
-    s: SpotlightSample,
-) -> tuple[SpotlightSample, list[Any], list[np.ndarray], list[int] | None, set[int]] | None:
+    s: FoveaSample,
+) -> tuple[FoveaSample, list[Any], list[np.ndarray], list[int] | None, set[int]] | None:
     if not s.lines:
         return None
     work_lines, exp_gold, line_map = _expand_sample_aligned(s)
@@ -263,12 +263,12 @@ def _pretok_val_one(
 
 
 def _prep_sample_windows(
-    samples: list[SpotlightSample],
+    samples: list[FoveaSample],
     tokenizer: Any,
     max_tokens: int,
     *,
     include_bm25: bool = False,
-) -> list[tuple[SpotlightSample, list[Any], list[np.ndarray], list[int] | None, set[int]]]:
+) -> list[tuple[FoveaSample, list[Any], list[np.ndarray], list[int] | None, set[int]]]:
     prepped = []
     for s in samples:
         if not s.lines:
@@ -285,14 +285,14 @@ def _prep_sample_windows(
 
 
 def _pretokenize_datasets(
-    train_samples: list[SpotlightSample],
-    val_samples: list[SpotlightSample],
+    train_samples: list[FoveaSample],
+    val_samples: list[FoveaSample],
     base_model: str,
     max_tokens: int,
     workers: int,
     *,
     include_bm25: bool = False,
-) -> tuple[list[Any], list[tuple[SpotlightSample, list[Any], list[np.ndarray], list[int] | None, set[int]]]]:
+) -> tuple[list[Any], list[tuple[FoveaSample, list[Any], list[np.ndarray], list[int] | None, set[int]]]]:
     """Pre-tokenize train & val ONCE before GPU training (100% lossless, preserves per-epoch window sampling)."""
     t0 = time.perf_counter()
     ctx = mp.get_context("spawn")
@@ -327,7 +327,7 @@ def _sync_dir_backup(src: Path, backup_root: Path | None) -> None:
 @torch.no_grad()
 def evaluate_v1(
     model: FoveaV1TrainModel,
-    prepped: list[tuple[SpotlightSample, list[Any], list[np.ndarray], list[int] | None, set[int]]],
+    prepped: list[tuple[FoveaSample, list[Any], list[np.ndarray], list[int] | None, set[int]]],
     device: torch.device,
     *,
     pad_token_id: int = 0,
@@ -1057,7 +1057,7 @@ def main() -> None:
     use_bounded_xwin = bool(args.arch_version >= 2)
 
     train_prepped: list[Any] | None = None
-    val_prepped: list[tuple[SpotlightSample, list[Any], list[np.ndarray], list[int] | None, set[int]]]
+    val_prepped: list[tuple[FoveaSample, list[Any], list[np.ndarray], list[int] | None, set[int]]]
     if args.pretokenize_workers > 0:
         train_prepped, val_prepped = _pretokenize_datasets(
             train_samples, val_samples, args.base_model, args.max_tokens, args.pretokenize_workers, include_bm25=include_bm25

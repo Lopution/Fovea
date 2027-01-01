@@ -33,7 +33,7 @@ from typing import Any
 
 from data_factory.build_dataset_v4_hf import _load_heldout_6grams, _passes_clean_check
 from data_factory.build_dataset_v5_hf import QUARANTINED_REPOS, _extract_test_guards, build_cross_window_bundles
-from data_factory.schema import SpotlightSample, load_jsonl, save_jsonl
+from data_factory.schema import FoveaSample, load_jsonl, save_jsonl
 
 # Extra quarantine for SWE-bench Verified / ContextBench repos so v6 NEVER touches eval benchmarks
 BENCHMARK_QUARANTINE_SUBSTRS = (
@@ -248,7 +248,7 @@ def mine_utility_samples_from_trajectory(
     max_per_task: int = 2,
     repo_id: str = "",
     max_struct_expand: int = 32,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     """Deterministically mine causal Agent Utility samples from a single verified passing trajectory."""
     if not messages or len(messages) < 4:
         return []
@@ -286,8 +286,8 @@ def mine_utility_samples_from_trajectory(
 
     # 3. Walk turns strictly causally: turn `t` tool output gets query from turn <= t,
     #    and utility labels ONLY from final patch + turns t+1..t+3 actions!
-    pos_cands: list[tuple[int, SpotlightSample]] = []
-    neg_cands: list[SpotlightSample] = []
+    pos_cands: list[tuple[int, FoveaSample]] = []
+    neg_cands: list[FoveaSample] = []
     seen_out_hashes: set[str] = set()
 
     last_asst_idx = -1
@@ -414,7 +414,7 @@ def mine_utility_samples_from_trajectory(
             l4_only = sorted(level4_idx)
             l3_only = sorted(level3_idx - level4_idx)
             st_only = sorted(struct_idx - level4_idx - level3_idx)
-            s = SpotlightSample(
+            s = FoveaSample(
                 sample_id=f"v6u_{domain_tag}_{hashlib.md5(f'{task_id}_{i}'.encode()).hexdigest()[:10]}",
                 domain=f"utility_{domain_tag}",
                 query=query,
@@ -442,7 +442,7 @@ def mine_utility_samples_from_trajectory(
                 k in cmd_low for k in ("cat ", "nl ", "sed ", "head ", "tail ", "str_replace_editor: view", "view /")
             )
             if is_path_search_cmd and not is_direct_read and len(lines) >= 35:
-                s_neg = SpotlightSample(
+                s_neg = FoveaSample(
                     sample_id=f"v6u_{domain_tag}_neg_{hashlib.md5(f'{task_id}_{i}'.encode()).hexdigest()[:10]}",
                     domain=f"utility_{domain_tag}",
                     query=query,
@@ -478,7 +478,7 @@ def stream_swe_rebench_v21(
     test_out_hashes: set[str],
     max_scan_rows: int = 12_000,
     max_struct_expand: int = 32,
-) -> tuple[list[SpotlightSample], dict[str, list[SpotlightSample]]]:
+) -> tuple[list[FoveaSample], dict[str, list[FoveaSample]]]:
     """Stream 2026-12-28 SWE-rebench v2.1 verified passing trajectories."""
     from datasets import load_dataset
 
@@ -487,8 +487,8 @@ def stream_swe_rebench_v21(
         split="train",
         streaming=True,
     )
-    by_task: dict[str, list[SpotlightSample]] = {}
-    all_out: list[SpotlightSample] = []
+    by_task: dict[str, list[FoveaSample]] = {}
+    all_out: list[FoveaSample] = []
     seen_tasks: set[str] = set()
     scanned = 0
     for row in ds:
@@ -532,13 +532,13 @@ def stream_swe_smith_tool(
     test_out_hashes: set[str],
     max_scan_rows: int = 8_000,
     max_struct_expand: int = 32,
-) -> tuple[list[SpotlightSample], dict[str, list[SpotlightSample]]]:
+) -> tuple[list[FoveaSample], dict[str, list[FoveaSample]]]:
     """Stream MIT SWE-smith resolved tool trajectories."""
     from datasets import load_dataset
 
     ds = load_dataset("SWE-bench/SWE-smith-trajectories", split="tool", streaming=True)
-    by_task: dict[str, list[SpotlightSample]] = {}
-    all_out: list[SpotlightSample] = []
+    by_task: dict[str, list[FoveaSample]] = {}
+    all_out: list[FoveaSample] = []
     seen_tasks: set[str] = set()
     scanned = 0
     for row in ds:
@@ -613,8 +613,8 @@ def main() -> None:
     )
     print(f"  SWE-rebench v2.1 mined: {len(rb_all)} samples across {len(rb_tasks)} distinct tasks ({time.perf_counter()-t0:.1f}s)", flush=True)
 
-    sw_all: list[SpotlightSample] = []
-    sw_tasks: dict[str, list[SpotlightSample]] = {}
+    sw_all: list[FoveaSample] = []
+    sw_tasks: dict[str, list[FoveaSample]] = {}
     if args.n_swesmith > 0:
         t1 = time.perf_counter()
         print(f"Mining SWE-smith tool (target={args.n_swesmith})...", flush=True)
@@ -629,7 +629,7 @@ def main() -> None:
         print(f"  SWE-smith mined: {len(sw_all)} samples across {len(sw_tasks)} distinct tasks ({time.perf_counter()-t1:.1f}s)", flush=True)
 
     # Optional tight-span cap before splitting
-    merged_tasks: dict[str, list[SpotlightSample]] = {}
+    merged_tasks: dict[str, list[FoveaSample]] = {}
     for tid, grp in list(rb_tasks.items()) + list(sw_tasks.items()):
         if args.max_gold_lines > 0:
             grp = [s for s in grp if s.is_negative or (1 <= len(s.gold_lines) <= args.max_gold_lines)]
@@ -637,7 +637,7 @@ def main() -> None:
             merged_tasks[tid] = grp
 
     # Strict owner/repo-level isolation FIRST: zero repository overlap between train and val_utility_repo_ood!
-    by_repo: dict[str, list[tuple[str, list[SpotlightSample]]]] = defaultdict(list)
+    by_repo: dict[str, list[tuple[str, list[FoveaSample]]]] = defaultdict(list)
     for tid, grp in merged_tasks.items():
         rk = str((grp[0].meta or {}).get("repo") or _normalize_repo_id(tid))
         by_repo[rk].append((tid, grp))
@@ -648,16 +648,16 @@ def main() -> None:
     repo_ood_keys = set(repo_keys[:n_ood_repos])
     train_repo_keys = repo_keys[n_ood_repos:]
 
-    util_repo_ood: list[SpotlightSample] = [
+    util_repo_ood: list[FoveaSample] = [
         s for rk in repo_ood_keys for _, grp in by_repo[rk] for s in grp
     ]
-    rem_tasks: list[tuple[str, list[SpotlightSample]]] = [
+    rem_tasks: list[tuple[str, list[FoveaSample]]] = [
         item for rk in train_repo_keys for item in by_repo[rk]
     ]
     rng.shuffle(rem_tasks)
     n_task_ood = max(1, int(round(len(rem_tasks) * 0.05))) if len(rem_tasks) >= 10 else 0
-    util_task_ood: list[SpotlightSample] = [s for _, grp in rem_tasks[:n_task_ood] for s in grp]
-    util_train: list[SpotlightSample] = [s for _, grp in rem_tasks[n_task_ood:] for s in grp]
+    util_task_ood: list[FoveaSample] = [s for _, grp in rem_tasks[:n_task_ood] for s in grp]
+    util_train: list[FoveaSample] = [s for _, grp in rem_tasks[n_task_ood:] for s in grp]
 
     train_repos_actual = {str((s.meta or {}).get("repo", "")) for s in util_train}
     repo_ood_actual = {str((s.meta or {}).get("repo", "")) for s in util_repo_ood}

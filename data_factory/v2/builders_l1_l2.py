@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from data_factory.schema import SpotlightSample
+from data_factory.schema import FoveaSample
 from data_factory.v2 import normalize_lines, stable_hash_id
 from data_factory.v2.antihallucination import (
     BlindVerifier,
@@ -509,7 +509,7 @@ def annotate_and_verify_l1_batch(
     checkpoint_path: Path | None = None,
     dead_letter_path: Path | None = None,
     seed: int = 42,
-) -> tuple[list[SpotlightSample], dict[str, int]]:
+) -> tuple[list[FoveaSample], dict[str, int]]:
     """Run primary LLM annotator + full 6-Gate verification with 1 targeted retry, resume checkpoint & dead-letter audit."""
     rng = random.Random(seed)
     stats: dict[str, int] = {
@@ -522,7 +522,7 @@ def annotate_and_verify_l1_batch(
         "snapped_total": 0,
     }
     dead_letters: list[dict[str, Any]] = []
-    verified_samples: list[SpotlightSample] = []
+    verified_samples: list[FoveaSample] = []
     done_ids: set[str] = set()
 
     # Resume seamlessly from prior checkpoint JSONL if present
@@ -531,7 +531,7 @@ def annotate_and_verify_l1_batch(
             if not ln.strip():
                 continue
             try:
-                s_prev = SpotlightSample.from_json(ln)
+                s_prev = FoveaSample.from_json(ln)
                 verified_samples.append(s_prev)
                 done_ids.add(s_prev.sample_id)
                 stats["resumed"] += 1
@@ -554,7 +554,7 @@ def annotate_and_verify_l1_batch(
             json_mode=True,
         )
 
-    def _process_one(cand: TrajectoryStepCandidate) -> tuple[SpotlightSample | None, str, int, dict[str, Any] | None]:
+    def _process_one(cand: TrajectoryStepCandidate) -> tuple[FoveaSample | None, str, int, dict[str, Any] | None]:
         ok, q_reason = quarantine.check_sample(
             full_text="\n".join(cand.lines),
             query=cand.query,
@@ -622,7 +622,7 @@ def annotate_and_verify_l1_batch(
                 }
                 meta.update(extract_step2_metadata(cand.lines, gold_sorted, doc_type=cand.doc_type))
                 meta.update(cand.extra_meta)
-                samp = SpotlightSample(
+                samp = FoveaSample(
                     sample_id=cand.candidate_id,
                     domain=cand.domain,
                     source="agent_observation",
@@ -819,7 +819,7 @@ def load_l1_swe_pruner_pro_cleaned(
     strip_prefix_prob: float = 0.50,
     seed: int = 42,
     local_jsonl: Path | None = None,
-) -> tuple[list[SpotlightSample], dict[str, int]]:
+) -> tuple[list[FoveaSample], dict[str, int]]:
     """Locally clean Apache-2.0 `ayanami-kitasan/swe-pruner-pro-training-corpus` at $0 API cost.
 
     Applies all 5 deterministic hygiene barriers:
@@ -854,7 +854,7 @@ def load_l1_swe_pruner_pro_cleaned(
         "kept_skeleton": 0,
     }
     comment_prefixes = ("#", "//", "/*", "*", "<!--", "--")
-    by_source: dict[str, list[SpotlightSample]] = {}
+    by_source: dict[str, list[FoveaSample]] = {}
     inst_counts: dict[str, int] = {}
 
     with path.open("r", encoding="utf-8") as f:
@@ -980,7 +980,7 @@ def load_l1_swe_pruner_pro_cleaned(
                 "bm25_auc": bm25_auc,
             }
             meta.update(extract_step2_metadata(view_lines, gold_sorted, doc_type=doc_type))
-            samp = SpotlightSample(
+            samp = FoveaSample(
                 sample_id=stable_hash_id(f"spp:{iid}:{d.get('step_idx', row_i)}", prefix="l1sp"),
                 domain="l1_code_swe_pruner_pro",
                 source="agent_observation",
@@ -1001,15 +1001,15 @@ def load_l1_swe_pruner_pro_cleaned(
                 stats["kept_confident"] += 1
 
     # Balanced round-robin sampling across sub-sources, prioritizing anti-lexical hard examples!
-    selected: list[SpotlightSample] = []
-    sub_queues: list[list[SpotlightSample]] = []
+    selected: list[FoveaSample] = []
+    sub_queues: list[list[FoveaSample]] = []
     for sub_k, items in sorted(by_source.items()):
         hard = [s for s in items if (s.meta.get("bm25_auc") or 1.0) < 0.55]
         std = [s for s in items if (s.meta.get("bm25_auc") or 1.0) >= 0.55]
         rng.shuffle(hard)
         rng.shuffle(std)
         # Interleave ~40% anti-lexical first so subsampling preserves hard tail
-        q_list: list[SpotlightSample] = []
+        q_list: list[FoveaSample] = []
         hi = si = 0
         while hi < len(hard) or si < len(std):
             if hi < len(hard):

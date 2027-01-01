@@ -40,7 +40,7 @@ from data_factory.build_dataset_v4_hf import (
     build_squad_v2_domain,
     build_tatqa_domain,
 )
-from data_factory.schema import SpotlightSample, save_jsonl
+from data_factory.schema import FoveaSample, save_jsonl
 
 QUARANTINED_REPOS = ("pydata__xarray", "pallets__flask", "pydata/xarray", "pallets/flask")
 
@@ -85,7 +85,7 @@ def _is_truncated_import_noise(row: dict[str, Any], lines: list[str], gold_lines
     return False
 
 
-def _row_to_sample(row: dict[str, Any], idx: int, prefix: str) -> SpotlightSample | None:
+def _row_to_sample(row: dict[str, Any], idx: int, prefix: str) -> FoveaSample | None:
     inst = str(row.get("instance_id") or "")
     cmd = str(row.get("command") or "")
     if any(q in inst.lower() or q in cmd.lower() for q in QUARANTINED_REPOS):
@@ -113,7 +113,7 @@ def _row_to_sample(row: dict[str, Any], idx: int, prefix: str) -> SpotlightSampl
 
     tt = str(row.get("tool_type") or "tool")
     src = f"{tt} {cmd}".strip()[:120]
-    return SpotlightSample(
+    return FoveaSample(
         sample_id=f"{prefix}_{tt}_{idx}",
         domain=f"squeez_{tt}",
         query=query,
@@ -149,7 +149,7 @@ def build_squeez_tool_domains(
     *,
     max_train: int = 3200,
     max_read_file_long: int = 380,
-) -> tuple[list[SpotlightSample], list[SpotlightSample]]:
+) -> tuple[list[FoveaSample], list[FoveaSample]]:
     """Harvest stratified CLI/DevOps tool-output samples from Squeez canonical_train.jsonl (strict test quarantine)."""
     t0 = time.perf_counter()
     p_train = Path(hf_hub_download("KRLabsOrg/tool-output-extraction-swebench", "canonical_train.jsonl", repo_type="dataset"))
@@ -159,8 +159,8 @@ def build_squeez_tool_domains(
     import hashlib
 
     test_queries, test_inst_ids, test_out_hashes = _extract_test_guards(p_test)
-    train_by_tool: dict[str, list[SpotlightSample]] = defaultdict(list)
-    neg_by_tool: dict[str, list[SpotlightSample]] = defaultdict(list)
+    train_by_tool: dict[str, list[FoveaSample]] = defaultdict(list)
+    neg_by_tool: dict[str, list[FoveaSample]] = defaultdict(list)
     skipped_noise = 0
 
     for i, line in enumerate(p_train.read_text(encoding="utf-8").splitlines()):
@@ -186,7 +186,7 @@ def build_squeez_tool_domains(
 
     # Stratified sampling across all 27 CLI tool types:
     # 1. Stratified negatives (cap read_file negs at 70 so DevOps/build negs are well represented)
-    tr_out: list[SpotlightSample] = []
+    tr_out: list[FoveaSample] = []
     for tt, arr in sorted(neg_by_tool.items()):
         rng.shuffle(arr)
         cap_n = 70 if tt == "read_file" else 35
@@ -194,7 +194,7 @@ def build_squeez_tool_domains(
 
     # 2. Long contiguous blocks (>=30L gold): keep ALL non-read_file + up to `max_read_file_long` diverse read_file
     # 3. Short/medium positives: per-tool stratified cap so all 17 rare DevOps/infra CLI tools stay intact!
-    short_pool: list[SpotlightSample] = []
+    short_pool: list[FoveaSample] = []
     for tt, arr in sorted(train_by_tool.items()):
         rng.shuffle(arr)
         long_blk = [s for s in arr if len(s.gold_lines) >= 30]
@@ -211,7 +211,7 @@ def build_squeez_tool_domains(
     tr_out.extend(short_pool[:rem])
     rng.shuffle(tr_out)
 
-    dev_out: list[SpotlightSample] = []
+    dev_out: list[FoveaSample] = []
     for i, line in enumerate(p_dev.read_text(encoding="utf-8").splitlines()):
         if not line.strip():
             continue
@@ -228,7 +228,7 @@ def build_squeez_tool_domains(
     return tr_out, dev_out
 
 
-def _split_scattered_evidence(anchor: SpotlightSample) -> tuple[list[str], list[int], list[str], list[int]] | None:
+def _split_scattered_evidence(anchor: FoveaSample) -> tuple[list[str], list[int], list[str], list[int]] | None:
     """Split a sample whose gold lines span two separated regions into two coherent parts for dual-window scatter."""
     gs = sorted(set(anchor.gold_lines))
     if len(gs) < 2 or gs[-1] - gs[0] < 10:
@@ -257,12 +257,12 @@ def _sample_chars(lines: list[str]) -> int:
 
 def build_cross_window_bundles(
     rng: random.Random,
-    base_samples: list[SpotlightSample],
+    base_samples: list[FoveaSample],
     *,
     n_bundles: int = 2000,
     min_total_chars: int = 36_000,
     min_mid_chars: int = 28_000,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     """Pack guaranteed 2-3 window (>=36K chars, ~9.5K-18K tokens) cross-window samples with hard same-domain distractors.
 
     - 50% single-positive-window + hard same-domain distractors (tests cross-window score calibration).
@@ -270,8 +270,8 @@ def build_cross_window_bundles(
       same-domain distractors strictly BETWEEN Part 1 and Part 2, with randomized leading/trailing distractors
       and ZERO positive-only header markers so the model cannot cheat via formatting or position!).
     """
-    by_dom: dict[str, list[SpotlightSample]] = defaultdict(list)
-    scattered_by_dom: dict[str, list[SpotlightSample]] = defaultdict(list)
+    by_dom: dict[str, list[FoveaSample]] = defaultdict(list)
+    scattered_by_dom: dict[str, list[FoveaSample]] = defaultdict(list)
     for s in base_samples:
         if not s.is_negative and 25 <= len(s.lines) <= 450 and s.gold_lines:
             by_dom[s.domain].append(s)
@@ -280,7 +280,7 @@ def build_cross_window_bundles(
 
     eligible_doms = [d for d, arr in by_dom.items() if len(arr) >= 8]
     eligible_scat_doms = [d for d, arr in scattered_by_dom.items() if len(arr) >= 4 and len(by_dom[d]) >= 8]
-    bundles: list[SpotlightSample] = []
+    bundles: list[FoveaSample] = []
     n_dual = 0
 
     for idx in range(n_bundles):
@@ -304,7 +304,7 @@ def build_cross_window_bundles(
             la, ga, lb, gb = split_res
             # Randomized leading distractors (0..2) so Part 1 is NOT always at position 0!
             lead_n = rng.randint(0, 2)
-            mid_secs: list[SpotlightSample] = []
+            mid_secs: list[FoveaSample] = []
             mid_chars = 0
             cursor = 0
             lead_secs = pool[cursor : cursor + lead_n]
@@ -331,7 +331,7 @@ def build_cross_window_bundles(
             n_dual += 1
         else:
             # Pack distractors until total chars >= min_total_chars (guaranteed >=2 8K windows!)
-            dist_secs: list[SpotlightSample] = []
+            dist_secs: list[FoveaSample] = []
             tot_chars = _sample_chars(anchor.lines)
             for cand in pool:
                 if tot_chars >= min_total_chars and len(dist_secs) >= 3:
@@ -364,7 +364,7 @@ def build_cross_window_bundles(
             merged_lines.append("")
 
         bundles.append(
-            SpotlightSample(
+            FoveaSample(
                 sample_id=f"{tag_prefix}_{dom}_{idx}",
                 domain=f"{tag_prefix}_{dom}",
                 query=anchor.query,
@@ -399,8 +399,8 @@ def main() -> None:
     t_all = time.perf_counter()
     heldout_6grams = _load_heldout_6grams(args.heldout_fixture if args.heldout_fixture.is_file() else None)
 
-    raw_tr: list[SpotlightSample] = []
-    raw_ood: list[SpotlightSample] = []
+    raw_tr: list[FoveaSample] = []
+    raw_ood: list[FoveaSample] = []
 
     # 1. All 13 public v4_hf domains (+30% expanded general non-code + Chinese to keep flagship balanced)
     builders = [

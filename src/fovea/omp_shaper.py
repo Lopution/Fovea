@@ -398,7 +398,7 @@ def _write_spill(raw_text: str, spill_dir: Path | None, source_label: str) -> st
         return None
     spill_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha1(f"{time.time_ns()}:{source_label}:{len(raw_text)}".encode("utf-8")).hexdigest()[:10]
-    target = spill_dir / f"spotlight-{digest}.log"
+    target = spill_dir / f"fovea-{digest}.log"
     target.write_text(raw_text, encoding="utf-8")
     return str(target)
 

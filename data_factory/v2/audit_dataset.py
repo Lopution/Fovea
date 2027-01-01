@@ -41,7 +41,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from data_factory.schema import SpotlightSample, load_jsonl
+from data_factory.schema import FoveaSample, load_jsonl
 from data_factory.v2.quarantine import QuarantineRegistry, canonical_entity_key
 from fovea.metrics import bm25_score_lines, roc_auc_score
 from fovea.prompt import expand_long_lines
@@ -51,7 +51,7 @@ _TEMPLATE_MARKERS = ("DEPRECATED:", "SUPERSEDED:", "OVERRIDE:", "[VERSION", "===
 _BOILERPLATE_LINE_RE = re.compile(r"^\s*(?:\[File:[^\]]*\]|\[Document[^\]]*\]|===+|---+|```.*)?\s*$")
 
 
-def _sample_cognitive(s: SpotlightSample) -> dict[str, int]:
+def _sample_cognitive(s: FoveaSample) -> dict[str, int]:
     meta = s.meta or {}
     cog = meta.get("cognitive") or {}
     exists = int(cog.get("exists", 0 if s.is_negative else 1))
@@ -64,7 +64,7 @@ def _sample_cognitive(s: SpotlightSample) -> dict[str, int]:
     return {"exists": exists, "is_closed": is_closed, "conflict_or_override": cf}
 
 
-def _has_line_labels(s: SpotlightSample) -> bool:
+def _has_line_labels(s: FoveaSample) -> bool:
     meta = s.meta or {}
     return bool(meta.get("has_line_labels", True))
 
@@ -75,7 +75,7 @@ def _is_code_or_cli(domain: str) -> bool:
 
 
 def _zero_body_probe_auc(
-    samples: list[SpotlightSample],
+    samples: list[FoveaSample],
     labels: list[int],
     *,
     include_domain: bool = False,
@@ -110,7 +110,7 @@ def _zero_body_probe_auc(
     return float(np.mean(cross_val_score(clf, X, y, cv=cv, scoring="roc_auc")))
 
 
-def _format_length_probe_auc(samples: list[SpotlightSample], labels: list[int]) -> float:
+def _format_length_probe_auc(samples: list[FoveaSample], labels: list[int]) -> float:
     """Shuffled 9-feature scalar format+length shortcut probe (Neon P0-2 permanent guard!)."""
     if len(samples) < 30 or len(set(labels)) < 2:
         return 0.50
@@ -143,10 +143,10 @@ def _format_length_probe_auc(samples: list[SpotlightSample], labels: list[int]) 
 
 
 def audit_dataset(
-    train_samples: list[SpotlightSample],
+    train_samples: list[FoveaSample],
     *,
-    val_select: list[SpotlightSample] | None = None,
-    val_calib: list[SpotlightSample] | None = None,
+    val_select: list[FoveaSample] | None = None,
+    val_calib: list[FoveaSample] | None = None,
     quarantine: QuarantineRegistry | None = None,
     pilot_mode: bool = False,
     expected_domains: list[str] | None = None,
@@ -511,7 +511,7 @@ def audit_dataset(
     }
 
     # --- G-14: Cross-split canonical entity (repo + query_repo) + body-prefix8k MD5 + code/CLI exact query disjointness ---
-    def _entity_set(items: list[SpotlightSample]) -> set[str]:
+    def _entity_set(items: list[FoveaSample]) -> set[str]:
         out: set[str] = set()
         for s in items:
             m = s.meta or {}
@@ -536,7 +536,7 @@ def audit_dataset(
                 )
         return out
 
-    def _body_md5_set(items: list[SpotlightSample]) -> set[str]:
+    def _body_md5_set(items: list[FoveaSample]) -> set[str]:
         out: set[str] = set()
         for s in items:
             body = "\n".join(s.lines or ())[:8000].strip()
@@ -544,7 +544,7 @@ def audit_dataset(
                 out.add(hashlib.md5(body.encode("utf-8", errors="ignore")).hexdigest())
         return out
 
-    def _code_cli_query_set(items: list[SpotlightSample]) -> set[str]:
+    def _code_cli_query_set(items: list[FoveaSample]) -> set[str]:
         out: set[str] = set()
         for s in items:
             if not _is_code_or_cli(s.domain):

@@ -112,7 +112,7 @@ def _score_val_files_with_model(
     max_samples: int = 1500,
     device: str = "auto",
 ) -> tuple[list[np.ndarray], list[set[int]], list[float], list[bool]]:
-    """Score strictly validation SpotlightSample JSONL files with a converged Fovea model."""
+    """Score strictly validation FoveaSample JSONL files with a converged Fovea model."""
     from data_factory.schema import load_jsonl
     from fovea.nf4_engine import load_fovea_engine
 

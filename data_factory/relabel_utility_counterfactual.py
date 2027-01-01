@@ -26,7 +26,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from data_factory.schema import SpotlightSample, load_jsonl
+from data_factory.schema import FoveaSample, load_jsonl
 
 SYSTEM_PROMPT = """You are a senior software engineer auditing line-level evidence labels for a coding-agent context compiler.
 For each coding-agent turn, you receive:
@@ -99,16 +99,16 @@ def _extract_json_array(text: str) -> list[dict[str, Any]]:
 
 
 def _select_high_leverage_candidates(
-    samples: list[SpotlightSample],
+    samples: list[FoveaSample],
     done_ids: set[str],
     *,
     limit: int,
     max_per_repo: int,
     min_lines: int = 35,
     max_lines: int = 380,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     """Rank utility train turns by heuristic noise/leverage and spread across unique repos."""
-    scored: list[tuple[float, SpotlightSample]] = []
+    scored: list[tuple[float, FoveaSample]] = []
     for s in samples:
         if s.sample_id in done_ids:
             continue
@@ -135,7 +135,7 @@ def _select_high_leverage_candidates(
         scored.append((noise_score, s))
 
     scored.sort(key=lambda kv: -kv[0])
-    chosen: list[SpotlightSample] = []
+    chosen: list[FoveaSample] = []
     repo_cnt: Counter[str] = Counter()
     # Two-pass repo cap: pass 1 enforces max_per_repo; pass 2 fills any remainder
     for cap in (max_per_repo, max_per_repo * 3):
@@ -152,7 +152,7 @@ def _select_high_leverage_candidates(
     return chosen
 
 
-def _build_batch_prompt(batch: list[SpotlightSample]) -> str:
+def _build_batch_prompt(batch: list[FoveaSample]) -> str:
     parts: list[str] = [f"Audit and counterfactually relabel these {len(batch)} turns. Return a JSON array of length {len(batch)}.\n"]
     for idx, s in enumerate(batch, 1):
         meta = s.meta or {}
@@ -174,7 +174,7 @@ def _build_batch_prompt(batch: list[SpotlightSample]) -> str:
 
 
 def _call_pi_batch(
-    batch: list[SpotlightSample],
+    batch: list[FoveaSample],
     *,
     pi_bin: str,
     model: str,
@@ -237,7 +237,7 @@ def _call_pi_batch(
     return items, usage_tot
 
 
-def _apply_relabel(sample: SpotlightSample, item: dict[str, Any]) -> SpotlightSample | None:
+def _apply_relabel(sample: FoveaSample, item: dict[str, Any]) -> FoveaSample | None:
     n = len(sample.lines)
     l4 = _expand_ranges(item.get("l4_ranges"), n, sample.lines)
     l3 = _expand_ranges(item.get("l3_ranges"), n, sample.lines) - l4
@@ -261,7 +261,7 @@ def _apply_relabel(sample: SpotlightSample, item: dict[str, Any]) -> SpotlightSa
     meta["counterfactual_cleaned"] = True
     meta["cf_reason"] = str(item.get("reason") or "")[:240]
 
-    return SpotlightSample(
+    return FoveaSample(
         sample_id=sample.sample_id,
         domain=sample.domain,
         difficulty=sample.difficulty,
@@ -333,9 +333,9 @@ def main() -> None:
     tok_in = 0
     tok_out = 0
     tok_cache = 0
-    spot_samples: list[tuple[SpotlightSample, SpotlightSample]] = []
+    spot_samples: list[tuple[FoveaSample, FoveaSample]] = []
 
-    def _run_one(b: list[SpotlightSample]) -> tuple[list[SpotlightSample], list[dict[str, Any]], dict[str, int]]:
+    def _run_one(b: list[FoveaSample]) -> tuple[list[FoveaSample], list[dict[str, Any]], dict[str, int]]:
         items, usage = _call_pi_batch(
             b, pi_bin=pi_bin, model=args.model, thinking=args.thinking, timeout_s=args.timeout,
         )

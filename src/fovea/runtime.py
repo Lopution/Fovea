@@ -13,7 +13,7 @@ from safetensors.torch import load_file as st_load
 from safetensors.torch import save_file as st_save
 
 from fovea.backends import CompiledResult
-from fovea.heads import HeadConfig, SpotlightHeads
+from fovea.heads import HeadConfig, FoveaHeads
 from fovea.qk_probe import LlamaQKProbeCapture, aggregate_multilayer_probe_attn
 
 
@@ -262,14 +262,14 @@ def resolve_exit_name(requested: str, available: list[str]) -> str:
 @torch.no_grad()
 def forward_llama_with_heads(
     model: Any,
-    heads: SpotlightHeads,
+    heads: FoveaHeads,
     win: Any,
     device: torch.device | str,
     eps: float = 1e-5,
     *,
     qk_capture: LlamaQKProbeCapture | None = None,
 ):
-    """Canonical single-window forward for HuggingFace `LlamaModel` + any v0.2/v0.3/v0.4/v0.6 `SpotlightHeads`.
+    """Canonical single-window forward for HuggingFace `LlamaModel` + any v0.2/v0.3/v0.4/v0.6 `FoveaHeads`.
 
     Automatically handles dynamic Matryoshka exits (`L16`/`L22`/`L24`), `pooling_mode`,
     `struct_feat_dim`, `bidir_from_layer`, multi-layer `aux_layers`, and O(L) `attn_layers`.
@@ -355,7 +355,7 @@ def forward_llama_with_heads(
     )
 
 
-def save_heads_checkpoint(heads: SpotlightHeads, out_dir: str | Path, extra_meta: dict[str, Any] | None = None) -> None:
+def save_heads_checkpoint(heads: FoveaHeads, out_dir: str | Path, extra_meta: dict[str, Any] | None = None) -> None:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     state = {k: v.detach().cpu().contiguous() for k, v in heads.state_dict().items()}
@@ -366,10 +366,10 @@ def save_heads_checkpoint(heads: SpotlightHeads, out_dir: str | Path, extra_meta
     (out / "spotlight_config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
 
-def load_heads_checkpoint(ckpt_dir: str | Path, device: str | torch.device = "cuda") -> SpotlightHeads:
+def load_heads_checkpoint(ckpt_dir: str | Path, device: str | torch.device = "cuda") -> FoveaHeads:
     ckpt = Path(ckpt_dir)
     cfg = HeadConfig.from_dict(json.loads((ckpt / "spotlight_config.json").read_text(encoding="utf-8")))
-    heads = SpotlightHeads(cfg).to(device).eval()
+    heads = FoveaHeads(cfg).to(device).eval()
     state = st_load(str(ckpt / "spotlight_heads.safetensors"))
     heads.load_state_dict({k: v.to(device) for k, v in state.items()})
     return heads

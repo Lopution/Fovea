@@ -26,7 +26,7 @@ from typing import Any
 import numpy as np
 from huggingface_hub import hf_hub_download
 
-from data_factory.schema import SpotlightSample
+from data_factory.schema import FoveaSample
 from data_factory.v2 import normalize_lines, stable_hash_id
 from data_factory.v2.landmarks import apply_deterministic_landmarks
 from data_factory.v2.quarantine import QuarantineRegistry, assign_disjoint_split, canonical_entity_key
@@ -184,8 +184,8 @@ def make_l0_sample(
     apply_landmarks: bool = True,
     has_line_labels: bool = True,
     extra_meta: dict[str, Any] | None = None,
-) -> SpotlightSample | None:
-    """Apply Gate 4 deterministic landmarks, Step-2 metadata, and construct a clean `SpotlightSample`."""
+) -> FoveaSample | None:
+    """Apply Gate 4 deterministic landmarks, Step-2 metadata, and construct a clean `FoveaSample`."""
     if not lines or not query.strip():
         return None
     cog = dict(
@@ -248,7 +248,7 @@ def make_l0_sample(
     if extra_meta:
         meta.update(extra_meta)
 
-    return SpotlightSample(
+    return FoveaSample(
         sample_id=sample_id,
         domain=domain,
         source=source,
@@ -293,15 +293,15 @@ def build_l0_qasper(
     max_samples: int = 500,
     seed: int = 42,
     cache_dir: Path | None = None,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     """Build real academic paper samples from `allenai/qasper` train split (0% LLM, native `unanswerable`)."""
     rng = random.Random(seed)
     cdir = cache_dir or (Path.home() / ".cache" / "fovea_l0" / "qasper")
     train_json = _download_qasper_train(cdir)
     papers: dict[str, Any] = json.loads(train_json.read_text(encoding="utf-8"))
 
-    pos_pool: list[SpotlightSample] = []
-    neg_pool: list[SpotlightSample] = []
+    pos_pool: list[FoveaSample] = []
+    neg_pool: list[FoveaSample] = []
     paper_ids = list(papers.keys())
     rng.shuffle(paper_ids)
 
@@ -409,14 +409,14 @@ def build_l0_legalbench_rag(
     max_samples: int = 500,
     seed: int = 42,
     benchmarks: tuple[str, ...] = ("cuad", "maud", "privacy_qa"),
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     """Build real legal contract samples from `awinml/legalbench-rag` (exact human `[start, end)` char spans).
 
     Excludes `contractnli` subbench here because `build_l0_contract_nli_native` pulls the richer
     native 3-way Stanford ContractNLI (`Entailment` / `Contradiction` / `NotMentioned`) without duplication.
     """
     rng = random.Random(seed)
-    pos_pool: list[SpotlightSample] = []
+    pos_pool: list[FoveaSample] = []
     corpus_cache: dict[str, str] = {}
 
     per_bench_cap = max(18, (max_samples * 2) // max(len(benchmarks), 1))
@@ -523,7 +523,7 @@ def build_l0_contract_nli_native(
     max_samples: int = 500,
     seed: int = 42,
     cache_dir: Path | None = None,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     """Build 100% native human 3-way contract samples from Stanford ContractNLI `train.json` (0% synthetic!).
 
     Provides authentic lawyer-verified ground truth on the EXACT same neutral NDA corpus:
@@ -539,9 +539,9 @@ def build_l0_contract_nli_native(
     docs: list[dict[str, Any]] = list(data.get("documents") or [])
     rng.shuffle(docs)
 
-    ent_pool: list[SpotlightSample] = []
-    con_pool: list[SpotlightSample] = []
-    neg_pool: list[SpotlightSample] = []
+    ent_pool: list[FoveaSample] = []
+    con_pool: list[FoveaSample] = []
+    neg_pool: list[FoveaSample] = []
 
     for doc in docs:
         did = str(doc.get("id") or doc.get("file_name") or "")
@@ -639,7 +639,7 @@ def build_l0_qmsum(
     seed: int = 42,
     include_global_unclosed: bool = True,
     cache_dir: Path | None = None,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     """Build real long meeting transcripts from `Yale-LILY/QMSum` train split (0% synthetic!).
 
     - `specific_query_list` -> exact human `relevant_text_span` speaker turn ranges (`exists=1, is_closed=1`)
@@ -651,8 +651,8 @@ def build_l0_qmsum(
     rows = [json.loads(ln) for ln in train_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     rng.shuffle(rows)
 
-    loc_pool: list[SpotlightSample] = []
-    glob_pool: list[SpotlightSample] = []
+    loc_pool: list[FoveaSample] = []
+    glob_pool: list[FoveaSample] = []
 
     for midx, r in enumerate(rows):
         turns = r.get("meeting_transcripts") or []
@@ -776,14 +776,14 @@ def build_l0_code_patch_ast(
     min_lines: int = 80,
     max_lines: int = 1800,
     seed: int = 42,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     """Stream real multi-language production commits from unfiltered `bigcode/commitpack` (80-1,800 lines!).
 
     Uses exact pre-patch git diffs + Gate 4 real `tree-sitter` AST closure (`<=12L` extra/cluster).
     Zero LLM labeling, zero synthetic code, zero fake cross-repo negative pairing.
     """
     rng = random.Random(seed)
-    pos_pool: list[SpotlightSample] = []
+    pos_pool: list[FoveaSample] = []
     per_lang_target = max(12, int(round((max_samples * 1.6) / max(len(languages), 1))))
     per_lang_scan = max(250, per_lang_target * 12)
 

@@ -95,7 +95,7 @@ def main(argv: list[str] | None = None) -> int:
     if args_list and args_list[0] == "serve":
         return _cmd_serve(args_list[1:])
 
-    default_url = os.getenv("FOVEA_URL", os.getenv("SPOTLIGHT_LOCAL_URL", "http://127.0.0.1:8787"))
+    default_url = os.getenv("FOVEA_URL", "http://127.0.0.1:8787")
     ap = argparse.ArgumentParser(
         prog="fovea",
         description="Fovea-3B: single-pass neural context compiler & agent tool-output shaper",

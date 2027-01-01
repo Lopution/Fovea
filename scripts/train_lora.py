@@ -1,4 +1,4 @@
-"""Joint Matryoshka Dual-Exit (L16 + L22) LoRA/QLoRA + SpotlightHeads training for Fovea-3B.
+"""Joint Matryoshka Dual-Exit (L16 + L22) LoRA/QLoRA + FoveaHeads training for Fovea-3B.
 
 Key design choices:
   1. Pure hidden-state heads (`attn_dim=0`) -> zero modality collapse, 100% universal across
@@ -34,8 +34,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoConfig, AutoTokenizer, BitsAndBytesConfig, LlamaConfig, LlamaModel
 
-from data_factory.schema import SpotlightSample, load_jsonl
-from fovea.heads import HeadConfig, SpotlightHeads, SpotlightLoss, cross_window_margin_loss
+from data_factory.schema import FoveaSample, load_jsonl
+from fovea.heads import HeadConfig, FoveaHeads, FoveaLoss, cross_window_margin_loss
 from fovea.metrics import abstain_auroc, compute_ece, recall_at_frac, roc_auc_score
 from fovea.prompt import build_sandwich_windows
 from fovea.qk_probe import LlamaQKProbeCapture, aggregate_multilayer_probe_attn
@@ -271,7 +271,7 @@ def _apply_selective_grad_ckpt(backbone: nn.Module, num_layers: int) -> None:
 
 
 class FoveaDualExitModel(nn.Module):
-    """Single-loop 22L Nanbeige4.3-3B (no lm_head) + Matryoshka L16 & L22 SpotlightHeads.
+    """Single-loop 22L Nanbeige4.3-3B (no lm_head) + Matryoshka L16 & L22 FoveaHeads.
 
     Automatically taps any requested `aux_layers` (e.g. L12, L16 for multi-layer fusion) and
     optional O(L) `attn_layers` (`Q_probe @ K^T` with 50% Branch Dropout) via lightweight hooks.
@@ -280,8 +280,8 @@ class FoveaDualExitModel(nn.Module):
     def __init__(
         self,
         backbone: nn.Module,
-        heads_l16: SpotlightHeads,
-        heads_l22: SpotlightHeads,
+        heads_l16: FoveaHeads,
+        heads_l22: FoveaHeads,
         *,
         rms_norm_eps: float = 1e-5,
         l16_index: int = 16,
@@ -697,7 +697,7 @@ class _PreparedTrainItem:
         return cnt
 
 
-def _build_local_grades(s: SpotlightSample, w: Any) -> list[float] | None:
+def _build_local_grades(s: FoveaSample, w: Any) -> list[float] | None:
     meta = s.meta or {}
     l4 = meta.get("level4_lines")
     l3 = meta.get("level3_lines")
@@ -721,7 +721,7 @@ def _build_local_grades(s: SpotlightSample, w: Any) -> list[float] | None:
 
 def _prepare_train_item(
     step_i: int,
-    s: SpotlightSample,
+    s: FoveaSample,
     inc_top: bool,
     choice_seed: int,
     tokenizer: Any,
@@ -839,7 +839,7 @@ def pack_micro_batches(
 def evaluate_samples(
     model: FoveaDualExitModel,
     tokenizer: Any,
-    samples: list[SpotlightSample],
+    samples: list[FoveaSample],
     device: torch.device,
     *,
     max_tokens: int = 6144,
@@ -855,7 +855,7 @@ def evaluate_samples(
     }
     pad_id = int(getattr(tokenizer, "pad_token_id", 0) or 0)
 
-    def _build_one(s: SpotlightSample):
+    def _build_one(s: FoveaSample):
         return build_sandwich_windows(s.query, s.lines, tokenizer, source=s.source, max_tokens=max_tokens)
 
     if cached_windows is not None:
@@ -1093,7 +1093,7 @@ def main() -> None:
     ap.add_argument("--tau-weight", type=float, default=1.0, help="Soft-F1 loss weight for tau_doc head (detached line_logits)")
     ap.add_argument("--f1-line-weight", type=float, default=0.15, help="Gentle Soft-F1 sharpening weight on line_logits around detached tau_doc")
     ap.add_argument("--bidir-from-layer", type=int, default=0, help="v0.6 Track 1: 1-based layer to switch Causal->Bidirectional (0=off, 17=L17..L22 full bidir)")
-    ap.add_argument("--struct-feats", action="store_true", help="v0.6 Track 2: inject 6 deterministic 0-ms line structural features into SpotlightHeads")
+    ap.add_argument("--struct-feats", action="store_true", help="v0.6 Track 2: inject 6 deterministic 0-ms line structural features into FoveaHeads")
     ap.add_argument("--listwise-weight", type=float, default=0.0, help="v0.6 Track 2: ListNet KL divergence ranking calibration weight (e.g. 0.30)")
     ap.add_argument("--distant-neg-weight", type=float, default=0.0, help="v0.6 Track 2: extra ranking weight on distant hard negatives (dist>=5 lines, e.g. 0.50)")
     ap.add_argument("--xwin-weight", type=float, default=0.5, help="Weight of cross-window margin loss")
@@ -1204,7 +1204,7 @@ def main() -> None:
         adim_l22 = 2 * num_kv * len(attn_l22)
         adrop = args.attn_branch_dropout if args.qk_probe else 0.0
         sf_dim = 6 if args.struct_feats else 0
-        heads_l16 = SpotlightHeads(
+        heads_l16 = FoveaHeads(
             HeadConfig(
                 hidden_size=hsz, attn_dim=adim_l16, d_model=256, num_heads=4, num_layers=2,
                 layer_tag=fast_tag, pooling_mode=args.pooling_mode, num_budget_bins=num_bb,
@@ -1214,7 +1214,7 @@ def main() -> None:
                 struct_feat_dim=sf_dim,
             )
         ).to(device)
-        heads_l22 = SpotlightHeads(
+        heads_l22 = FoveaHeads(
             HeadConfig(
                 hidden_size=hsz, attn_dim=adim_l22, d_model=256, num_heads=4, num_layers=2,
                 layer_tag=deep_tag, pooling_mode=args.pooling_mode, num_budget_bins=num_bb,
@@ -1267,7 +1267,7 @@ def main() -> None:
         flush=True,
     )
 
-    loss_fn = SpotlightLoss(
+    loss_fn = FoveaLoss(
         abstain_label_smooth=0.05,
         pos_weight_mult=args.pos_weight_mult,
         pos_weight_cap=args.pos_weight_cap,
@@ -1605,7 +1605,7 @@ def main() -> None:
         if start_gi >= len(groups):
             print(f"Epoch {ep} already completed at resume (group_idx={start_gi}/{len(groups)}); running end-of-epoch eval.", flush=True)
 
-        def _prep_group(grp: list[tuple[int, SpotlightSample, bool, int]]) -> list[_PreparedTrainItem]:
+        def _prep_group(grp: list[tuple[int, FoveaSample, bool, int]]) -> list[_PreparedTrainItem]:
             return [
                 _prepare_train_item(
                     si, s, inc_t, cseed, tokenizer, args.max_tokens, args.cross_window, train_win_cache,

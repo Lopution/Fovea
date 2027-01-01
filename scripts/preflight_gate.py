@@ -185,7 +185,7 @@ def _pack_mini_nf4_cpu(w_f32: torch.Tensor, prefix: str, out: dict[str, torch.Te
 
 def gate_three_way_parity() -> None:
     t0 = time.perf_counter()
-    from fovea.heads import HeadConfig, SpotlightHeads
+    from fovea.heads import HeadConfig, FoveaHeads
     from fovea.nf4_engine import FoveaNF4Engine
     from fovea.runtime import forward_llama_with_heads, save_heads_checkpoint
     from scripts.train_lora import FoveaDualExitModel
@@ -205,7 +205,7 @@ def gate_three_way_parity() -> None:
     cfg._attn_implementation = "sdpa"
     backbone = LlamaModel(cfg).eval()
 
-    h16 = SpotlightHeads(
+    h16 = FoveaHeads(
         HeadConfig(
             hidden_size=64, attn_dim=2 * 2 * 2, d_model=32, num_heads=4, num_layers=1, dropout=0.0,
             layer_tag="L16", pooling_mode="multi", num_budget_bins=4,
@@ -213,7 +213,7 @@ def gate_three_way_parity() -> None:
             use_doc_threshold=True, bidir_from_layer=0, struct_feat_dim=6,
         )
     ).eval()
-    h22 = SpotlightHeads(
+    h22 = FoveaHeads(
         HeadConfig(
             hidden_size=64, attn_dim=2 * 2 * 3, d_model=32, num_heads=4, num_layers=1, dropout=0.0,
             layer_tag="L22", pooling_mode="multi", num_budget_bins=4,

@@ -58,7 +58,7 @@ from collections import Counter, defaultdict, deque
 from pathlib import Path
 from typing import Any
 
-from data_factory.schema import SpotlightSample, load_jsonl
+from data_factory.schema import FoveaSample, load_jsonl
 from data_factory.v2 import normalize_lines
 from data_factory.v2.builders_2026 import (
     _BASH_ERR_RE,
@@ -1196,12 +1196,12 @@ def build_v21_open_swe_code_and_cli(
     max_per_repo: int = 30,
     max_per_repo_cli: int = 35,
     seed: int = 42,
-) -> tuple[list[SpotlightSample], list[SpotlightSample]]:
+) -> tuple[list[FoveaSample], list[FoveaSample]]:
     """Build S1A (`code_swe`, untouched) and S1B (`cli_bash`, v2.2 hardened) from cached Open-SWE-Traces shards."""
     rng = random.Random(seed)
     rng_cli = random.Random(seed + 1009)
-    code_out: list[SpotlightSample] = []
-    cli_out: list[SpotlightSample] = []
+    code_out: list[FoveaSample] = []
+    cli_out: list[FoveaSample] = []
     counts = Counter()
     cli_long_counts = Counter()
     cli_mid_counts = Counter()
@@ -2464,18 +2464,18 @@ def build_v21_longcite_cached(
     target_en_xneg: int = 520,
     target_zh_xneg: int = 200,
     seed: int = 42,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     """Reuse verified cleaned LongCite cache: 100% multi-window retained, EN/ZH `is_closed=0` balanced (~7.1% vs ~7.6%), 0 ws_gold."""
     rng = random.Random(seed)
     raw_pos = sanitize_embedded_newlines(load_jsonl(pos_cache))
     raw_neg = sanitize_embedded_newlines(load_jsonl(xneg_cache))
 
-    mw_en: list[SpotlightSample] = []
-    mw_zh: list[SpotlightSample] = []
-    sw_en: list[SpotlightSample] = []
-    sw_zh: list[SpotlightSample] = []
-    uncl_en: list[SpotlightSample] = []
-    uncl_zh: list[SpotlightSample] = []
+    mw_en: list[FoveaSample] = []
+    mw_zh: list[FoveaSample] = []
+    sw_en: list[FoveaSample] = []
+    sw_zh: list[FoveaSample] = []
+    uncl_en: list[FoveaSample] = []
+    uncl_zh: list[FoveaSample] = []
 
     for s in raw_pos:
         s.source = "document"
@@ -2519,7 +2519,7 @@ def build_v21_longcite_cached(
             else:
                 (sw_zh if lang == "zh" else sw_en).append(s)
 
-    def _prioritize_long(items: list[SpotlightSample]) -> list[SpotlightSample]:
+    def _prioritize_long(items: list[FoveaSample]) -> list[FoveaSample]:
         long_i = [x for x in items if (x.meta or {}).get("doc_chars", 0) >= 40000]
         short_i = [x for x in items if (x.meta or {}).get("doc_chars", 0) < 40000]
         rng.shuffle(long_i)
@@ -2537,8 +2537,8 @@ def build_v21_longcite_cached(
     picked_en_uncl = uncl_en[:target_en_uncl]
     picked_zh_uncl = uncl_zh[:target_zh_uncl]
 
-    neg_en: list[SpotlightSample] = []
-    neg_zh: list[SpotlightSample] = []
+    neg_en: list[FoveaSample] = []
+    neg_zh: list[FoveaSample] = []
     for s in raw_neg:
         s.source = "document"
         s.domain = "long_doc"
@@ -2631,7 +2631,7 @@ def build_v21_verbatim_spans_long_and_short(
     target_short_pos: int = 920,
     target_short_neg: int = 440,
     seed: int = 42,
-) -> tuple[list[SpotlightSample], list[SpotlightSample]]:
+) -> tuple[list[FoveaSample], list[FoveaSample]]:
     """Build S3A (45K–135K multi-window multi-doc, 0 dup paragraphs, 0 s3a_long_uncl) & S3B from local verbatim-spans."""
     rng = random.Random(seed)
     pq_path = _local_vspan_parquet()
@@ -2790,7 +2790,7 @@ def build_v21_verbatim_spans_long_and_short(
         return True
 
     # ==================== S3A: LONG 45K–135K MULTI-WINDOW MULTI-DOCUMENT QA (ZERO s3a_long_uncl!) ====================
-    s3a_out: list[SpotlightSample] = []
+    s3a_out: list[FoveaSample] = []
     s3a_counts = Counter()
 
     rag_mw_pos_cands: list[tuple[str, str, list[dict[str, Any]], list[dict[str, Any]]]] = []
@@ -2851,7 +2851,7 @@ def build_v21_verbatim_spans_long_and_short(
         q: str,
         gold_rows: list[dict[str, Any]],
         extra_hard_negs: list[dict[str, Any]],
-    ) -> SpotlightSample | None:
+    ) -> FoveaSample | None:
         qt = _q_terms(q)
         seen_paras: set[str] = set()
         gold_entries: list[tuple[str, list[tuple[int, int]]]] = []
@@ -3232,7 +3232,7 @@ def build_v21_verbatim_spans_long_and_short(
                 s3a_counts[f"long_neg_{fill_dom}"] += 1
 
     # ==================== S3B: SHORT/MID QA (2K–25K, ZERO HARD-DELETED QUESTION TYPES!) ====================
-    s3b_out: list[SpotlightSample] = []
+    s3b_out: list[FoveaSample] = []
     s3b_counts = Counter()
 
     def _emit_short_rag(sub: str, q: str, grp: list[dict[str, Any]], *, want_ans: bool) -> bool:
@@ -3657,7 +3657,7 @@ def build_v21_multidoc_2025(
     target_neg: int = 60,
     cache_dir: Path = Path("/tmp/fovea_md2025_md_cache"),
     seed: int = 42,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     """Build S4 (`finance_sec`) strictly from local `train+val` & cached `.v2.txt` with anchored windows (P0-3/P0-5/P0-6)."""
     rng = random.Random(seed)
     snaps = sorted(Path("/root/.cache/huggingface/hub/datasets--Anonymous-Team-HC-RAG--Multi-doc-2025/snapshots").iterdir())
@@ -3697,7 +3697,7 @@ def build_v21_multidoc_2025(
                     sector_filings[sec].append((c, y))
 
     rng.shuffle(rows)
-    out: list[SpotlightSample] = []
+    out: list[FoveaSample] = []
     counts = Counter()
     prefix8k_to_split: dict[str, str] = {}
     which_comp_uncl = 0
@@ -4108,10 +4108,10 @@ def build_v21_legal_doc(
     target_cnli_ent: int = 210,
     target_cnli_neu: int = 170,
     seed: int = 42,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     """Build S5 (`legal_doc`) with ZERO mechanical prefixes, 13-gram clean ContractNLI, and CUAD/MAUD cross-contract negs."""
     rng = random.Random(seed)
-    out: list[SpotlightSample] = []
+    out: list[FoveaSample] = []
     counts = Counter()
 
     lb_snaps = sorted(Path("/root/.cache/huggingface/hub/datasets--awinml--legalbench-rag/snapshots").iterdir())
@@ -4620,10 +4620,10 @@ def build_v21_conflicts_and_meetings(
     target_mytown_neg: int = 120,
     cache_dir: Path = Path("/root/fovea/data/v2_2026/cache"),
     seed: int = 42,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     """Build S6 (`rag_conflicts` + `WikiContradict` same-8K-window + `mytown`, ALL `source="document"`, P0-3/P1-2/P1-3)."""
     rng = random.Random(seed)
-    out: list[SpotlightSample] = []
+    out: list[FoveaSample] = []
     counts = Counter()
 
     # --- 6A: google-research-datasets/rag_conflicts (P0-3: real snippet gold_lines; any fallback unlabeled <= 18K!) ---

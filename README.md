@@ -48,15 +48,15 @@ fovea serve --model Lopution/Fovea --port 8787
 
 This exposes one resident daemon with:
 - `POST /v1/shape` — calibrated neural + structural shaper (used by Pi & Antigravity adapters)
-- `GET/POST /v1/spotlight` — wire-compatible with [`oh-my-pi`](https://github.com/can1357/oh-my-pi)
-- `POST /mcp` — Streamable HTTP MCP tools (`spotlight_read`, `spotlight_find`, `spotlight_search`, `spotlight_rank`)
+- `GET/POST /v1/rank` — multi-probe semantic ranking endpoint
+- `POST /mcp` — Streamable HTTP MCP tools (`fovea_read`, `fovea_find`, `fovea_search`, `fovea_rank`)
 - `POST /v1/offload` & `GET /health` — manual/automatic VRAM lifecycle & diagnostics
 
 ### 3. Connect Your Coding Agent
 
 - **Pi (`1.10+`)**: `pi -e adapters/pi/fovea-pi-ext.ts ...`
 - **Antigravity**: add `adapters/antigravity/fovea-shaper.py` as a `PostToolUse` hook
-- **MCP clients / `oh-my-pi`**: point at `http://127.0.0.1:8787/mcp` or `http://127.0.0.1:8787/v1/spotlight`
+- **MCP clients / HTTP callers**: point at `http://127.0.0.1:8787/mcp` or `http://127.0.0.1:8787/v1/rank`
 - **CLI pipe**: `fovea shape -i "Find retry backoff bug" src/client.py`
 
 See [`adapters/README.md`](adapters/README.md) for copy-paste configs and [`examples/`](examples/) for standalone Python usage.
@@ -179,9 +179,9 @@ fovea/
 │   ├── nf4_engine.py       # Universal engine: Packed NF4 (Triton W4A8 + pure PyTorch) & HF AutoModel
 │   ├── triton_w4a8.py      # Optional Triton W4A8 & NF4->FP16 accelerator (NVIDIA SM>=7.5)
 │   ├── omp_shaper.py       # Structural outline, Markdown fold, 0ms test shaper, lossless dumps, seen dedup
-│   ├── server.py           # Resident HTTP + MCP + /v1/spotlight daemon
+│   ├── server.py           # Resident HTTP + MCP + /v1/rank daemon
 │   ├── cli.py              # `fovea serve | shape | doctor`
-│   ├── heads.py            # Matryoshka SpotlightHeads & calibrated loss
+│   ├── heads.py            # Matryoshka FoveaHeads & calibrated loss
 │   ├── prompt.py           # Sandwich windowing with exact line-end tracking
 │   ├── runtime.py          # Multi-hop anchor selection & checkpoint I/O
 │   └── metrics.py          # Tie-aware ROC-AUC, Recall@frac, ECE, Okapi BM25
@@ -199,4 +199,4 @@ fovea/
 
 ## License & Acknowledgments
 
-Released under the [Apache-2.0 License](LICENSE). Built on [Nanbeige4.3-3B](https://huggingface.co/Nanbeige/Nanbeige4.3-3B); shaping invariants and `/v1/spotlight` protocol compatibility are inspired by [`can1357/oh-my-pi`](https://github.com/can1357/oh-my-pi).
+Released under the [Apache-2.0 License](LICENSE). Shaping invariants are inspired by [`can1357/oh-my-pi`](https://github.com/can1357/oh-my-pi).

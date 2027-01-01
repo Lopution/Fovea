@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from fovea.heads import HeadConfig, SpotlightHeads, SpotlightLoss
+from fovea.heads import HeadConfig, FoveaHeads, FoveaLoss
 from fovea.metrics import abstain_auroc, compute_ece, recall_at_frac, roc_auc_score
 from fovea.prompt import build_sandwich_windows
 from fovea.runtime import load_heads_checkpoint, save_heads_checkpoint
@@ -38,8 +38,8 @@ def test_heads_forward_and_loss_both_modes(tmp_path) -> None:
     torch.manual_seed(0)
     for attn_dim in (0, 28):
         cfg = HeadConfig(hidden_size=64, attn_dim=attn_dim, d_model=32, num_heads=4, num_layers=2)
-        model = SpotlightHeads(cfg)
-        loss_fn = SpotlightLoss()
+        model = FoveaHeads(cfg)
+        loss_fn = FoveaLoss()
 
         h_line = torch.randn(40, 64)
         h_dec = torch.randn(64)

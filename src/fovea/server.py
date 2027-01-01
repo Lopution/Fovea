@@ -1,11 +1,11 @@
-"""Production Resident Server for Fovea-3B (100% drop-in replacement for `spotlight-local.service` on `:8787`).
+"""Production Resident Server for Fovea (`fovea.service` on `:8787`).
 
-Serves all 5 endpoints on one resident W4A8/NF4 GPU daemon (~1.59 GB VRAM active, 0 MB VRAM after idle offload):
-  1. `GET/POST /v1/spotlight` — 100% wire-compatible with `oh-my-pi` & `spotlight diff/find` (identity/gzip/zstd, 1..32 probes)
+Serves all 5 endpoints on one resident GPU daemon (`Fovea-Lite-1B INT8`, ~662 MB VRAM):
+  1. `GET/POST /v1/rank`      — multi-probe semantic ranking for `fovea diff/find` & clients (identity/gzip/zstd, 1..32 probes)
   2. `POST /v1/shape`         — calibrated Fovea probability shaper + risk-aware adaptive budgeting + optional `max_hops`
-  3. `POST /mcp`              — Streamable HTTP MCP server (`spotlight_read`, `spotlight_find`, `spotlight_search`, `spotlight_rank`)
-  4. `POST /v1/offload`       — manual GPU VRAM release (0 MB extra host RAM via safetensors page cache)
-  5. `GET /health`            — runtime health, VRAM/RSS, offload & Matryoshka routing metrics
+  3. `POST /mcp`              — Streamable HTTP MCP server (`fovea_read`, `fovea_find`, `fovea_search`, `fovea_rank`)
+  4. `POST /v1/offload`       — manual GPU VRAM release (for offload-capable backends)
+  5. `GET /health`            — runtime health, VRAM/RSS, offload & routing metrics
 """
 from __future__ import annotations
 
@@ -64,28 +64,25 @@ from fovea.omp_shaper import (
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-log = logging.getLogger("fovea-spotlight")
+log = logging.getLogger("fovea-server")
+
 
 def _default_fovea_home() -> Path:
-    env = os.getenv("FOVEA_HOME") or os.getenv("SPOTLIGHT_HOME")
+    env = os.getenv("FOVEA_HOME")
     if env:
         return Path(env).expanduser()
     xdg = os.getenv("XDG_DATA_HOME")
     base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
-    primary = base / "fovea"
-    legacy = base / "local-spotlight"
-    if not primary.exists() and legacy.exists():
-        return legacy
-    return primary
+    return base / "fovea"
 
 
 FOVEA_HOME = _default_fovea_home()
-MAX_SPOTLIGHT_BODY_BYTES = 32 * 1024 * 1024
+MAX_FOVEA_BODY_BYTES = 32 * 1024 * 1024
 MAX_READ_FILE_BYTES = 8 * 1024 * 1024
 MAX_SHAPE_SCORE_CHARS = int(os.getenv("FOVEA_MAX_SCORE_CHARS", "80000"))
 MAX_SHAPE_HARD_CHARS = int(os.getenv("FOVEA_MAX_HARD_CHARS", "320000"))
 MAX_QUESTIONS = 32
-DEFAULT_MODEL_DIR = FOVEA_HOME / "models" / "Fovea-3B-v0.2-NF4-Packed"
+DEFAULT_MODEL_DIR = FOVEA_HOME / "models" / "Fovea-Lite-1B-v2.2-Soup-INT8"
 
 _RISK_STOPWORDS = frozenset(
     {
@@ -226,12 +223,12 @@ class _ServerState:
     spill_dir: Path = FOVEA_HOME / "spills"
     trace_path: Path | None = None
     backend: str = "fovea"
-    exit_layer: str = "L22"
+    exit_layer: str = "DEEP"
     device: str = "auto"
     dtype: str = "auto"
     use_w4a8: bool | None = None
     model_dir: str | Path = DEFAULT_MODEL_DIR
-    model_id: str = "fovea-3b-v0.2"
+    model_id: str = "fovea-lite-1b"
     idle_offload_s: float = 300.0
     last_activity_mono: float = 0.0
     idle_task: asyncio.Task | None = None
@@ -332,7 +329,7 @@ def _vram_stats_mb(device: str | None) -> tuple[float, float]:
 
 async def _read_json_body(request: Request, request_id: str) -> tuple[dict[str, Any] | None, JSONResponse | None]:
     raw = await request.body()
-    if len(raw) > MAX_SPOTLIGHT_BODY_BYTES:
+    if len(raw) > MAX_FOVEA_BODY_BYTES:
         return None, _error_response(413, "payload_too_large", "Body exceeds 32 MB limit", request_id)
     encoding = (request.headers.get("content-encoding") or "identity").strip().lower()
     if encoding not in ("identity", "gzip", "zstd"):
@@ -348,7 +345,7 @@ async def _read_json_body(request: Request, request_id: str) -> tuple[dict[str, 
                     415, "unsupported_content_encoding", "Install `zstandard` to enable zstd decoding", request_id
                 )
             dctx = zstd.ZstdDecompressor()
-            decoded = dctx.decompress(raw, max_output_size=MAX_SPOTLIGHT_BODY_BYTES)
+            decoded = dctx.decompress(raw, max_output_size=MAX_FOVEA_BODY_BYTES)
         else:
             decoded = raw
         payload = json.loads(decoded.decode("utf-8"))
@@ -520,24 +517,24 @@ def _aggregate_item_probs(line_logits: np.ndarray, ranges: list[tuple[int, int]]
 # ---------------------------------------------------------------------------
 
 mcp_server = MCPServer(
-    "spotlight",
+    "fovea",
     instructions=(
-        "Local Fovea-3B-v0.2 attention model (0 output tokens, 1.59 GB VRAM active, auto-offloads to 0 MB idle). "
-        "Use `spotlight_search` for two-wave repo file discovery + calibrated key-line extraction, "
-        "`spotlight_read` for large files (>300 lines; `thinking='max'` enables 4-hop chain tracing), "
-        "`spotlight_find` for semantic path ranking, and `spotlight_rank` for arbitrary item lists."
+        "Local Fovea neural context compiler (0 output tokens, ~662 MB VRAM active). "
+        "Use `fovea_search` for two-wave repo file discovery + calibrated key-line extraction, "
+        "`fovea_read` for large files (>300 lines; `thinking='max'` enables 4-hop chain tracing), "
+        "`fovea_find` for semantic path ranking, and `fovea_rank` for arbitrary item lists."
     ),
 )
 
 
 @mcp_server.tool()
-async def spotlight_read(
+async def fovea_read(
     path: str,
     intent: str,
     budget_chars: int = 3200,
     thinking: Literal["low", "max"] = "low",
 ) -> str:
-    """Read a large text file and use Fovea-3B-v0.2 to keep lines relevant to `intent`.
+    """Read a large text file and use Fovea to keep lines relevant to `intent`.
 
     Hidden regions are replaced by `… [A-B]` (1-based line numbers). Use `thinking="max"` for 4-hop chain tracing.
     """
@@ -546,7 +543,7 @@ async def spotlight_read(
         raise ValueError(f"File not found: {p}")
     size = p.stat().st_size
     if size > MAX_READ_FILE_BYTES:
-        raise ValueError(f"File too large for spotlight_read ({size:,} bytes > {MAX_READ_FILE_BYTES:,} byte limit)")
+        raise ValueError(f"File too large for fovea_read ({size:,} bytes > {MAX_READ_FILE_BYTES:,} byte limit)")
     raw_bytes = p.read_bytes()
     if b"\x00" in raw_bytes[:8192]:
         raise ValueError(f"Refusing to read binary file: {p}")
@@ -596,14 +593,14 @@ async def spotlight_read(
 
 
 @mcp_server.tool()
-async def spotlight_find(
+async def fovea_find(
     root: str,
     query: str,
     top_k: int = 20,
     max_candidates: int = 600,
     thinking: Literal["low", "max"] = "low",
 ) -> str:
-    """Semantically rank repository file paths under `root` for `query` using Fovea-3B-v0.2."""
+    """Semantically rank repository file paths under `root` for `query` using Fovea."""
     root_path = Path(root).expanduser().resolve()
     if not root_path.is_dir():
         raise ValueError(f"Directory not found: {root_path}")
@@ -630,7 +627,7 @@ async def spotlight_find(
     order = sorted(range(len(paths)), key=lambda i: -scores[i])[:k]
     ms = (time.perf_counter() - t0) * 1000.0
     out_lines = [
-        f"# spotlight_find under {root_path} (top {len(order)} of {len(paths)} files, mode=fovea_{res.exit_layer.lower()}, {ms:.0f}ms)"
+        f"# fovea_find under {root_path} (top {len(order)} of {len(paths)} files, mode=fovea_{res.exit_layer.lower()}, {ms:.0f}ms)"
     ]
     for rank, idx in enumerate(order, 1):
         out_lines.append(f"{rank:2d}. [{scores[idx]:.3f}] {paths[idx]}")
@@ -638,7 +635,7 @@ async def spotlight_find(
 
 
 @mcp_server.tool()
-async def spotlight_search(
+async def fovea_search(
     root: str,
     query: str,
     top_files: int = 5,
@@ -734,7 +731,7 @@ async def spotlight_search(
     other_cands = [f"[{scores[i]:.3f}] {paths[i]}" for i in ranked if i not in shown_indices][:10]
     total_ms = (time.perf_counter() - t0) * 1000.0
     out = [
-        f"# spotlight_search under {root_path} (extracted {len(sections)} of {len(paths)} files, {total_ms:.0f}ms)",
+        f"# fovea_search under {root_path} (extracted {len(sections)} of {len(paths)} files, {total_ms:.0f}ms)",
         "# Gap markers `… [A-B]` are 1-based line ranges in each file.",
         "",
         "\n\n".join(sections),
@@ -745,7 +742,7 @@ async def spotlight_search(
 
 
 @mcp_server.tool()
-async def spotlight_rank(
+async def fovea_rank(
     items: list[str],
     intent: str,
     source: str = "items",
@@ -766,7 +763,7 @@ async def spotlight_rank(
     order = sorted(range(len(items)), key=lambda i: -scores[i])[:k]
     ms = (time.perf_counter() - t0) * 1000.0
     out_lines = [
-        f"# spotlight_rank (top {len(order)} of {len(items)} items, mode=fovea_{res.exit_layer.lower()}, {ms:.0f}ms, {res.input_tokens} tok)"
+        f"# fovea_rank (top {len(order)} of {len(items)} items, mode=fovea_{res.exit_layer.lower()}, {ms:.0f}ms, {res.input_tokens} tok)"
     ]
     for idx in order:
         preview = items[idx].replace("\n", " ↵ ")
@@ -830,7 +827,7 @@ async def lifespan(_app: FastAPI):
             empty_device_cache(state.engine.device)
 
 
-app = FastAPI(title="Fovea-3B Spotlight & MCP Service", lifespan=lifespan)
+app = FastAPI(title="Fovea Context Compiler & MCP Service", lifespan=lifespan)
 
 
 @app.get("/health")
@@ -866,15 +863,15 @@ async def health() -> dict[str, Any]:
         "reserved_vram_mb": resv_mb,
         "rss_mb": _rss_mb(),
         "endpoints": {
-            "spotlight": "/v1/spotlight",
+            "rank": "/v1/rank",
             "shape": "/v1/shape",
             "offload": "/v1/offload",
             "mcp": "/mcp",
         },
         "modes": {
-            "fast": "Matryoshka L16 exit (16 layers, fastest path/coarse ranking)",
-            "default": f"Matryoshka {state.exit_layer} exit (calibrated SpotlightHeads + Expectile risk gate)",
-            "max": "Matryoshka L22 + 4-hop iterative query expansion (multi-hop chains)",
+            "fast": "Fast exit (fastest path/coarse ranking)",
+            "default": f"{getattr(eng, 'exit_layer', state.exit_layer) if eng else state.exit_layer} exit (calibrated Fovea head + Expectile risk gate)",
+            "max": "Deep exit + 4-hop iterative query expansion (multi-hop chains)",
         },
     }
 
@@ -901,15 +898,15 @@ async def manual_offload_http() -> JSONResponse:
     )
 
 
-@app.get("/v1/spotlight")
-async def spotlight_access_probe() -> Response:
-    """Exact `oh-my-pi` access probe: MUST return HTTP 204 No Content."""
+@app.get("/v1/rank")
+async def fovea_access_probe() -> Response:
+    """Access probe: returns HTTP 204 No Content."""
     return Response(status_code=204, headers={"Cache-Control": "no-store", "x-request-id": str(uuid.uuid4())})
 
 
-@app.post("/v1/spotlight")
-async def spotlight_rank_http(request: Request) -> Response:
-    """Wire-compatible with `oh-my-pi` `SpotlightClient.rank` & `spotlight diff/find` (`POST /v1/spotlight`)."""
+@app.post("/v1/rank")
+async def fovea_rank_http(request: Request) -> Response:
+    """Multi-probe item ranking endpoint (`POST /v1/rank`) for `fovea diff/find` and clients."""
     req_id = str(uuid.uuid4())
     payload, err = await _read_json_body(request, req_id)
     if err is not None:
@@ -935,7 +932,7 @@ async def spotlight_rank_http(request: Request) -> Response:
         return JSONResponse(
             status_code=200,
             content={"answers": {str(qid): {"scores": []} for qid in raw_q}, "usage": {"input_tokens": 0}},
-            headers={"x-request-id": req_id, "stencil-cost-usd": "0", "x-spotlight-mode": f"fovea_{ex.lower()}"},
+            headers={"x-request-id": req_id, "stencil-cost-usd": "0", "x-fovea-mode": f"fovea_{ex.lower()}"},
         )
 
     flat_lines, item_ranges = _flatten_items_for_scoring(items)
@@ -967,7 +964,7 @@ async def spotlight_rank_http(request: Request) -> Response:
         headers={
             "x-request-id": req_id,
             "stencil-cost-usd": "0",
-            "x-spotlight-mode": f"fovea_{ex.lower()}",
+            "x-fovea-mode": f"fovea_{ex.lower()}",
         },
     )
 
@@ -1043,7 +1040,7 @@ async def shape_http(request: Request) -> Response:
                 "latency_ms": wall_ms,
                 "mode": mode_tag,
             },
-            headers={"x-request-id": req_id, "x-spotlight-mode": mode_tag},
+            headers={"x-request-id": req_id, "x-fovea-mode": mode_tag},
         )
 
     # 1. Short, ASCII grid, or <=12K unified diff -> bypass verbatim (0 ms GPU)
@@ -1078,7 +1075,7 @@ async def shape_http(request: Request) -> Response:
                 "latency_ms": wall_ms,
                 "mode": "omp_seen_only",
             },
-            headers={"x-request-id": req_id, "x-spotlight-mode": "omp_seen_only"},
+            headers={"x-request-id": req_id, "x-fovea-mode": "omp_seen_only"},
         )
 
     if len(lines) <= 10 or is_grid(lines):
@@ -1137,7 +1134,7 @@ async def shape_http(request: Request) -> Response:
                         "latency_ms": wall_ms,
                         "mode": "omp_dump",
                     },
-                    headers={"x-request-id": req_id, "x-spotlight-mode": "omp_dump"},
+                    headers={"x-request-id": req_id, "x-fovea-mode": "omp_dump"},
                 )
 
     # Short check (for non-outline/non-doc/non-test paths)
@@ -1190,7 +1187,7 @@ async def shape_http(request: Request) -> Response:
                     "latency_ms": wall_ms,
                     "mode": "omp_test_run",
                 },
-                headers={"x-request-id": req_id, "x-spotlight-mode": "omp_test_run"},
+                headers={"x-request-id": req_id, "x-fovea-mode": "omp_test_run"},
             )
         if test_out is None and len(text) <= max(budget_chars, 7_800):
             return _bypass_resp("bypass_test_short")
@@ -1369,7 +1366,7 @@ async def shape_http(request: Request) -> Response:
                     "latency_ms": wall_ms,
                     "mode": mode_label,
                 },
-                headers={"x-request-id": req_id, "x-spotlight-mode": mode_label},
+                headers={"x-request-id": req_id, "x-fovea-mode": mode_label},
             )
         # Huge outline/doc > 9,000 chars -> secondary window cut preserving exact 1-based file `line_spans`
         # and growing budget (up to 12K) to hold conversation-named bodies (omp shape.ts:673-677)!
@@ -1442,7 +1439,7 @@ async def shape_http(request: Request) -> Response:
                 "latency_ms": wall_ms,
                 "mode": mode_label,
             },
-            headers={"x-request-id": req_id, "x-spotlight-mode": mode_label},
+            headers={"x-request-id": req_id, "x-fovea-mode": mode_label},
         )
 
     # 4. Calibrated Fovea Window Shaper with explicit 3-way + Split CRC / budget-aware risk routing
@@ -1547,7 +1544,7 @@ async def shape_http(request: Request) -> Response:
             "mode": mode_label,
             "required_chars": required_chars,
         },
-        headers={"x-request-id": req_id, "x-spotlight-mode": mode_label},
+        headers={"x-request-id": req_id, "x-fovea-mode": mode_label},
     )
 
 
@@ -1589,18 +1586,18 @@ def main() -> None:
         "--model-dir",
         "--model",
         dest="model_dir",
-        default=os.getenv("FOVEA_MODEL_DIR", os.getenv("SPOTLIGHT_MODEL_DIR", str(DEFAULT_MODEL_DIR))),
-        help="Local checkpoint directory (packed NF4 or standard HF) or HuggingFace repo ID",
+        default=os.getenv("FOVEA_MODEL_DIR", str(DEFAULT_MODEL_DIR)),
+        help="Local checkpoint directory (packed bundle or standard HF) or HuggingFace repo ID",
     )
     ap.add_argument(
         "--device",
-        default=os.getenv("FOVEA_DEVICE", os.getenv("SPOTLIGHT_DEVICE", "auto")),
+        default=os.getenv("FOVEA_DEVICE", "auto"),
         choices=["auto", "cuda", "mps", "xpu", "cpu"],
         help="Target accelerator device (default: auto -> cuda/mps/xpu/cpu)",
     )
     ap.add_argument(
         "--dtype",
-        default=os.getenv("FOVEA_DTYPE", os.getenv("SPOTLIGHT_DTYPE", "auto")),
+        default=os.getenv("FOVEA_DTYPE", "auto"),
         choices=["auto", "fp16", "bf16", "fp32"],
         help="Compute dtype (default: auto)",
     )
@@ -1611,15 +1608,15 @@ def main() -> None:
     )
     ap.add_argument(
         "--exit-layer",
-        default=os.getenv("FOVEA_EXIT_LAYER", os.getenv("SPOTLIGHT_EXIT_LAYER", "DEEP")),
+        default=os.getenv("FOVEA_EXIT_LAYER", "DEEP"),
         help="Exit layer selector: DEEP (default), FAST, AUTO, or explicit layer tag such as L16/L22/L24",
     )
-    ap.add_argument("--host", default=os.getenv("FOVEA_HOST", os.getenv("SPOTLIGHT_HOST", "127.0.0.1")))
-    ap.add_argument("--port", type=int, default=int(os.getenv("FOVEA_PORT", os.getenv("SPOTLIGHT_PORT", "8787"))))
+    ap.add_argument("--host", default=os.getenv("FOVEA_HOST", "127.0.0.1"))
+    ap.add_argument("--port", type=int, default=int(os.getenv("FOVEA_PORT", "8787")))
     ap.add_argument(
         "--idle-offload-s",
         type=float,
-        default=float(os.getenv("FOVEA_IDLE_OFFLOAD_S", os.getenv("SPOTLIGHT_IDLE_OFFLOAD_S", "300"))),
+        default=float(os.getenv("FOVEA_IDLE_OFFLOAD_S", "300")),
     )
     ap.add_argument(
         "--trace-path",

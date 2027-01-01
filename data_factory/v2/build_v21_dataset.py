@@ -23,7 +23,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from data_factory.schema import SpotlightSample, load_jsonl, save_jsonl
+from data_factory.schema import FoveaSample, load_jsonl, save_jsonl
 from data_factory.v2.audit_dataset import audit_dataset
 from data_factory.v2.builders_v21 import (
     build_v21_conflicts_and_meetings,
@@ -42,10 +42,10 @@ from data_factory.v2.quarantine import (
 
 
 def _rebalance_entity_splits(
-    all_samples: list[SpotlightSample],
+    all_samples: list[FoveaSample],
     *,
     seed: int = 42,
-) -> dict[str, list[SpotlightSample]]:
+) -> dict[str, list[FoveaSample]]:
     """Assign splits strictly at connected-entity + body[:8000] component level (0 G-14 tears guaranteed!)
     while ensuring robust `val_select` coverage (`cli_bash ex0 >= 16`, `legal_doc ex0 >= 10`, all domains represented)."""
     rng = random.Random(seed)
@@ -118,7 +118,7 @@ def _rebalance_entity_splits(
         cnt = Counter(str((all_samples[i].meta or {}).get("split") or "train") for i in idxs)
         comp_split[root] = cnt.most_common(1)[0][0]
 
-    def _cog(s: SpotlightSample) -> dict[str, int]:
+    def _cog(s: FoveaSample) -> dict[str, int]:
         c = (s.meta or {}).get("cognitive") or {}
         return {
             "exists": int(c.get("exists", 0 if s.is_negative else 1)),
@@ -192,7 +192,7 @@ def _rebalance_entity_splits(
             comp_split[r] = "val_select"
             vs_c[(dom_t, kind_t)] += gain
 
-    splits: dict[str, list[SpotlightSample]] = {"train": [], "val_select": [], "val_calib": []}
+    splits: dict[str, list[FoveaSample]] = {"train": [], "val_select": [], "val_calib": []}
     for r, idxs in comps.items():
         sp = comp_split[r]
         for i in idxs:
@@ -203,11 +203,11 @@ def _rebalance_entity_splits(
     return splits
 
 
-def _strict_global_dedup(samples: list[SpotlightSample]) -> tuple[list[SpotlightSample], int]:
+def _strict_global_dedup(samples: list[FoveaSample]) -> tuple[list[FoveaSample], int]:
     """Guarantee ZERO duplicate `sample_id` AND ZERO duplicate `(norm_query, norm_body[:500])` (P0-4)."""
     seen_ids: set[str] = set()
     seen_qb: set[str] = set()
-    kept: list[SpotlightSample] = []
+    kept: list[FoveaSample] = []
     dropped = 0
     for s in samples:
         sid = str(s.sample_id or "").strip()
@@ -246,7 +246,7 @@ def main() -> None:
         qreg = build_default_quarantine(include_longbench_v2=True)
         qreg.save(args.quarantine)
 
-    def _run_or_load(tag: str, fn) -> list[SpotlightSample]:
+    def _run_or_load(tag: str, fn) -> list[FoveaSample]:
         p = src_ckpt_dir / f"{tag}.jsonl"
         if p.is_file() and (not args.force_rebuild) and (tag not in rebuild_set):
             items = load_jsonl(p)
@@ -258,7 +258,7 @@ def main() -> None:
         print(f"[ckpt saved] {tag}: {len(items)} samples in {time.perf_counter() - ts:.1f}s -> {p}", flush=True)
         return items
 
-    all_samples: list[SpotlightSample] = []
+    all_samples: list[FoveaSample] = []
 
     # S1A + S1B: Open-SWE-Traces (`code_swe` + `cli_bash`)
     p_s1a = src_ckpt_dir / "s1a_code_swe.jsonl"

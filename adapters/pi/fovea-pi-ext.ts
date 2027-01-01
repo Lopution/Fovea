@@ -1,5 +1,5 @@
 /**
- * Native Pi (1.10+) Extension: oh-my-pi (`omp`) Grade Transparent Fovea Spotlight Shaper
+ * Native Pi (1.10+) Extension: oh-my-pi (`omp`) Grade Transparent Fovea Shaper
  *
  * Full parity with `can1357/oh-my-pi` safety invariants + Fovea-3B-v0.2 calibrated backend:
  *   1. `before_agent_start`: injects concise `SHAPE_RULE` into system prompt once (cache-stable),
@@ -30,8 +30,8 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 
-const SPOTLIGHT_URL =
-  (process.env.FOVEA_URL || process.env.SPOTLIGHT_LOCAL_URL || "http://127.0.0.1:8787").replace(/\/+$/, "") + "/v1/shape";
+const FOVEA_URL =
+  (process.env.FOVEA_URL || "http://127.0.0.1:8787").replace(/\/+$/, "") + "/v1/shape";
 const HTTP_TIMEOUT_MS = 15_000;
 
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
@@ -94,8 +94,8 @@ const SOURCE_EXT_RE =
 const DOC_EXT_RE = /\.(?:md|mdx|rst)$/i;
 const BARE_DELIM_RE = /^[{}()[\];,.*|:=+\-`"'\\/#\s]*$/;
 const SEARCH_CMD_RE = /(?:^|[;&|]\s*)(?:rg|grep|egrep|fgrep|fd|find|git\s+grep|git\s+ls-files)\b/;
-const SPOTLIGHT_CMD_RE = /(?:^|[|;&]\s*)(?:[^\s|;&]*\/)?spotlight(?:\s|$)/;
-const SPILL_PATH_RE = /(?:\.local\/share\/(?:fovea|local-spotlight)\/spills\/spotlight-[a-zA-Z0-9_-]+\.log|\.system_generated\/steps\/\d+\/output\.txt)/;
+const FOVEA_CMD_RE = /(?:^|[|;&]\s*)(?:[^\s|;&]*\/)?fovea(?:\s|$)/;
+const SPILL_PATH_RE = /(?:\.local\/share\/fovea\/spills\/fovea-[a-zA-Z0-9_-]+\.log|\.system_generated\/steps\/\d+\/output\.txt)/;
 const TEST_CMD_RE =
   /(?:^|[;&|\n]\s*)(?:[A-Za-z_]\w*=\S+\s+|systemd-run\s+(?:--\S+(?:=\S+)?|-p\s+\S+|\s)+|(?:bash|sh)\s+(?:-[A-Za-z]+\s+)?|npx\s+|bunx\s+|uv\s+run\s+|poetry\s+run\s+|python3?\s+-m\s+)*(?:(?:\S*\/)?(?:flutter\s+(?:test|analyze)|dart\s+(?:test|analyze)|(?:bench_verify|verify|run_tests)\.sh|pytest|py\.test|vitest|jest|mocha|tox|nox|eslint|ruff|mypy|tsc|biome|playwright\s+test|cargo\s+(?:test|clippy|check)|go\s+test|golangci-lint|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|lint|typecheck)|make\s+(?:test|lint|check)|gradle\w*\s+.*test))\b/i;
 const PROGRAM_CMD_RE = /<<-?\s*['"]?\w+|(?:^|[;&|\n]\s*)(?:python3?|node|perl|Rscript|ruby|julia)\b/;
@@ -131,7 +131,7 @@ const EXEMPT_PREFIXES = [
   path.resolve(HOME, ".claude"),
   path.resolve(HOME, ".codex"),
   path.resolve(HOME, ".config/agent-rules"),
-  path.resolve(HOME, ".local/share/local-spotlight/spills"),
+  path.resolve(HOME, ".local/share/fovea/spills"),
 ];
 const EXEMPT_BASENAMES = new Set([
   "AGENTS.md", "CLAUDE.md", "GEMINI.md", "SKILL.md", "CONTRIBUTING.md",
@@ -227,7 +227,7 @@ function clipForGpu(text: string, maxChars: number): [string, boolean] {
   const half = Math.floor(maxChars / 2) - 100;
   const omitted = text.length - 2 * half;
   return [
-    `${text.slice(0, half)}\n… [middle ${omitted.toLocaleString("en-US")} chars omitted before Spotlight ranking]\n${text.slice(-half)}`,
+    `${text.slice(0, half)}\n… [middle ${omitted.toLocaleString("en-US")} chars omitted before Fovea ranking]\n${text.slice(-half)}`,
     true,
   ];
 }
@@ -259,7 +259,7 @@ async function callShape(body: Record<string, unknown>): Promise<ShapeResponse |
     headers["Content-Encoding"] = "gzip";
   }
   try {
-    const resp = await fetch(SPOTLIGHT_URL, {
+    const resp = await fetch(FOVEA_URL, {
       method: "POST",
       headers,
       body: payload,
@@ -512,7 +512,7 @@ function collectNormalizedSet(lines: string[], minChars: number, stripGrep = fal
   return out;
 }
 
-export default function spotlightExtension(pi: any): void {
+export default function foveaExtension(pi: any): void {
   let task = "";
   let latestUser = "";
   let lastSaid = "";
@@ -1128,20 +1128,20 @@ export default function spotlightExtension(pi: any): void {
             : "shaped";
         const dedupNote = shapedBody.includes("↺ [") ? ", `↺ [A-B]` = already shown" : "";
         const header =
-          `[Spotlight ${stepLabel} read: ${rawPath} (lines ${firstLine}-${effLastLine}/${totalFileLines}, ` +
+          `[Fovea ${stepLabel} read: ${rawPath} (lines ${firstLine}-${effLastLine}/${totalFileLines}, ` +
           `kept ${res.kept_lines}/${res.total_lines}, -${(savedRatio * 100).toFixed(0)}%, ` +
           `${Number(res.latency_ms || 0).toFixed(0)}ms)]\n` +
           `# \`… [lines A-B]\` / \`… [A-B]\` = folded/omitted${dedupNote}. Call \`read\` with \`offset: A, limit: B-A+1\` for verbatim range.\n`;
         return {
           content: [{ type: "text", text: header + shapedBody }],
-          details: { ...(event.details || {}), spotlightShaped: true, spotlightSteps: steps },
+          details: { ...(event.details || {}), foveaShaped: true, foveaSteps: steps },
         };
       }
 
       // ── `grep` / `find` / `bash` tools ──────────────────────────────────────────────────
       const isBash = toolName === "bash";
       const cmd = isBash && typeof input.command === "string" ? input.command.trim() : "";
-      if (isBash && (!cmd || SPOTLIGHT_CMD_RE.test(cmd))) return;
+      if (isBash && (!cmd || FOVEA_CMD_RE.test(cmd))) return;
       const isPageBack = isBash && isPageBackBash(cmd);
 
       let rawText = content.map((b: any) => String(b.text || "")).join("\n");
@@ -1206,7 +1206,7 @@ export default function spotlightExtension(pi: any): void {
         if (crRes.collapsedChars >= 1500) {
           return {
             content: [{ type: "text", text: rawText }],
-            details: { ...(event.details || {}), spotlightCrCollapsed: crRes.collapsedChars },
+            details: { ...(event.details || {}), foveaCrCollapsed: crRes.collapsedChars },
           };
         }
         return undefined;
@@ -1261,7 +1261,7 @@ export default function spotlightExtension(pi: any): void {
         const exitHdr = exitCode !== undefined ? `[exit code ${exitCode}]\n` : "";
         return {
           content: [{ type: "text", text: `${exitHdr}${sRes.shaped_text}` }],
-          details: { ...(event.details || {}), spotlightShaped: true, spotlightSteps: ["seen"] },
+          details: { ...(event.details || {}), foveaShaped: true, foveaSteps: ["seen"] },
         };
       };
 
@@ -1424,12 +1424,12 @@ export default function spotlightExtension(pi: any): void {
           ? `[exit code ${exitCode}]\n`
           : "";
       const footer =
-        `\n# [Spotlight ${stepTag} ${toolName}: kept ${res.kept_lines}/${bodyLines.length} lines ` +
+        `\n# [Fovea ${stepTag} ${toolName}: kept ${res.kept_lines}/${bodyLines.length} lines ` +
         `(-${(savedRatio * 100).toFixed(0)}%, ${Number(res.latency_ms || 0).toFixed(0)}ms)` +
         (finalSpill ? ` | full output: ${finalSpill} | read(path, offset, limit) for any omitted range]` : "]");
       return {
         content: [{ type: "text", text: `${exitHdr}${res.shaped_text}${footer}` }],
-        details: { ...(event.details || {}), spotlightShaped: true, spotlightSteps: steps, spotlightSpill: finalSpill },
+        details: { ...(event.details || {}), foveaShaped: true, foveaSteps: steps, foveaSpill: finalSpill },
       };
     } catch {
       // 100% fail-open

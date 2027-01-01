@@ -5,7 +5,7 @@ import json
 import numpy as np
 import torch
 
-from fovea.heads import HeadConfig, SpotlightHeads, SpotlightLoss, cross_window_margin_loss
+from fovea.heads import HeadConfig, FoveaHeads, FoveaLoss, cross_window_margin_loss
 from fovea.nf4_engine import PackedNF4Linear, resolve_device, resolve_dtype
 from fovea.prompt import build_sandwich_windows, expand_long_lines
 from fovea.server import _count_intent_hits, resolve_shape_risk_mode
@@ -225,7 +225,7 @@ def test_v03_multi_granularity_pooling_and_budget_risk_backprop() -> None:
         hidden_size=h_dim, attn_dim=0, d_model=32, num_heads=4, num_layers=1,
         layer_tag="L22", pooling_mode="multi", num_budget_bins=4,
     )
-    head = SpotlightHeads(cfg)
+    head = FoveaHeads(cfg)
     hs = torch.randn((40, h_dim), requires_grad=True)
     line_rel_toks = [[0, 1, 2, 3], [4, 5, 6, 7, 8], [9, 10], [11, 12, 13, 14, 15], [16, 17, 18]]
     doc_start = 5
@@ -236,7 +236,7 @@ def test_v03_multi_granularity_pooling_and_budget_risk_backprop() -> None:
     assert out.line_logits.shape == (5,)
     assert out.budget_risk_logits is not None and out.budget_risk_logits.shape == (4,)
 
-    loss_fn = SpotlightLoss(pos_weight_mult=1.0, pos_weight_cap=2.5)
+    loss_fn = FoveaLoss(pos_weight_mult=1.0, pos_weight_cap=2.5)
     gmask = torch.tensor([0.0, 1.0, 0.0, 1.0, 0.0])
     tok_lens = [len(r) for r in line_rel_toks]
     loss, info = loss_fn(out, gmask, False, train_risk=True, line_tok_lens=tok_lens)
@@ -267,8 +267,8 @@ def test_lossless_batched_training_and_hook_parity() -> None:
     )
     cfg._attn_implementation = "sdpa"
     backbone = LlamaModel(cfg).eval()
-    h16 = SpotlightHeads(HeadConfig(hidden_size=64, attn_dim=0, d_model=32, num_heads=4, num_layers=1, dropout=0.0, layer_tag="L16", pooling_mode="multi")).eval()
-    h22 = SpotlightHeads(HeadConfig(hidden_size=64, attn_dim=0, d_model=32, num_heads=4, num_layers=1, dropout=0.0, layer_tag="L22", pooling_mode="multi")).eval()
+    h16 = FoveaHeads(HeadConfig(hidden_size=64, attn_dim=0, d_model=32, num_heads=4, num_layers=1, dropout=0.0, layer_tag="L16", pooling_mode="multi")).eval()
+    h22 = FoveaHeads(HeadConfig(hidden_size=64, attn_dim=0, d_model=32, num_heads=4, num_layers=1, dropout=0.0, layer_tag="L22", pooling_mode="multi")).eval()
     model = FoveaDualExitModel(backbone, h16, h22, rms_norm_eps=1e-5, l16_index=2)
     device = torch.device("cpu")
 
@@ -342,14 +342,14 @@ def test_multilayer_qk_probe_loop2_hysteresis_and_v6_miner() -> None:
     )
     cfg._attn_implementation = "sdpa"
     backbone = LlamaModel(cfg).eval()
-    h16 = SpotlightHeads(
+    h16 = FoveaHeads(
         HeadConfig(
             hidden_size=64, attn_dim=2 * 2 * 2, d_model=32, num_heads=4, num_layers=1, dropout=0.0,
             layer_tag="L16", pooling_mode="multi", num_budget_bins=4,
             aux_layers=[1], attn_layers=[1, 2], attn_branch_dropout=0.50,
         )
     )
-    h22 = SpotlightHeads(
+    h22 = FoveaHeads(
         HeadConfig(
             hidden_size=64, attn_dim=2 * 2 * 3, d_model=32, num_heads=4, num_layers=1, dropout=0.0,
             layer_tag="L22", pooling_mode="multi", num_budget_bins=4,
@@ -445,9 +445,9 @@ def test_long_line_window_overlap_cap_and_span_boundary_loss() -> None:
     assert wins[-1].line_end == len(long_lines)
 
     # 2. Verify 1D Span-Coherence & Boundary-Cliff Contrast Loss rewards flat contiguous blocks & sharp boundaries
-    from fovea.heads import SpotlightLoss, SpotlightOutput
+    from fovea.heads import FoveaLoss, FoveaOutput
 
-    loss_fn = SpotlightLoss(bce_weight=0.0, rank_weight=0.0, abstain_weight=0.0, risk_weight=0.0, budget_risk_weight=0.0, smooth_weight=1.0, boundary_weight=1.0)
+    loss_fn = FoveaLoss(bce_weight=0.0, rank_weight=0.0, abstain_weight=0.0, risk_weight=0.0, budget_risk_weight=0.0, smooth_weight=1.0, boundary_weight=1.0)
     gold = torch.zeros(20)
     gold[5:15] = 1.0
 
@@ -461,8 +461,8 @@ def test_long_line_window_overlap_cap_and_span_boundary_loss() -> None:
     holey_blurry[4] = 1.5   # blurry pre-boundary spill
     holey_blurry = holey_blurry.requires_grad_(True)
 
-    o_clean = SpotlightOutput(line_logits=flat_sharp, abstain_logit=torch.tensor(-3.0), risk_logits=torch.zeros(2))
-    o_bad = SpotlightOutput(line_logits=holey_blurry, abstain_logit=torch.tensor(-3.0), risk_logits=torch.zeros(2))
+    o_clean = FoveaOutput(line_logits=flat_sharp, abstain_logit=torch.tensor(-3.0), risk_logits=torch.zeros(2))
+    o_bad = FoveaOutput(line_logits=holey_blurry, abstain_logit=torch.tensor(-3.0), risk_logits=torch.zeros(2))
     l_clean, _ = loss_fn(o_clean, gold, False, train_risk=False, return_info=False)
     l_bad, _ = loss_fn(o_bad, gold, False, train_risk=False, return_info=False)
     assert float(l_bad.item()) > float(l_clean.item()) + 1.0
@@ -575,9 +575,9 @@ def test_p0_boundary_invariants_rerank_budget_risk_and_megaline() -> None:
 
 def test_v06_graded_utility_loss_strict_risk_and_delta_u_override() -> None:
     """Verify v0.6 Exp B1 (3-tier graded utility loss) and Exp D (direct Delta-U escalate override)."""
-    from fovea.heads import SpotlightLoss, SpotlightOutput
+    from fovea.heads import FoveaLoss, FoveaOutput
 
-    loss_fn = SpotlightLoss(pos_weight_cap=2.5, pos_weight_mult=1.0, smooth_weight=0.05)
+    loss_fn = FoveaLoss(pos_weight_cap=2.5, pos_weight_mult=1.0, smooth_weight=0.05)
     gold = torch.tensor([0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0])
     # Line 1 = L4 core (1.0), Line 2 = L3 dep (0.70), Line 3 = structural (0.35)
     grades = torch.tensor([0.0, 1.0, 0.70, 0.35, 0.0, 0.0, 0.0, 0.0])
@@ -585,8 +585,8 @@ def test_v06_graded_utility_loss_strict_risk_and_delta_u_override() -> None:
     # Good ordering (core > dep > struct > neg) must have lower loss than inverted (struct > core)
     lg_good = torch.tensor([-2.0, 3.0, 1.8, 0.2, -2.0, -2.0, -2.0, -2.0], requires_grad=True)
     lg_inv = torch.tensor([-2.0, 0.2, 1.8, 3.0, -2.0, -2.0, -2.0, -2.0], requires_grad=True)
-    o_good = SpotlightOutput(line_logits=lg_good, abstain_logit=torch.tensor(-3.0), risk_logits=torch.tensor([1.0, -1.0]), budget_risk_logits=torch.zeros(4))
-    o_inv = SpotlightOutput(line_logits=lg_inv, abstain_logit=torch.tensor(-3.0), risk_logits=torch.tensor([1.0, -1.0]), budget_risk_logits=torch.zeros(4))
+    o_good = FoveaOutput(line_logits=lg_good, abstain_logit=torch.tensor(-3.0), risk_logits=torch.tensor([1.0, -1.0]), budget_risk_logits=torch.zeros(4))
+    o_inv = FoveaOutput(line_logits=lg_inv, abstain_logit=torch.tensor(-3.0), risk_logits=torch.tensor([1.0, -1.0]), budget_risk_logits=torch.zeros(4))
     l_good, _ = loss_fn(o_good, gold, False, train_risk=True, line_tok_lens=[10]*8, line_grades=grades, escalate_target_override=0.0)
     l_inv, _ = loss_fn(o_inv, gold, False, train_risk=True, line_tok_lens=[10]*8, line_grades=grades, escalate_target_override=0.0)
     assert float(l_inv.item()) > float(l_good.item()) + 0.5
@@ -598,7 +598,7 @@ def test_v06_graded_utility_loss_strict_risk_and_delta_u_override() -> None:
 
     # Verify escalate_target_override=1.0 pushes risk_logits[1] upward
     rk = torch.tensor([1.0, -2.0], requires_grad=True)
-    o_esc = SpotlightOutput(line_logits=lg_good.detach(), abstain_logit=torch.tensor(-3.0), risk_logits=rk, budget_risk_logits=torch.zeros(4))
+    o_esc = FoveaOutput(line_logits=lg_good.detach(), abstain_logit=torch.tensor(-3.0), risk_logits=rk, budget_risk_logits=torch.zeros(4))
     l_esc, _ = loss_fn(o_esc, gold, False, train_risk=True, line_tok_lens=[10]*8, escalate_target_override=1.0)
     l_esc.backward()
     assert float(rk.grad[1].item()) < 0.0
@@ -607,14 +607,14 @@ def test_v06_graded_utility_loss_strict_risk_and_delta_u_override() -> None:
 def test_v06_doc_threshold_head_rerank_guard_and_short_docs() -> None:
     """Verify v0.6 Exp T1 (tau_doc decoupled Soft-F1 head), rerank header+collapse guard, and 3-11L short docs."""
     from data_factory.build_dataset_v4_hf import _passes_clean_check
-    from data_factory.schema import SpotlightSample
-    from fovea.heads import HeadConfig, SpotlightHeads, SpotlightLoss
+    from data_factory.schema import FoveaSample
+    from fovea.heads import HeadConfig, FoveaHeads, FoveaLoss
     from fovea.nf4_engine import _FoveaBaseEngine
 
     # 1. tau_doc head forward + decoupled gradient isolation (f1_line_weight=0 -> zero grad into line_head!)
     torch.manual_seed(0)
     cfg = HeadConfig(hidden_size=32, attn_dim=0, d_model=16, num_heads=2, num_layers=1, dropout=0.0, use_doc_threshold=True)
-    heads = SpotlightHeads(cfg).train()
+    heads = FoveaHeads(cfg).train()
     h_line = torch.randn(12, 32)
     h_dec = torch.randn(32)
     out = heads(h_line, h_dec)
@@ -625,7 +625,7 @@ def test_v06_doc_threshold_head_rerank_guard_and_short_docs() -> None:
 
     gold = torch.zeros(12)
     gold[[2, 3, 4]] = 1.0
-    loss_tau_only = SpotlightLoss(
+    loss_tau_only = FoveaLoss(
         bce_weight=0.0, rank_weight=0.0, smooth_weight=0.0, abstain_weight=0.0,
         risk_weight=0.0, budget_risk_weight=0.0, tau_weight=1.0, f1_line_weight=0.0,
     )
@@ -672,7 +672,7 @@ def test_v06_doc_threshold_head_rerank_guard_and_short_docs() -> None:
     assert _normalize_repo_id("astropy__astropy-14182") == "astropy__astropy"
     assert _normalize_repo_id("t2", "django/django") == "django__django"
 
-    short_grep = SpotlightSample(
+    short_grep = FoveaSample(
         sample_id="sq_grep_short",
         domain="squeez_grep",
         query="Find the definition of foo_bar",
@@ -687,7 +687,7 @@ def test_v06_doc_threshold_head_rerank_guard_and_short_docs() -> None:
 def test_v06_track1_bidir_and_track2_struct_listwise_distant_neg() -> None:
     """Verify Track 1 (bidirectional unmasking changes early-line states from late tokens) & Track 2 (struct feats + ListNet + distant-neg focus)."""
     from transformers import LlamaConfig, LlamaModel
-    from fovea.heads import HeadConfig, SpotlightHeads, SpotlightLoss, SpotlightOutput
+    from fovea.heads import HeadConfig, FoveaHeads, FoveaLoss, FoveaOutput
     from fovea.prompt import extract_line_struct_features
     from fovea.runtime import configure_bidirectional_layers
 
@@ -728,7 +728,7 @@ def test_v06_track1_bidir_and_track2_struct_listwise_distant_neg() -> None:
         assert float((ha_bi - hb_bi).abs().max().item()) > 1e-3
 
     # 3. Distant hard-negative focus (dist >= 5) + ListNet KL pushes distant FP down harder than adjacent FP
-    loss_fn = SpotlightLoss(
+    loss_fn = FoveaLoss(
         bce_weight=0.0, rank_weight=1.0, smooth_weight=0.0, abstain_weight=0.0,
         risk_weight=0.0, budget_risk_weight=0.0, tau_weight=0.0, f1_line_weight=0.0,
         listwise_weight=0.30, distant_neg_weight=1.0,
@@ -741,7 +741,7 @@ def test_v06_track1_bidir_and_track2_struct_listwise_distant_neg() -> None:
     lg[3] = 2.0
     lg[15] = 2.0
     lg = lg.requires_grad_(True)
-    out = SpotlightOutput(line_logits=lg, abstain_logit=torch.tensor(-3.0), risk_logits=torch.zeros(2))
+    out = FoveaOutput(line_logits=lg, abstain_logit=torch.tensor(-3.0), risk_logits=torch.zeros(2))
     loss, _ = loss_fn(out, gold, False, train_risk=False, return_info=False)
     loss.backward()
     assert lg.grad is not None and torch.isfinite(lg.grad).all()
@@ -794,15 +794,15 @@ def test_v8_frontier_builders() -> None:
         build_longtail_engineering_samples,
         build_multihop_frontier_chains,
     )
-    from data_factory.schema import SpotlightSample
+    from data_factory.schema import FoveaSample
 
     rng = random.Random(123)
     # Build tiny synthetic train pool meeting clean checks (>=20 code samples)
-    pool: list[SpotlightSample] = []
+    pool: list[FoveaSample] = []
     for k in range(24):
         code_lines = [f"def helper_{k}_{i}(arg_{i}): return arg_{i} + {i}" for i in range(40)]
         pool.append(
-            SpotlightSample(
+            FoveaSample(
                 sample_id=f"u_{k}",
                 domain="squeez_read_file" if k % 2 == 0 else "commit_code_loc",
                 difficulty="hard",
@@ -818,7 +818,7 @@ def test_v8_frontier_builders() -> None:
     for k in range(10):
         doc = [f"Section sentence {k}_{i}: factual background content number {i}." for i in range(60)]
         pool.append(
-            SpotlightSample(
+            FoveaSample(
                 sample_id=f"mh_{k}",
                 domain="hotpot_multihop",
                 difficulty="hard",
@@ -1005,8 +1005,8 @@ def test_minicpm5_24l_dynamic_exits_and_kd_loss() -> None:
     cfg._attn_implementation = "sdpa"
     torch.manual_seed(17)
     bb = LlamaModel(cfg).eval()
-    h16 = SpotlightHeads(HeadConfig(hidden_size=48, attn_dim=0, d_model=32, num_heads=2, num_layers=1, layer_tag="L16", pooling_mode="multi", num_budget_bins=4, bidir_from_layer=0)).eval()
-    h24 = SpotlightHeads(HeadConfig(hidden_size=48, attn_dim=0, d_model=32, num_heads=2, num_layers=1, layer_tag="L24", pooling_mode="multi", num_budget_bins=4, bidir_from_layer=17)).eval()
+    h16 = FoveaHeads(HeadConfig(hidden_size=48, attn_dim=0, d_model=32, num_heads=2, num_layers=1, layer_tag="L16", pooling_mode="multi", num_budget_bins=4, bidir_from_layer=0)).eval()
+    h24 = FoveaHeads(HeadConfig(hidden_size=48, attn_dim=0, d_model=32, num_heads=2, num_layers=1, layer_tag="L24", pooling_mode="multi", num_budget_bins=4, bidir_from_layer=17)).eval()
 
     tok = _ZeroBosTok()
     lines_a = ["line_0", "line_1", "line_2", "line_3_tail_AAA"]

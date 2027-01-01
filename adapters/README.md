@@ -1,6 +1,6 @@
 # Coding-Agent Adapters
 
-All adapters talk to a single local `fovea serve` daemon (`http://127.0.0.1:8787` by default, configurable via `FOVEA_URL` or `SPOTLIGHT_LOCAL_URL`) and fail 100% open if the daemon is offline.
+All adapters talk to a single local `fovea serve` daemon (`http://127.0.0.1:8787` by default, configurable via `FOVEA_URL`) and fail 100% open if the daemon is offline.
 
 ## 1. Pi (`@earendil-works/pi-coding-agent` 1.10+)
 
@@ -47,5 +47,5 @@ python3 adapters/antigravity/fovea-shaper.py --self-test
 
 ## 3. `oh-my-pi` & MCP Clients
 
-- **`oh-my-pi` drop-in**: `fovea serve` exposes `POST /v1/spotlight` (identity / `gzip` / `zstd`, 1..32 probes) on the same wire protocol.
-- **MCP clients (Claude Code, Codex, Cursor, Antigravity, etc.)**: point any Streamable HTTP MCP client at `http://127.0.0.1:8787/mcp` for `spotlight_read`, `spotlight_find`, `spotlight_search`, and `spotlight_rank`.
+- **HTTP ranking API**: `fovea serve` exposes `POST /v1/rank` (identity / `gzip` / `zstd`, 1..32 probes).
+- **MCP clients (Claude Code, Codex, Cursor, Antigravity, etc.)**: point any Streamable HTTP MCP client at `http://127.0.0.1:8787/mcp` for `fovea_read`, `fovea_find`, `fovea_search`, and `fovea_rank`.

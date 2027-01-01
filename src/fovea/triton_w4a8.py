@@ -79,7 +79,7 @@ def can_use_triton_nf4(device: str, sample_linear: Any | None = None) -> bool:
 
 def can_use_w4a8(device: str, sample_linear: Any | None = None) -> bool:
     """True when Triton W4A8 (`torch._int_mm`) is supported and enabled."""
-    flag = os.getenv("FOVEA_W4A8", os.getenv("SPOTLIGHT_W4A8", "1")).strip().lower()
+    flag = os.getenv("FOVEA_W4A8", "1").strip().lower()
     if flag in ("0", "false", "no"):
         return False
     if not can_use_triton_nf4(device, sample_linear):

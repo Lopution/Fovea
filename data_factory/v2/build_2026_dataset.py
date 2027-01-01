@@ -24,7 +24,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from data_factory.schema import SpotlightSample, load_jsonl, save_jsonl
+from data_factory.schema import FoveaSample, load_jsonl, save_jsonl
 from data_factory.v2.audit_dataset import audit_dataset
 from data_factory.v2.builders_2026 import (
     augment_longcite_crossdoc_negatives,
@@ -66,7 +66,7 @@ def main() -> None:
         qreg = build_default_quarantine(include_longbench_v2=True)
         qreg.save(args.quarantine)
 
-    def _run_or_load(tag: str, fn) -> list[SpotlightSample]:
+    def _run_or_load(tag: str, fn) -> list[FoveaSample]:
         p = src_ckpt_dir / f"{tag}.jsonl"
         if p.is_file() and not args.force_rebuild:
             items = load_jsonl(p)
@@ -78,7 +78,7 @@ def main() -> None:
         print(f"[ckpt saved] {tag}: {len(items)} samples in {time.perf_counter() - ts:.1f}s -> {p}", flush=True)
         return items
 
-    all_samples: list[SpotlightSample] = []
+    all_samples: list[FoveaSample] = []
     if args.pilot:
         all_samples.extend(
             _run_or_load(
@@ -211,7 +211,7 @@ def main() -> None:
     print(f"Rensa dedup: {before_dedup} -> {len(all_samples)} (dropped {n_dups} near-dups)", flush=True)
 
     # Disjoint split by canonical entity key (guaranteed 0 cross-split entity tears!)
-    splits: dict[str, list[SpotlightSample]] = {"train": [], "val_select": [], "val_calib": []}
+    splits: dict[str, list[FoveaSample]] = {"train": [], "val_select": [], "val_calib": []}
     for s in all_samples:
         sp = str((s.meta or {}).get("split") or "train")
         splits.setdefault(sp, splits["train"]).append(s)

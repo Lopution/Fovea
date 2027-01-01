@@ -11,7 +11,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from data_factory.schema import SpotlightSample
+from data_factory.schema import FoveaSample
 from data_factory.v2 import normalize_lines
 from data_factory.v2.antihallucination import (
     gate1_parse_and_align_anchors,
@@ -337,7 +337,7 @@ def test_l1_trajectory_extractor_parallel_calls_and_long_future_window() -> None
 
 def test_11gate_auditor_catches_leaks_starvation_and_synthetic_data() -> None:
     # Build clean balanced pure-natural-style test fixture covering all cognitive modes
-    clean_all: list[SpotlightSample] = []
+    clean_all: list[FoveaSample] = []
     for i in range(42):
         n_ln = 60
         lines = [f"clause {j} details for party alpha beta term {j * 3} days" for j in range(n_ln)]
@@ -382,7 +382,7 @@ def test_11gate_auditor_catches_leaks_starvation_and_synthetic_data() -> None:
 
     # Negative tests: auditor MUST loudly fail on every planted poison class!
     # A. G-01 poisoned with SWE-bench Verified repo
-    poison_g01 = SpotlightSample(
+    poison_g01 = FoveaSample(
         sample_id="p_g01", domain="code", source="file", query="q", lines=["x"] * 20, gold_lines=[2],
         meta={"repo": "django/django", "label_source": "l0_ground_truth", "gates_verified": True},
     )
@@ -395,7 +395,7 @@ def test_11gate_auditor_catches_leaks_starvation_and_synthetic_data() -> None:
         ls[12] = f"=== File: secret_target_{k}.py ==="
         ls[13] = "def leaked_bug(): return 0"
         leaked_xwin.append(
-            SpotlightSample(
+            FoveaSample(
                 sample_id=f"lx_{k}", domain="xwin", source=f"secret_target_{k}.py", query="bug",
                 lines=ls, gold_lines=[13], meta={"label_source": "l0_ground_truth", "gates_verified": True},
             )
@@ -409,7 +409,7 @@ def test_11gate_auditor_catches_leaks_starvation_and_synthetic_data() -> None:
         ls = ["normal policy line"] * 25
         ls[10] = "DEPRECATED: old timeout is 30s"
         dep_samples.append(
-            SpotlightSample(
+            FoveaSample(
                 sample_id=f"dep_{k}", domain="conflict", source="doc", query="timeout",
                 lines=ls, gold_lines=[10], meta={"label_source": "l0_ground_truth", "gates_verified": True},
             )
@@ -418,7 +418,7 @@ def test_11gate_auditor_catches_leaks_starvation_and_synthetic_data() -> None:
     assert not rep_g03["gates"]["G-03_no_template_pmi_skew"]["pass"], f"G-03 failed to catch DEPRECATED banner: {rep_g03['gates']['G-03_no_template_pmi_skew']}"
 
     # D. G-10 poisoned with unverified raw LLM label
-    unver = SpotlightSample(
+    unver = FoveaSample(
         sample_id="p_g10", domain="l1", source="obs", query="q", lines=["x"] * 20, gold_lines=[2],
         meta={"label_source": "llm", "gates_verified": False},
     )
@@ -427,7 +427,7 @@ def test_11gate_auditor_catches_leaks_starvation_and_synthetic_data() -> None:
     # E. G-11 catches starved/0-yield expected source AND synthetic label_source!
     rep_starved = audit_dataset(clean_all, expected_domains=["l0_code_patch_ast"], min_per_expected_domain=5, pilot_mode=True)
     assert not rep_starved["gates"]["G-11_nonzero_sources_and_zero_synthetic"]["pass"]
-    synth_bad = SpotlightSample(
+    synth_bad = FoveaSample(
         sample_id="p_g11", domain="l0_contract_nli_native", source="doc", query="q", lines=["x"] * 20, gold_lines=[2],
         meta={"label_source": "synthetic_csv_gen", "gates_verified": True},
     )
@@ -461,22 +461,22 @@ def test_2026_quarantine_contextbench66_persistence_and_gates_12_to_15(tmp_path:
     assert not ok_mut and "rminhash" in reason_mut, f"Expected persisted R-MinHash catch, got {(ok_mut, reason_mut)}"
 
     # rensa fast QA-pair deduplication (drops identical doc+query, preserves distinct query on same doc)
-    dup_a = SpotlightSample(sample_id="d1", domain="code", source="a.py", query="find auth token parser", lines=[f"word_{i} alpha beta gamma delta" for i in range(30)], gold_lines=[2])
-    dup_a2 = SpotlightSample(sample_id="d1b", domain="code", source="a.py", query="find auth token parser", lines=[f"word_{i} alpha beta gamma delta" for i in range(30)], gold_lines=[2])
-    dup_b = SpotlightSample(sample_id="d2", domain="code", source="a.py", query="check database retry timeout", lines=[f"word_{i} alpha beta gamma delta" for i in range(30)], gold_lines=[2])
-    uniq_c = SpotlightSample(sample_id="d3", domain="code", source="b.py", query="locate yaml loader bug", lines=[f"other_{i} zeta eta theta iota" for i in range(30)], gold_lines=[2])
+    dup_a = FoveaSample(sample_id="d1", domain="code", source="a.py", query="find auth token parser", lines=[f"word_{i} alpha beta gamma delta" for i in range(30)], gold_lines=[2])
+    dup_a2 = FoveaSample(sample_id="d1b", domain="code", source="a.py", query="find auth token parser", lines=[f"word_{i} alpha beta gamma delta" for i in range(30)], gold_lines=[2])
+    dup_b = FoveaSample(sample_id="d2", domain="code", source="a.py", query="check database retry timeout", lines=[f"word_{i} alpha beta gamma delta" for i in range(30)], gold_lines=[2])
+    uniq_c = FoveaSample(sample_id="d3", domain="code", source="b.py", query="locate yaml loader bug", lines=[f"other_{i} zeta eta theta iota" for i in range(30)], gold_lines=[2])
     kept, n_drop = deduplicate_samples_rensa([dup_a, dup_a2, dup_b, uniq_c], jaccard_threshold=0.70)
     assert len(kept) == 3 and n_drop == 1
 
     # G-14 catches `:stepN` trajectory tear across train & val_select!
     assert canonical_entity_key(doc_id="sess_99:step12", source_dataset="iset") == canonical_entity_key(doc_id="sess_99:step3", source_dataset="iset")
-    tr_s = [SpotlightSample(sample_id="s1", domain="code", source="a.py", query="q", lines=["x"] * 20, gold_lines=[2], meta={"doc_id": "sess_99:step1", "source_dataset": "s"})]
-    vs_s = [SpotlightSample(sample_id="s2", domain="code", source="a.py", query="q", lines=["x"] * 20, gold_lines=[2], meta={"doc_id": "sess_99:step7", "source_dataset": "s"})]
+    tr_s = [FoveaSample(sample_id="s1", domain="code", source="a.py", query="q", lines=["x"] * 20, gold_lines=[2], meta={"doc_id": "sess_99:step1", "source_dataset": "s"})]
+    vs_s = [FoveaSample(sample_id="s2", domain="code", source="a.py", query="q", lines=["x"] * 20, gold_lines=[2], meta={"doc_id": "sess_99:step7", "source_dataset": "s"})]
     rep_14 = audit_dataset(tr_s, val_select=vs_s, pilot_mode=True)
     assert not rep_14["gates"]["G-14_cross_split_entity_disjoint"]["pass"]
 
     # G-15 catches post-edit steps, boilerplate-only positives, and Line-0 gold bias!
-    pe_s = [SpotlightSample(sample_id="pe1", domain="code", source="a.py", query="q", lines=["[File: a.py]"] + ["x"] * 19, gold_lines=[0], meta={"is_post_edit": True})]
+    pe_s = [FoveaSample(sample_id="pe1", domain="code", source="a.py", query="q", lines=["[File: a.py]"] + ["x"] * 19, gold_lines=[0], meta={"is_post_edit": True})]
     rep_15 = audit_dataset(pe_s, pilot_mode=True)
     assert not rep_15["gates"]["G-15_zero_postedit_boilerplate_line0"]["pass"]
     assert rep_15["gates"]["G-15_zero_postedit_boilerplate_line0"]["n_post_edit"] == 1
@@ -679,7 +679,7 @@ def test_v22_cli_family_and_contiguous_git_diff_labeling() -> None:
     from data_factory.v2.audit_dataset import audit_dataset as _audit_ds
 
     tr_qrepo = [
-        SpotlightSample(
+        FoveaSample(
             sample_id="qr1",
             domain="cli_bash",
             source="bash_output",
@@ -690,7 +690,7 @@ def test_v22_cli_family_and_contiguous_git_diff_labeling() -> None:
         )
     ]
     vs_qrepo = [
-        SpotlightSample(
+        FoveaSample(
             sample_id="qr2",
             domain="code_swe",
             source="code_file",
@@ -705,7 +705,7 @@ def test_v22_cli_family_and_contiguous_git_diff_labeling() -> None:
     assert rep_qr["gates"]["G-14_cross_split_entity_disjoint"]["n_entity_tears"] >= 1
 
     vs_exact_q = [
-        SpotlightSample(
+        FoveaSample(
             sample_id="qr3",
             domain="code_swe",
             source="code_file",

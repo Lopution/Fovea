@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from data_factory.build_dataset_v4_hf import _load_heldout_6grams, _passes_clean_check
-from data_factory.schema import SpotlightSample, load_jsonl, save_jsonl
+from data_factory.schema import FoveaSample, load_jsonl, save_jsonl
 
 _LINE_PREFIX_RE = re.compile(r"^\s*\d+(?:\t|: ?|\| ?)")
 
@@ -115,12 +115,12 @@ def _extract_chains_from_source(lines: list[str], *, min_hops: int = 2, max_hops
 
 
 def build_ast_multihop_samples(
-    train_pool: list[SpotlightSample],
+    train_pool: list[FoveaSample],
     *,
     n_samples: int = 320,
     seed: int = 202609,
     held_grams: set[str] | None = None,
-) -> list[SpotlightSample]:
+) -> list[FoveaSample]:
     rng = random.Random(seed)
     grams = held_grams or set()
     cands = [
@@ -131,7 +131,7 @@ def build_ast_multihop_samples(
     ]
     rng.shuffle(cands)
 
-    out: list[SpotlightSample] = []
+    out: list[FoveaSample] = []
     seen_files: set[str] = set()
     for idx, s in enumerate(cands):
         if len(out) >= n_samples:
@@ -156,7 +156,7 @@ def build_ast_multihop_samples(
         ]
         # Half omit leaf_fn completely (pure forward pointer tracing!); half name entry+leaf (bridge finding!)
         q = rng.choice(q_templates[:2]) if (len(out) % 2 == 0) else q_templates[2]
-        cand = SpotlightSample(
+        cand = FoveaSample(
             sample_id=f"ast_mhop_{idx:04d}",
             domain="ast_callchain_multihop",
             difficulty="hard",

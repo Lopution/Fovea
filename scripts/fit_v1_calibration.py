@@ -26,7 +26,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from data_factory.schema import SpotlightSample, load_jsonl
+from data_factory.schema import FoveaSample, load_jsonl
 from fovea.bundle import MANIFEST_FILENAME, read_manifest_v1, write_bundle_sha256sums
 from fovea.nf4_engine import load_fovea_engine
 from fovea.prompt import build_sandwich_windows, expand_long_lines
@@ -42,7 +42,7 @@ from fovea.v1 import (
 )
 
 
-def _sample_flags(s: SpotlightSample) -> tuple[bool, bool, bool, bool]:
+def _sample_flags(s: FoveaSample) -> tuple[bool, bool, bool, bool]:
     """Return `(is_true_neg, is_uncompressible, is_conflict, has_line_labels)`."""
     meta = s.meta or {}
     cog = meta.get("cognitive") or {}
@@ -160,7 +160,7 @@ def calibrate_v1_bundle(
     eval_rows: list[tuple[np.ndarray, dict[str, float], bool, bool, bool, bool, float]] = []
 
     for rec in doc_records:
-        s: SpotlightSample = rec["sample"]
+        s: FoveaSample = rec["sample"]
         wins = rec["wins"]
         win_outs = rec["win_outs"]
         n_wins = len(wins)

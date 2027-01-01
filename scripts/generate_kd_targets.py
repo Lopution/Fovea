@@ -29,7 +29,7 @@ from fovea.nf4_engine import load_fovea_engine
 def main() -> None:
     ap = argparse.ArgumentParser(description="Cache Fovea-3B teacher soft logits for Fovea-Lite KD")
     ap.add_argument("--teacher-model", required=True, help="Converged Fovea-3B model dir (NF4-Packed or HF)")
-    ap.add_argument("--input-jsonl", type=Path, required=True, help="Training SpotlightSample JSONL (e.g. v7_final/train.jsonl)")
+    ap.add_argument("--input-jsonl", type=Path, required=True, help="Training FoveaSample JSONL (e.g. v7_final/train.jsonl)")
     ap.add_argument("--out-jsonl", type=Path, required=True, help="Output teacher soft-target JSONL")
     ap.add_argument("--exit-layer", default="DEEP", help="Teacher exit layer (default: DEEP -> L22)")
     ap.add_argument("--max-tokens", type=int, default=8192)

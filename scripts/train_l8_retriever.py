@@ -24,14 +24,14 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoTokenizer, LlamaModel
 
-from data_factory.schema import SpotlightSample, load_jsonl
+from data_factory.schema import FoveaSample, load_jsonl
 from fovea.retriever import HybridL8RetrieverHead, RetrieverConfig, save_retriever_checkpoint
 
 _FILE_HDR_RE = re.compile(r"^(?:=== FILE:\s*|diff --git a/|=== CI STAGE \d+: )")
 
 
 def extract_retrieval_pairs(
-    samples: list[SpotlightSample],
+    samples: list[FoveaSample],
     *,
     rng: random.Random,
     max_pairs: int = 4000,
