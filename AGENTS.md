@@ -1,52 +1,86 @@
-# Fovea Engineering & Experiment Playbook
+# Fovea Engineering & Experiment Playbook (v2 / 3B)
 
-Project-level conventions for training, ablation, data curation, and evaluation in `Fovea`.
+Project-level conventions, pre-training gates, and hard-won guardrails for `Fovea-Lite-1B` and `Fovea-3B`.
 
-## 1. 4-Tier Fast-Validation Funnel
+---
 
-Do **not** default to 50-minute 3,200-sample / 8K runs for every hypothesis. Screen ideas through the cheapest tier that can falsify them:
+## 1. Official Zero-Overlap Benchmark Suite & Anti-Drift Rules
 
-| Tier | Budget | Best For | Protocol |
-| :--- | :---: | :--- | :--- |
-| **T1: Zero-Train / Frozen-Feature Probe** | **1–3 min** | Decoders (`RelPeak`, `CalibratedTau`, `Hysteresis`, `Viterbi`), `ΔU` thresholds, context extrapolation (e.g. 16K), multi-hop inference strategies, new head architectures or side-heads (`L8` retriever) | Reuse converged weights or cache backbone hidden states to disk once; sweep heads/decoders without touching the backbone. |
-| **T2: Warm-Start Delta Probe** | **6–8 min** | New data slices, mixture ratios, label cleaning (e.g. counterfactual `L3` pruning), loss-weight tweaks | Start from a converged LoRA anchor (`--init-from-lora`), continue for **50 steps (800 samples)** at low LR (`2.5e-5 / 1.2e-4`), and compare `control +50 steps` vs `treatment +50 steps` head-to-head on identical seed. |
-| **T3: Fast From-Scratch Screen (`FAST_BASE`)** | **8–12 min** | Backbone/attention topology changes (e.g. `bidir_from_layer`, pooling, layer count) that require from-scratch LoRA | Maintain one fixed `FAST_BASE` anchor at **`1,600` samples, `--max-tokens 4096`, no `--grad-ckpt`** (~4.5 s/step on 96 GB GPU -> ~7.5 min train + ~2 min eval on `Squeez 618 + RepoOOD + heldout_31`, skipping duplicate `val_ood`). Only clear winners over `FAST_BASE` advance. |
-| **T4: Full-Length 8K Promotion Gate** | **~50 min** | Only the final 1–2 winning candidates before committing to full-dataset training | Standard **`3,200` samples, `--max-tokens 8192`, `seed=42`**, single-variable isolation against the existing 3,200-sample matrix to confirm zero long-window (4K–8K) regression. |
+1. **Third-Party Blind Benchmarks Only**:
+   - All promotion, ablation, and release decisions use **only** zero-overlap third-party blind benchmarks:
+     1. **`KRLabsOrg/squeez` (618 rows)**: Line AUC, Abs AUROC, TokR@10/20/30/50, Span F1@0.50 & threshold curve.
+     2. **`Contextbench/ContextBench` (Verified)**: Stage-2 Oracle Line AUC & R@15/20/25 (for 3B, prefer >=100 instances or full Verified split over 40 to reduce variance).
+     3. **`THUDM/LongBench-v2` (n=120 stratified, 40K–310K chars, bare question)**: `FOVEA_16K` (~2.2×) and `FOVEA_AUTO` graded by one fixed downstream LLM (reuse MD5-keyed grading cache for `RAW`/unchanged contexts).
+     4. **`RULER 16K` (`eval_ruler_stress.py`, 4K budget)**: `NIAH_MK3`, `NIAH_MV`, `VT_4hop`.
+   - **Never** evaluate or train against legacy self-authored benchmarks (`RepoOOD`, `TaskOOD`, `heldout_31`, `v4_OOD`).
+2. **Never Hand-Rewrite Benchmark Scorers**:
+   - Even for quick screens, **always import canonical repo functions** (`_eval_4k_budget_hit`, `compile_by_scores`, `extract_gold_indices_and_lines`, `compute_span_metrics`, `abstain_auroc(is_negative, abstain_scores)`). Never inline ad-hoc padding (`±1` on RULER) or custom metric wrappers.
+3. **Pure Neural vs. Shaper Separation**:
+   - All core benchmark tables report **pure neural `line_logits` scores** with zero `omp_shaper` mixing. Any `Fovea + omp_shaper` evaluation must be reported on a separate labeled row alongside a rules-only baseline.
+4. **Ignore Micro-Slice Noise**:
+   - Do not tune hyperparameters on tiny subsets (`git_diff n=4`, `LB120 Struct n=5`, `Code Repo n=8`); optimize on large, stable slices (`Squeez n=618`, `ContextBench Verified`, `LB120 overall / Multi-Doc n=35 / Single-Doc n=34`).
 
-**Promotion Rule**: Never bundle an unvalidated data change with an unvalidated architecture change in the same promotion run; isolate one major axis at a time.
+---
 
-## 2. Mandatory Pre-Training & Evaluation Gates
+## 2. Data Integrity, 15-Gate Audit & Anti-Shortcut Rules
 
-1. **Pure Neural vs. Shaper Separation**:
-   - All core benchmark tables (`VAL_OOD`, `v4_OOD`, `RepoOOD`, `TaskOOD`, `heldout_31`, `Squeez 618` `AUC / TokR@K / Single / RelPeak / CalibratedTau`, `LongBench-v2`, `RULER`, `ContextBench`) must report **pure neural `line_logits` scores** with zero `omp_shaper` mixing.
-   - Any `Fovea + omp_shaper` evaluation must be reported in a clearly labeled separate row alongside a pure-neural row (and, for end-to-end agent tests, alongside a rules-only `omp_shaper` baseline).
-2. **Pre-Flight Gate & Visual Data Spot-Check**:
-   - Before any GPU training on a new or modified dataset, run `scripts/preflight_gate.py` (parity + unit tests + hygiene + dataset zero-overlap/quarantine checks) **and** inspect raw `query + gold_lines` samples from every new slice.
-   - For teacher/counterfactual relabeling on agent trajectories (`utility_*`), **never allow a teacher without access to the final git diff to delete genuine non-boilerplate ground-truth `level4_lines`**. Use teachers to prune noisy lexical `level3_lines` and rescue missed causal clues while preserving verified `L4` patch anchors.
-3. **Tiered OOD Diagnosis**:
-   - Whenever `RepoOOD` or `TaskOOD` moves, break it down into **`CLEAN_L4` (real git-patch lines)** vs **`NOISY_L3` (lexical symbol matches)** and compare `L16` vs `L22` separately before concluding root cause.
-4. **Official External Benchmarks Only**:
-   - Never use hand-rolled regex approximations for external benchmarks. Evaluate strictly with official harnesses/datasets (`KRLabsOrg/squeez` 618, `THUDM/LongBench-v2`, `EuniAI/ContextBench` via `python -m contextbench.evaluate`, `NVIDIA/RULER` official scripts) and enforce strict repo/6-gram quarantine against all evaluation sets.
-5. **Long-Run Crash & Reclamation Resilience**:
-   - Full-dataset training runs must enable `--save-every-steps 200 --eval-every-steps 250` (atomic `latest_resume.pt` + rolling checkpoints) and mirror checkpoints / final packed exports off ephemeral cloud VMs immediately.
+1. **Natural Ground Truth Only**:
+   - Use natural execution/structural supervision (real git hunks, compiler/test error blocks, natural QA evidence spans) with strict repo/6-gram quarantine against all 4 benchmark suites. Never use blind LLM pseudo-labeling.
+2. **Mandatory 15-Gate Audit + Shortcut Probe**:
+   - Before any GPU training on a new or modified dataset, run `data_factory/v2/audit_dataset.py` (all 15/15 gates must PASS) **and** inspect raw `query + gold_lines` samples from every new/modified slice.
+   - Verify **single-feature & 6-scalar shortcut AUC stays near `0.50 ± 0.05`** on every new slice (e.g. `has_diff`, `has_err`, line length, relative position — watch specifically for negative-class inversion where a format marker appears more often in negatives than positives).
+   - Verify **`G-14` enforces zero cross-split tears** across `repo`, `query_repo`, and normalized code/CLI queries.
 
-## 3. Independent Subagent Red-Team Reviews
+---
 
-At high-leverage gates where catching a hidden defect saves hours of GPU time or avoids misleading conclusions, dispatch a **fresh independent native subagent** (never the author/implementer context, and no external DeepSeek runner required) to red-team before proceeding:
+## 3. Training Discipline, Selection, Calibration & Model Soup
 
-1. **Plan & Data Recipe Review** (before launching new architectures, distillation pipelines, or dataset mixes): audit for train/eval leakage, label corruption (e.g. `L4` deletion or negative-ratio shift), conflicting loss objectives, and unfair evaluation framing.
-2. **Pre-Launch Pipeline Red-Team Audit** (before launching multi-hour GPU runs or multi-stage export/packing scripts): line-by-line review of the launch script and changed code for `NaN`/`inf` traps (e.g. `0 * -inf`), dtype/device mismatches, `bidir_from_layer` parity, resume-state completeness, file path/flag drift, and VM reclamation deadline safety.
-3. **Release & Benchmark Audit** (before tagging a release or publishing benchmark tables): verify every reported number traces directly to primary JSON outputs, pure-neural vs. Shaper rows remain strictly separated, and regressions or unverified platforms are stated plainly.
+1. **Mandatory `--check-manifest` Hyperparameter Drift Guard**:
+   - Never hand-type full training CLIs from memory. Every follow-up run must pass `--check-manifest <prev_run/fovea_manifest.json>` (plus explicit `--allow-diff field1,field2` for intentional changes). `scripts/train_v1.py` fails immediately before touching GPU if any unlisted architectural or training hyperparameter drifts (prevents silent mismatches such as `--d-model 256 -> 512`).
+2. **Threshold-Free Selection & Early-Epoch Retention**:
+   - Select checkpoints strictly on threshold-free ranking metrics (`AUC`, `R@15`, `Abs AUROC`, cognitive AUCs), logging `sw` (single-window) and `mw` (multi-window) separately. Never mix uncalibrated fixed-threshold `f1` or `neg_empty` into model selection.
+   - Generalization peaks typically occur around **Ep 1.0–2.0**, not final step; always retain `Ep 1` and `Ep 2` checkpoints explicitly.
+3. **Cross-Window Negative-Suppression Trade-Off**:
+   - Stronger multi-window negative suppression (`3-window [pos_a, pos_b, neg_c]`, `xwin_weight`, and inference `bounded_xwin_penalty`) improves `Abs AUROC` and `Multi-Document QA`, but overly aggressive `sp_w` suppresses non-keyword supporting windows below positive-window background lines (hurting single-pass `VT_4hop` and multi-file chains). Always track `Multi-Doc / Abs` **together with** `VT_4hop / Code Repo` whenever changing multi-window loss or calibration.
+4. **Scale-Invariant Quantization Parity**:
+   - Validate quantized exports with scale-invariant metrics (`top1_parity`, `Pearson >= 0.995`, `prob_diff < 0.05`, `rel_diff < 0.06`, `exists_prob_diff < 0.05`) on both short and 8K probes, resetting `exists_temp=1.0, exists_bias=0.0` before the raw reference forward. Never gate on raw unscaled `max_logit_diff`.
+5. **Uniform Model Soup**:
+   - Keep backbone + `head_config` (`d_model`, `aux_layers`, `head_layers`) strictly identical across sibling runs so uniform `0.5/0.5` merged-weight Model Soup (`0.5*W_a + 0.5*W_b` after merging LoRA into dense BF16, never averaging raw `A`/`B` factors) + fresh frozen `val_calib` calibration is always available as a zero-training promotion step.
 
-Resolve or explicitly document every finding from the independent reviewer before presenting the final decision to the user.
+---
 
-## 4. High-VRAM GPU Lossless Training Speedup Playbook (80–96 GB: A100-SXM4 / G4 / H100)
+## 4. `Fovea-3B` Preflight & Scaling Guardrails (`~1.5 GB` VRAM Target)
 
-For `openbmb/MiniCPM5-1B` (`scripts/train_v1.py`, pure-causal `bidir_from_layer=0`, LoRA `r=32`, `max_tokens=8192`), **never** default to `--grad-ckpt` + `--pack-tokens 12288` on 80–96 GB GPUs — that combination wastes ~50% of wall time on activation recomputation and 2-pass GradCache double-forwards.
+`Fovea-3B` targets the same local-first desktop envelope as `Fovea-3B-v0.2` (**~1.5 GB static VRAM, <2 GB peak on 11 GB consumer GPUs, idle offload to 0 MB**). Do **not** blindly copy `Lite-1B` settings onto 3B:
 
-### Verified Lossless Recipe (**2.01× speedup** on A100-SXM4-80GB, `max_gdiff = 2.14e-04`, identical loss `1.9293`)
+1. **Mandatory 4-Bit Quantization Health Gate (BEFORE Training)**:
+   - On 3B, `bnb_int8` is ~3.0–3.5 GB VRAM and cannot offload to CPU — **too large for the ~1.5 GB target**.
+   - 3B must ship in **4-bit (`NF4` / `W4A8`) + `embed_int8.safetensors` mmap CPU offload** (mandatory for large vocabularies, e.g. 151K × 2560 BF16 = ~773 MB embedding alone) + idle GPU offload to `0 MB`.
+   - Before running multi-hour 3B training, run a **2-minute T1 base-model 4-bit probe**: measure static VRAM (`<= 1.6 GB`), detect activation outlier layers (`fp16_down_layers`), and verify base-model 4-bit hidden-state/logit parity (`Pearson >= 0.995`).
+2. **Base-Model Architecture & `aux_layers` Verification**:
+   - Check layer count, GQA ratio, RoPE base, `qk_norm` (e.g. Qwen3), and `Liger-Kernel` compatibility explicitly — do not force non-Llama architectures through `LlamaModel` blindly.
+   - Choose `aux_layers` by **relative depth (~1/3 and ~2/3 of `num_hidden_layers`)**, not hardcoded `8,16`.
+3. **Training VRAM Budget (No Blind Copy of 1B's 24K No-Ckpt)**:
+   - 3B activations are ~1.8×–2.3× larger than 1B; omitting `--grad-ckpt` at `--pack-tokens 24576` will likely OOM an 80 GB A100. Run a 5-minute micro-benchmark first to pick the fastest safe setting (e.g. selective layer checkpointing + `--pack-tokens 16384`). Keep `--use-liger` and `--fast-lora-cast` (even higher payoff at larger `hidden_size`).
+4. **3B Overfitting Control & Data Scale**:
+   - Keep a **compact head (`--d-model 256`)** — never widen the head on 3B.
+   - Start with lower LoRA LR (`6e-5`–`1.0e-4`, not 1B's `1.5e-4`) and evaluate/save every ~0.4–0.5 epoch.
+   - Evaluate expanding clean zero-leakage training data from `10K` to `20K–30K` (prioritizing real multi-file repos and multi-document natural supervision) so 3B is not data-bottlenecked.
+5. **3B Promotion Focus**:
+   - `Lite-1B` already nears saturation on `Squeez 618` (`0.9482 / Abs 0.9632`). Judge 3B primarily on breaking ceilings in **`ContextBench Verified` (`>0.82 AUC / >65% R@20`)**, **`LongBench-v2 16K` (`>=85/120`, matching/beating RAW)**, and **native 16K / multi-hop chains**.
 
-Pass these flags verbatim (zero change to effective batch size `grad_accum=16`, LR, `lora_dropout=0.05`, or FP32 LoRA master weights):
+---
+
+## 5. Independent Red-Team Reviews & Cloud/Host Ops
+
+### Independent Subagent Red-Team Gates
+Dispatch a **fresh independent subagent** (never the implementer context) before:
+1. **Data / Architecture Plan** (leakage, shortcut inversion, conflicting losses, unfair eval framing).
+2. **Pre-Launch Code & CLI Audit** (manifest drift, `NaN`/`inf` traps, dtype/device mismatches, resume completeness, VM reclamation safety).
+3. **Release / Benchmark Audit** (every reported number traced verbatim to primary JSONs; regressions stated plainly).
+
+### High-VRAM Lossless Speedup Playbook (Verified on `MiniCPM5-1B`, A100-SXM4-80GB)
+Verified **2.01× lossless speedup** (`2083.5 ms -> 1036.1 ms/3W`, `max_gdiff = 2.14e-04`, identical `loss = 1.9293`, peak ~49–62 GB / 80 GB, `grad_accum=16`, FP32 LoRA master weights):
 
 ```bash
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
@@ -58,20 +92,11 @@ python -u scripts/train_v1.py \
   --pack-tokens 24576 \
   --max-pack-wins 16 \
   --pretokenize-workers 10 \
-  ... # omit --grad-ckpt!
+  ... # omit --grad-ckpt on 1B with 80–96 GB VRAM; re-benchmark on 3B!
 ```
 
-| Lever | Effect (measured on A100-SXM4-80GB, 3×8K = 23,366 tokens) | Why it is 100% lossless |
-| :--- | :--- | :--- |
-| **Omit `--grad-ckpt`** | `2083.5 ms -> 1664.1 ms` (**1.25×**) | Drops backward activation recomputation; peak VRAM ~14 GB (GC) / ~55–62 GB (24K joint) out of 80–96 GB. |
-| **`--micro-batch-tokens 24576 --pack-tokens 24576 --max-pack-wins 16`** | `1664.1 ms -> 1201.3 ms` (**1.73×**) | Runs 2-window (16K) and 3-window `[pos_a, pos_b, neg_c]` (24K) docs in a single joint forward+backward (zero GradCache double-forward) and packs up to 16 short windows (`~3.4%` pad overhead); `grad_accum=16` & IID shuffle stay identical. |
-| **`--use-liger`** | Fused Triton RMSNorm / RoPE / SwiGLU | Cuts HBM bandwidth traffic & activation memory in BF16. |
-| **`--fast-lora-cast`** | `1201.3 ms -> 1036.1 ms` (**2.01× total**) | Skips PEFT's redundant `[B, S, 4608]` `BF16 -> FP32 -> BF16` input bounce under `torch.autocast("cuda", bf16)` (which otherwise burned ~35% GPU time across 670 copies/step) while keeping **100% FP32 LoRA master weights**. |
-| **`--pretokenize-workers 10` + `expandable_segments:True`** | Pre-tokenizes 10K docs once on CPU; eliminates allocator fragmentation | Pure host/allocator efficiency. |
-
-*Note on VRAM scaling*: On 80 GB GPUs with `lora_dropout=0.05`, keep `--pack-tokens 24576` (~55–62 GB peak, ~20 GB headroom; `32768` fits at ~62.5 GB on an empty 80 GB GPU or ~70 GB headroom on 96 GB G4). On 40 GB GPUs (e.g. A100-40GB), keep `--grad-ckpt` and `--pack-tokens 16384`.
-
-### Verified Pitfalls to Avoid
-1. **Do NOT use `--compile-backbone` on dynamic-shape 24-layer training**: Per-layer `torch.compile(dynamic=True)` saves only ~12% on static shapes (`1088 -> 956 ms`) but triggers 24-layer cascading recompilation storms across varying `bsz` (`1` vs `>1`) and `train`/`eval` switches.
-2. **Always launch Colab training detached (`start_new_session=True`)**: Blocking `subprocess.run` inside Colab's single-threaded IPython kernel deadlocks subsequent `colab exec` heartbeats if a WebSocket disconnects.
-3. **Clear IPython kernel VRAM before launching**: Prior in-kernel benchmarks or OOM tracebacks (`sys.last_traceback`) can silently pin 15–30 GB on GPU; verify `nvidia-smi --query-compute-apps=pid,used_memory` shows `0 MiB` (or run `colab restart-kernel` before GPU allocation) so the training subprocess owns the full 80–96 GB.
+### Operational Pitfalls to Avoid
+1. **No `--compile-backbone` on dynamic-shape training**: Varying `bsz` (`1` vs `>1`) and `train`/`eval` switches trigger 24-layer recompilation storms.
+2. **Package code with `git archive`**, never hand-listed `tar` paths (avoids missing `__init__.py` / `schema.py`).
+3. **Colab resilience**: Clear IPython kernel GPU memory first (`nvidia-smi --query-compute-apps=pid,used_memory` = `0 MiB` or `colab restart-kernel`), launch detached (`start_new_session=True`), and mirror checkpoints to Google Drive every 250 steps (`--save-every-steps 250 --drive-backup-dir ...`).
+4. **Local host limits**: `/tmp` on WSL2 is a `7.9 GB` `tmpfs` — never stage `>500 MB` checkpoints or tarballs in `/tmp`; always use ext4 (`/root/...`). Always pass `--quota_project_id mika-backup-516508` with `gdrive`. Do not run `SWE-Pruner-0.6B` uncapped on an 11 GB desktop GPU (`need_weights=True` spikes to ~10.4 GB).

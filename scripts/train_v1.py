@@ -975,6 +975,105 @@ def _export_v1_bundles(
     return report
 
 
+def _extract_train_hparams(args: argparse.Namespace) -> dict[str, Any]:
+    """Canonical comparable training hyperparameters persisted in every checkpoint manifest."""
+    aux = [int(x.strip()) for x in str(args.aux_layers).split(",") if x.strip()]
+    return {
+        "base_model": str(args.base_model),
+        "arch_version": int(args.arch_version),
+        "aux_layers": aux,
+        "struct_dim": int(args.struct_dim),
+        "bm25_drop_p": float(args.bm25_drop_p),
+        "bidir_from_layer": int(args.bidir_from_layer),
+        "d_model": int(args.d_model),
+        "head_layers": int(args.head_layers),
+        "dropout": float(args.dropout),
+        "lora_r": int(args.lora_r),
+        "lora_alpha": int(args.lora_alpha),
+        "lr_lora": float(args.lr_lora),
+        "lr_heads": float(args.lr_heads),
+        "focal_gamma": float(args.focal_gamma),
+        "pos_balance": float(args.pos_balance),
+        "w_line": float(args.w_line),
+        "w_rank": float(args.w_rank),
+        "xwin_weight": float(args.xwin_weight),
+        "label_eps": float(args.label_eps),
+        "w_exists": float(args.w_exists),
+        "w_exists_neg": float(args.w_exists_neg),
+        "w_neg_spike": float(args.w_neg_spike),
+        "neg_spike_margin": float(args.neg_spike_margin),
+        "w_cog": float(args.w_cog),
+        "w_unclosed_pos": float(args.w_unclosed_pos),
+        "w_conflict_pos": float(args.w_conflict_pos),
+        "calib_tau": float(args.calib_tau),
+        "epochs": int(args.epochs),
+        "max_tokens": int(args.max_tokens),
+        "grad_accum": int(args.grad_accum),
+        "seed": int(args.seed),
+    }
+
+
+def check_manifest_drift(
+    args: argparse.Namespace,
+    manifest_or_dir: Path,
+    allow_diff: set[str] | None = None,
+) -> dict[str, tuple[Any, Any]]:
+    """Compare current training args against a previous run's `fovea_manifest.json`.
+
+    Checks `head_config` (works on all historical bundles) and `train_hparams` (when present).
+    Raises `ValueError` on any differing field not explicitly listed in `allow_diff`.
+    """
+    mpath = manifest_or_dir / MANIFEST_FILENAME if manifest_or_dir.is_dir() else manifest_or_dir
+    if not mpath.is_file():
+        raise FileNotFoundError(f"--check-manifest not found: {mpath}")
+    prev = json.loads(mpath.read_text(encoding="utf-8"))
+    cur_hp = _extract_train_hparams(args)
+    allowed = {x.strip() for x in (allow_diff or set()) if x.strip()}
+    diffs: dict[str, tuple[Any, Any]] = {}
+
+    # 1. Always compare architectural head_config fields (present even on legacy v2.1 manifests)
+    prev_hc = prev.get("head_config") or {}
+    hc_map = {
+        "d_model": ("d_model", int),
+        "head_layers": ("num_layers", int),
+        "dropout": ("dropout", float),
+        "struct_dim": ("struct_dim", int),
+        "bidir_from_layer": ("bidir_from_layer", int),
+        "arch_version": ("arch_version", int),
+        "aux_layers": ("aux_layers", list),
+        "bm25_drop_p": ("struct_bm25_drop_p", float),
+    }
+    for arg_k, (hc_k, _typ) in hc_map.items():
+        if hc_k in prev_hc:
+            pv = list(prev_hc[hc_k]) if arg_k == "aux_layers" else prev_hc[hc_k]
+            cv = cur_hp[arg_k]
+            if pv != cv:
+                diffs[arg_k] = (pv, cv)
+
+    # 2. Compare full train_hparams when persisted in previous manifest
+    prev_hp = prev.get("train_hparams") or {}
+    for k, pv in prev_hp.items():
+        if k in cur_hp and pv != cur_hp[k]:
+            diffs[k] = (pv, cur_hp[k])
+
+    unexpected = {k: v for k, v in diffs.items() if k not in allowed}
+    if diffs:
+        lines = [f"Manifest drift check vs {mpath}:"]
+        for k, (pv, cv) in sorted(diffs.items()):
+            tag = "ALLOWED" if k in allowed else "UNEXPECTED"
+            lines.append(f"  [{tag:10s}] {k}: {pv!r} -> {cv!r}")
+        print("\n".join(lines), flush=True)
+    else:
+        print(f"Manifest drift check vs {mpath}: 0 differences.", flush=True)
+    if unexpected:
+        bad = ", ".join(sorted(unexpected))
+        raise ValueError(
+            f"Unexpected hyperparameter drift vs {mpath}: {bad}. "
+            f"Fix the CLI flags or explicitly acknowledge via --allow-diff {bad}"
+        )
+    return diffs
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Fovea Clean Pure-Causal Zero-CRF Trainer & PTQ Exporter")
     ap.add_argument("--base-model", required=True, help="e.g. openbmb/MiniCPM5-1B or Nanbeige/Nanbeige4.3-3B")
@@ -1031,7 +1130,24 @@ def main() -> None:
     ap.add_argument("--export-nf4-dir", type=Path, default=None)
     ap.add_argument("--llm-int8-threshold", type=float, default=6.0)
     ap.add_argument("--max-native-tokens", type=int, default=16384)
+    ap.add_argument(
+        "--check-manifest",
+        type=Path,
+        default=None,
+        help="Previous run dir or fovea_manifest.json to diff hyperparameters against before training (fail-fast drift guard)",
+    )
+    ap.add_argument(
+        "--allow-diff",
+        type=str,
+        default="",
+        help="Comma-separated hyperparameter names explicitly allowed to differ from --check-manifest",
+    )
     args = ap.parse_args()
+
+    train_hparams = _extract_train_hparams(args)
+    if args.check_manifest is not None:
+        allow_set = {x.strip() for x in args.allow_diff.split(",") if x.strip()}
+        check_manifest_drift(args, args.check_manifest, allow_diff=allow_set)
 
     try:
         from accelerate.utils import set_seed as _accel_set_seed
@@ -1236,7 +1352,13 @@ def main() -> None:
                 args.out_dir / "best_v1_lora",
                 model,
                 tokenizer,
-                {"epoch": ep_i, "step": step_i, "calibration": {"exists_temp": 1.0}, "val_metrics": vm},
+                {
+                    "epoch": ep_i,
+                    "step": step_i,
+                    "calibration": {"exists_temp": 1.0},
+                    "train_hparams": train_hparams,
+                    "val_metrics": vm,
+                },
             )
             _sync_dir_backup(args.out_dir / "best_v1_lora", args.drive_backup_dir)
 
@@ -1430,7 +1552,12 @@ def main() -> None:
                     args.out_dir / f"step_{global_step:05d}",
                     model,
                     tokenizer,
-                    {"epoch": ep, "step": global_step, "calibration": {"exists_temp": 1.0}},
+                    {
+                        "epoch": ep,
+                        "step": global_step,
+                        "calibration": {"exists_temp": 1.0},
+                        "train_hparams": train_hparams,
+                    },
                 )
                 _sync_dir_backup(args.out_dir / f"step_{global_step:05d}", args.drive_backup_dir)
             if args.eval_every_steps > 0 and global_step % args.eval_every_steps == 0 and gi != len(groups) - 1:
@@ -1440,7 +1567,12 @@ def main() -> None:
 
     if any(d is not None for d in (args.export_hf_dir, args.export_bnb_int8_dir, args.export_w8a8_dir, args.export_nf4_dir)):
         if not (args.out_dir / "best_v1_lora").is_dir():
-            _save_lora_snapshot(args.out_dir / "best_v1_lora", model, tokenizer, {"epoch": args.epochs, "step": global_step})
+            _save_lora_snapshot(
+                args.out_dir / "best_v1_lora",
+                model,
+                tokenizer,
+                {"epoch": args.epochs, "step": global_step, "train_hparams": train_hparams},
+            )
         del model, backbone, head, opt, sched
         gc.collect()
         if device.type == "cuda":

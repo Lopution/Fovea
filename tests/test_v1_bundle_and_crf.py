@@ -464,3 +464,86 @@ def test_redteam_blockers_mb1_mb2_mb3_mb4_regressions(tmp_path: Path) -> None:
         assert r_doc.mode in ("SAFE_FOLD", "FOCUS_MAP", "ABSTAIN")
     finally:
         eng_mod.AutoTokenizer = orig_at
+
+
+def test_train_v1_manifest_drift_guard(tmp_path: Path) -> None:
+    """Verify --check-manifest catches unintended d_model / hparam drift before touching GPU."""
+    import argparse
+    import pytest
+    from scripts.train_v1 import _extract_train_hparams, check_manifest_drift
+
+    def _mk_args(**overrides: Any) -> argparse.Namespace:
+        base = dict(
+            base_model="openbmb/MiniCPM5-1B",
+            arch_version=2,
+            aux_layers="8,16",
+            struct_dim=7,
+            bm25_drop_p=0.25,
+            bidir_from_layer=0,
+            d_model=256,
+            head_layers=2,
+            dropout=0.10,
+            lora_r=32,
+            lora_alpha=64,
+            lr_lora=1.5e-4,
+            lr_heads=6.0e-4,
+            focal_gamma=1.5,
+            pos_balance=0.42,
+            w_line=3.0,
+            w_rank=0.25,
+            xwin_weight=0.35,
+            label_eps=0.02,
+            w_exists=0.50,
+            w_exists_neg=0.75,
+            w_neg_spike=0.10,
+            neg_spike_margin=0.75,
+            w_cog=0.25,
+            w_unclosed_pos=1.5,
+            w_conflict_pos=2.5,
+            calib_tau=0.82,
+            epochs=2,
+            max_tokens=8192,
+            grad_accum=16,
+            seed=42,
+        )
+        base.update(overrides)
+        return argparse.Namespace(**base)
+
+    # 1. Legacy v2.1 manifest (head_config only, no train_hparams) catches accidental d_model=512
+    legacy_dir = tmp_path / "v21_ep2"
+    legacy_dir.mkdir()
+    (legacy_dir / MANIFEST_FILENAME).write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "format": "fovea_bundle_v1",
+                "head_config": {
+                    "d_model": 256,
+                    "num_layers": 2,
+                    "dropout": 0.10,
+                    "struct_dim": 7,
+                    "bidir_from_layer": 0,
+                    "arch_version": 2,
+                    "aux_layers": [8, 16],
+                    "struct_bm25_drop_p": 0.25,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert check_manifest_drift(_mk_args(), legacy_dir) == {}
+    with pytest.raises(ValueError, match="d_model"):
+        check_manifest_drift(_mk_args(d_model=512), legacy_dir)
+    assert check_manifest_drift(_mk_args(d_model=512), legacy_dir, allow_diff={"d_model"}) == {"d_model": (256, 512)}
+
+    # 2. Full manifest with train_hparams catches training LR / loss-weight drift too
+    full_m = tmp_path / "v22_manifest.json"
+    full_m.write_text(
+        json.dumps({"head_config": {"d_model": 256}, "train_hparams": _extract_train_hparams(_mk_args())}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="xwin_weight"):
+        check_manifest_drift(_mk_args(xwin_weight=0.15, lr_lora=8e-5), full_m, allow_diff={"lr_lora"})
+    diffs = check_manifest_drift(_mk_args(xwin_weight=0.15, lr_lora=8e-5), full_m, allow_diff={"lr_lora", "xwin_weight"})
+    assert diffs == {"lr_lora": (1.5e-4, 8e-5), "xwin_weight": (0.35, 0.15)}
+
