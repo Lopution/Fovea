@@ -530,9 +530,9 @@ class _FoveaBaseEngine:
             }
             for wi, w, u_np, e_w_logit, cog in v1_win_outputs:
                 sp_w = bounded_xwin_penalty_np(e_w_logit) if v1_arch_ver >= 2 else float(np.logaddexp(0.0, -e_w_logit))
-                # Global cross-window ranking: v2+ uses bounded `1.5*sigmoid(-e_w)` to protect multi-hop late windows.
-                w_logits = u_np if n_wins == 1 else (u_np - sp_w).astype(np.float32)
+                # Relative cross-window suppression keeps 1-win vs 2-win line logits & probs aligned without step jumps.
                 delta_w = max(0.0, sp_w - sp_max) if n_wins > 1 else 0.0
+                w_logits = u_np if n_wins == 1 else (u_np - delta_w).astype(np.float32)
                 w_probs = (1.0 / (1.0 + np.exp(-np.clip(u_np.astype(np.float64) - delta_w, -30.0, 30.0)))).astype(np.float32)
                 # Adaptive interior-only stitching matched to actual adjacent window overlap
                 ov_l = max(0, windows[wi - 1].line_end - w.line_start) if wi > 0 else 0
@@ -605,7 +605,7 @@ class _FoveaBaseEngine:
         *,
         source: str = "",
         history: str = "",
-        max_tokens: int = 8192,
+        max_tokens: int | None = None,
         abstain_thresh: float = 0.55,
         keep_frac: float = 0.20,
         context_pad: int = 2,
@@ -620,6 +620,11 @@ class _FoveaBaseEngine:
     ) -> CompiledResult:
         if not self._resident_on_gpu:
             self.ensure_resident_on_gpu()
+        eff_max_tokens = (
+            int(max_tokens)
+            if (max_tokens is not None and int(max_tokens) > 0)
+            else int(getattr(self, "max_native_tokens", 8192))
+        )
         requested_exit = (exit_layer or self.exit_layer).upper()
         active_exit = resolve_exit_name(requested_exit, list(self.heads_by_exit.keys()))
 
@@ -640,13 +645,13 @@ class _FoveaBaseEngine:
         use_global_rerank = bool(global_rerank and fast_ex in self.heads_by_exit and deep_ex in self.heads_by_exit and n > 64)
         if use_global_rerank and getattr(self, "tokenizer", None) is not None:
             wl, _ = expand_long_lines(lines, max_line_chars=1200, max_chunks_per_line=(0 if full_line_scan else 16))
-            pre_wins = build_sandwich_windows(query, wl, self.tokenizer, source=source, history=history, max_tokens=max_tokens, max_line_chars=1200)
+            pre_wins = build_sandwich_windows(query, wl, self.tokenizer, source=source, history=history, max_tokens=eff_max_tokens, max_line_chars=1200)
             windows_scored = max(1, len(pre_wins))
             if len(pre_wins) <= 1:
                 use_global_rerank = False
 
         def _call_single_pass(q_in: str, ls_in: list[str], ex_in: str) -> tuple[np.ndarray, float, float, float, int, list[float] | None, float | None]:
-            kw: dict[str, Any] = {"source": source, "max_tokens": max_tokens, "exit_layer": ex_in}
+            kw: dict[str, Any] = {"source": source, "max_tokens": eff_max_tokens, "exit_layer": ex_in}
             if history:
                 kw["history"] = history
             if full_line_scan:
@@ -658,15 +663,15 @@ class _FoveaBaseEngine:
             coarse_logits, doc_abs, doc_safe, doc_esc, total_toks, doc_brisk, doc_tau = _call_single_pass(query, lines, fast_ex)
             merged = coarse_logits.copy()
             actual_exit = fast_ex
-            windows_scored = max(windows_scored, max(1, int(math.ceil(total_toks / max(max_tokens, 1)))))
-            # Only trigger Stage 2 global L22 rerank when doc actually spanned multiple windows (total_toks > max_tokens)
-            if total_toks > max_tokens and doc_abs < abstain_thresh:
+            windows_scored = max(windows_scored, max(1, int(math.ceil(total_toks / max(eff_max_tokens, 1)))))
+            # Only trigger Stage 2 global L22 rerank when doc actually spanned multiple windows (total_toks > eff_max_tokens)
+            if total_toks > eff_max_tokens and doc_abs < abstain_thresh:
                 # Score-priority candidate packing (position-independent!):
                 # 1) Reserve top anchors in strict descending L16 score order + spatial window quotas so head/mid/tail evidence ALWAYS fits.
                 # 2) Preserve nearest preceding structural/section header line (within 20 lines) so L22 never loses block context.
                 # 3) Expand +/-1..3 neighbor context ONLY with remaining char budget.
                 # 4) Sort selected lines by original line number for coherent L22 global rerank.
-                max_pack_chars = max(1024, int(max_tokens * 2.8))
+                max_pack_chars = max(1024, int(eff_max_tokens * 2.8))
                 k_cand = min(n, max(80, int(round(n * 0.28))))
                 rank_order = np.argsort(-coarse_logits).tolist()
                 selected: set[int] = set()
@@ -750,7 +755,7 @@ class _FoveaBaseEngine:
                 if packed_lines:
                     rr_logits, rr_abs, rr_safe, rr_esc, rr_toks, rr_brisk, rr_tau = _call_single_pass(query, packed_lines, deep_ex)
                     total_toks += rr_toks
-                    windows_scored += max(1, int(math.ceil(rr_toks / max(max_tokens, 1))))
+                    windows_scored += max(1, int(math.ceil(rr_toks / max(eff_max_tokens, 1))))
                     # Confidence-collapse guard: if detached deep packing drops peak >2.5 logits below fast, keep fast honestly
                     rr_cand_vals = [float(rr_logits[pi]) for pi, orig_i in enumerate(packed_map) if orig_i >= 0]
                     rr_top = max(rr_cand_vals) if rr_cand_vals else -1e9
@@ -783,7 +788,7 @@ class _FoveaBaseEngine:
         else:
             merged, doc_abs, doc_safe, doc_esc, total_toks, doc_brisk, doc_tau = _call_single_pass(query, lines, active_exit)
             actual_exit = active_exit
-            windows_scored = max(windows_scored, max(1, int(math.ceil(total_toks / max(max_tokens, 1)))))
+            windows_scored = max(windows_scored, max(1, int(math.ceil(total_toks / max(eff_max_tokens, 1)))))
         v1_probs = getattr(self, "_last_v1_probs", None)
         v1_spans = getattr(self, "_last_v1_spans", ())
         hops_used = 1
@@ -980,9 +985,7 @@ class FoveaNF4Engine(_FoveaBaseEngine):
         self.offload_count = 0
         self.last_wake_ms = 0.0
 
-        self.inv_freq = 1.0 / (
-            self.rope_theta ** (torch.arange(0, self.head_dim, 2, dtype=torch.int64, device=self.device).float() / self.head_dim)
-        )
+        self.inv_freq: torch.Tensor | None = self._make_inv_freq()
 
         self._load_layers_to_device()
 
@@ -1077,6 +1080,11 @@ class FoveaNF4Engine(_FoveaBaseEngine):
                 self.layers.append(lay)
         self._resident_on_gpu = True
 
+    def _make_inv_freq(self) -> torch.Tensor:
+        return 1.0 / (
+            self.rope_theta ** (torch.arange(0, self.head_dim, 2, dtype=torch.int64, device=self.device).float() / self.head_dim)
+        )
+
     def offload_resident_to_cpu(self) -> float:
         """Release resident GPU weights while idle (0 MB GPU weights, reloaded from OS page cache on wake)."""
         if self.device.split(":", 1)[0] not in ("cuda", "mps", "xpu") or not self._resident_on_gpu:
@@ -1084,6 +1092,8 @@ class FoveaNF4Engine(_FoveaBaseEngine):
         t0 = time.perf_counter()
         self.layers.clear()
         self.norm = None
+        self.inv_freq = None
+        w4._NF4_LUT_CACHE.clear()
         for h in self.heads_by_exit.values():
             h.to("cpu")
         self._resident_on_gpu = False
@@ -1098,6 +1108,7 @@ class FoveaNF4Engine(_FoveaBaseEngine):
         if self.device.split(":", 1)[0] not in ("cuda", "mps", "xpu") or self._resident_on_gpu:
             return 0.0
         t0 = time.perf_counter()
+        self.inv_freq = self._make_inv_freq()
         self._load_layers_to_device()
         for h in self.heads_by_exit.values():
             h.to(self.device)
@@ -1106,6 +1117,8 @@ class FoveaNF4Engine(_FoveaBaseEngine):
         return self.last_wake_ms
 
     def _compute_rope(self, seq_len: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.inv_freq is None:
+            self.inv_freq = self._make_inv_freq()
         pos = torch.arange(0, seq_len, device=self.device, dtype=torch.float32)
         freqs = torch.outer(pos, self.inv_freq)
         emb = torch.cat((freqs, freqs), dim=-1)
@@ -1194,11 +1207,14 @@ class FoveaNF4Engine(_FoveaBaseEngine):
         def _score_heads(h_mod: Any, hs_seq: torch.Tensor) -> Any:
             if isinstance(h_mod, FoveaV1Head):
                 lf_t = torch.from_numpy(layout5).to(self.device) if layout5 is not None else None
-                v1_aux = (
-                    [v1_aux_buf[int(li)] for li in h_mod.cfg.aux_layers if int(li) in v1_aux_buf]
-                    if h_mod.cfg.aux_layers
-                    else None
-                )
+                v1_aux = None
+                if h_mod.cfg.aux_layers:
+                    missing_aux = [int(li) for li in h_mod.cfg.aux_layers if int(li) not in v1_aux_buf]
+                    if missing_aux:
+                        raise RuntimeError(
+                            f"Missing aux_layers {missing_aux} (captured={sorted(v1_aux_buf)}, active_layers={target_layers})"
+                        )
+                    v1_aux = [v1_aux_buf[int(li)] for li in h_mod.cfg.aux_layers]
                 return h_mod.forward_from_sequence(
                     hs_seq,
                     win.line_end_pos,
@@ -1440,8 +1456,18 @@ class FoveaNF4Engine(_FoveaBaseEngine):
         return out_final
 
 
+def _move_bnb4_module(mod: nn.Module, target_device: str | torch.device) -> None:
+    """Move a 4-bit `bitsandbytes` module AND every `Params4bit.quant_state` to `target_device`."""
+    dev_t = torch.device(target_device)
+    nn.Module.to(mod, dev_t)
+    for p in mod.parameters():
+        qs = getattr(p, "quant_state", None)
+        if qs is not None:
+            qs.to(dev_t)
+
+
 class FoveaHFEngine(_FoveaBaseEngine):
-    """Standard HuggingFace `AutoModel` engine for BF16/FP16/FP32 Fovea checkpoints on any GPU/MPS/CPU."""
+    """Standard HuggingFace `AutoModel` engine for BF16/FP16/FP32, `bnb_int8`, and `bnb_nf4` Fovea bundles."""
 
     def __init__(
         self,
@@ -1451,19 +1477,28 @@ class FoveaHFEngine(_FoveaBaseEngine):
         device: str = "auto",
         dtype: str = "auto",
     ) -> None:
+        from transformers import AutoConfig
+        from fovea.bundle import _hf_dir_has_embed_weight
+
         self.model_dir = Path(model_dir)
         self.exit_layer = exit_layer.upper()
         self.device = resolve_device(device)
         self.dtype = resolve_dtype(self.device, dtype)
         self.packed_checkpoint = False
         self.use_w4a8 = False
-        self._is_bnb_int8 = bool(
-            is_fovea_bundle_v1(self.model_dir)
-            and read_manifest_v1(self.model_dir).get("backbone_format") == "bnb_int8"
+        self._backbone_format = (
+            str(read_manifest_v1(self.model_dir).get("backbone_format", "hf_bf16"))
+            if is_fovea_bundle_v1(self.model_dir)
+            else "hf"
         )
+        self._is_bnb_int8 = self._backbone_format == "bnb_int8"
+        self._is_bnb_nf4 = self._backbone_format == "bnb_nf4"
         if self._is_bnb_int8:
             self.dtype = torch.float16
             self.compute_kernel = "bnb_int8_fp16"
+        elif self._is_bnb_nf4:
+            dtag = str(self.dtype).replace("torch.", "")
+            self.compute_kernel = f"bnb_nf4_{dtag}"
         else:
             dtag = str(self.dtype).replace("torch.", "")
             self.compute_kernel = f"hf_{dtag}"
@@ -1472,17 +1507,28 @@ class FoveaHFEngine(_FoveaBaseEngine):
 
         t0 = time.perf_counter()
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_dir, use_fast=True)
-        if self._is_bnb_int8:
+        if self._is_bnb_int8 or self._is_bnb_nf4:
+            emb_i8 = self.model_dir / "embed_int8.safetensors"
+            lcfg = AutoConfig.from_pretrained(self.model_dir)
+            orig_vocab: int | None = None
+            if self._is_bnb_nf4 and isinstance(getattr(lcfg, "quantization_config", None), dict):
+                lcfg.quantization_config["bnb_4bit_compute_dtype"] = str(self.dtype).replace("torch.", "")
+            if emb_i8.is_file() and not _hf_dir_has_embed_weight(self.model_dir):
+                # Avoid a +973 MiB dummy embed_tokens GPU/CPU startup spike before replacing with CPU mmap.
+                orig_vocab = int(lcfg.vocab_size)
+                lcfg.vocab_size = 1
             self.backbone = AutoModel.from_pretrained(
                 self.model_dir,
-                dtype=torch.float16,
+                config=lcfg,
+                dtype=self.dtype,
                 low_cpu_mem_usage=True,
                 attn_implementation="sdpa",
                 device_map={"": self.device},
             ).eval()
-            emb_i8 = self.model_dir / "embed_int8.safetensors"
+            if orig_vocab is not None:
+                self.backbone.config.vocab_size = orig_vocab
             if emb_i8.is_file():
-                self.backbone.embed_tokens = MmapInt8EmbeddingModule(emb_i8, out_dtype=torch.float16)
+                self.backbone.embed_tokens = MmapInt8EmbeddingModule(emb_i8, out_dtype=self.dtype)
                 gc.collect()
                 _empty_device_cache(self.device)
         else:
@@ -1518,20 +1564,27 @@ class FoveaHFEngine(_FoveaBaseEngine):
         if self.device.split(":", 1)[0] not in ("cuda", "mps", "xpu") or not self._resident_on_gpu:
             return 0.0
         t0 = time.perf_counter()
-        self.backbone.to("cpu")
+        if getattr(self, "_is_bnb_nf4", False):
+            _move_bnb4_module(self.backbone, "cpu")
+        else:
+            self.backbone.to("cpu")
         for h in self.heads_by_exit.values():
             h.to("cpu")
         self._resident_on_gpu = False
         self.offload_count += 1
         gc.collect()
         _empty_device_cache(self.device)
+        _trim_host_ram()
         return (time.perf_counter() - t0) * 1000.0
 
     def ensure_resident_on_gpu(self) -> float:
         if self.device.split(":", 1)[0] not in ("cuda", "mps", "xpu") or self._resident_on_gpu:
             return 0.0
         t0 = time.perf_counter()
-        self.backbone.to(self.device)
+        if getattr(self, "_is_bnb_nf4", False):
+            _move_bnb4_module(self.backbone, self.device)
+        else:
+            self.backbone.to(self.device)
         for h in self.heads_by_exit.values():
             h.to(self.device)
         _sync_device(self.device)
@@ -1568,9 +1621,12 @@ class FoveaHFEngine(_FoveaBaseEngine):
                     self._v1_aux_capture.active = False
                     self._v1_aux_capture.captured.clear()
             aux_seq = None
-            if aux_raw and self._v1_aux_capture is not None:
-                by_li = dict(zip(self._v1_aux_capture.aux_layers, aux_raw))
-                aux_seq = [by_li[int(li)][0] for li in head.cfg.aux_layers if int(li) in by_li]
+            if head.cfg.aux_layers:
+                by_li = dict(zip(self._v1_aux_capture.aux_layers, aux_raw or [])) if self._v1_aux_capture is not None else {}
+                missing_aux = [int(li) for li in head.cfg.aux_layers if int(li) not in by_li]
+                if missing_aux:
+                    raise RuntimeError(f"Missing aux_layers {missing_aux} during HF forward (captured={sorted(by_li)})")
+                aux_seq = [by_li[int(li)][0] for li in head.cfg.aux_layers]
             lf_t = torch.from_numpy(layout5).to(self.device) if layout5 is not None else None
             return head.forward_from_sequence(
                 hs,

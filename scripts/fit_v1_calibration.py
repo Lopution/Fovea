@@ -72,7 +72,7 @@ def calibrate_v1_bundle(
     *,
     device: str = "auto",
     dtype: str = "auto",
-    max_tokens: int = 8192,
+    max_tokens: int | None = None,
     tau: float = 0.82,
     budgets: tuple[float, ...] = (0.15, 0.25, 0.35, 0.50, 0.65),
     steps: int = 500,
@@ -85,6 +85,11 @@ def calibrate_v1_bundle(
     eng = load_fovea_engine(bundle_dir, device=device, dtype=dtype)
     if not getattr(eng, "_is_v1_bundle", False):
         raise ValueError(f"Not a fovea_bundle_v1 directory: {bundle_dir}")
+    eff_max_tokens = (
+        int(max_tokens)
+        if (max_tokens is not None and int(max_tokens) > 0)
+        else int(getattr(eng, "max_native_tokens", 8192))
+    )
 
     # Reset exists_temp=1.0, exists_bias=0.0 during Pass 1 so we observe unscaled raw exists logits
     head = eng.heads
@@ -108,7 +113,7 @@ def calibrate_v1_bundle(
                 orig_gold if line_map is None else {vi for vi, oi in enumerate(line_map) if oi in orig_gold}
             )
             hist = str((s.meta or {}).get("history") or "")
-            wins = build_sandwich_windows(s.query, work_lines, eng.tokenizer, source=s.source, history=hist, max_tokens=max_tokens)
+            wins = build_sandwich_windows(s.query, work_lines, eng.tokenizer, source=s.source, history=hist, max_tokens=eff_max_tokens)
             if not wins:
                 continue
             all_lf = extract_universal_layout_feats(work_lines, query=s.query, include_bm25=include_bm25)
@@ -179,8 +184,13 @@ def calibrate_v1_bundle(
                 "conflict_or_override": cog_raw["conflict_or_override"],
             }
             cal_items.append((wi, w, u_np, ex_cal, cog_cal))
+
+        e_max_cal = max(it[3] for it in cal_items)
+        sp_max = bounded_xwin_penalty_np(e_max_cal) if arch_ver >= 2 else float(np.logaddexp(0.0, -e_max_cal))
+        for wi, w, u_np, ex_cal, _cog_cal in cal_items:
             pen_w = bounded_xwin_penalty_np(ex_cal) if arch_ver >= 2 else float(np.logaddexp(0.0, -ex_cal))
-            w_lg = u_np if n_wins == 1 else (u_np - pen_w).astype(np.float32)
+            delta_w = max(0.0, pen_w - sp_max) if n_wins > 1 else 0.0
+            w_lg = u_np if n_wins == 1 else (u_np - delta_w).astype(np.float32)
             ov_l = max(0, wins[wi - 1].line_end - w.line_start) if wi > 0 else 0
             ov_r = max(0, w.line_end - wins[wi + 1].line_start) if (wi + 1 < n_wins) else 0
             tl, tr = ov_l // 2, ov_r // 2
@@ -311,7 +321,7 @@ def main() -> None:
     ap.add_argument("--val-calib", type=Path, required=True)
     ap.add_argument("--device", default="auto")
     ap.add_argument("--dtype", default="auto")
-    ap.add_argument("--max-tokens", type=int, default=8192)
+    ap.add_argument("--max-tokens", type=int, default=0, help="0 = inherit bundle max_native_tokens")
     ap.add_argument("--tau", type=float, default=0.82)
     ap.add_argument("--steps", type=int, default=500)
     ap.add_argument("--seed", type=int, default=42)
@@ -322,7 +332,7 @@ def main() -> None:
         args.val_calib,
         device=args.device,
         dtype=args.dtype,
-        max_tokens=args.max_tokens,
+        max_tokens=(args.max_tokens if args.max_tokens > 0 else None),
         tau=args.tau,
         steps=args.steps,
         seed=args.seed,

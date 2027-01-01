@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -125,13 +126,36 @@ def quantize_embed_int8(embed_weight: torch.Tensor) -> dict[str, torch.Tensor]:
 
 
 class SafeOpenInt8Embedding:
-    """Zero-copy OS-mmap CPU INT8 embedding table backed by `safetensors.safe_open` (no hand-rolled struct.unpack)."""
+    """True zero-copy OS-mmap CPU INT8 embedding table over `embed_int8.safetensors` (~0 MB anon RSS)."""
 
     def __init__(self, embed_safetensors: Path) -> None:
         self.path = Path(embed_safetensors)
-        self._handle = safe_open(str(self.path), framework="numpy", device="cpu")
-        self._weight_i8 = self._handle.get_tensor("weight_int8")
-        self.scales = self._handle.get_tensor("scales").astype(np.float32)
+        with open(self.path, "rb") as fp:
+            hdr_len = struct.unpack("<Q", fp.read(8))[0]
+            hdr = json.loads(fp.read(hdr_len))
+            data_off = 8 + hdr_len
+        w_meta = hdr["weight_int8"]
+        s_meta = hdr["scales"]
+        if w_meta.get("dtype") != "I8":
+            raise ValueError(f"Expected I8 weight_int8 in {self.path}, got {w_meta.get('dtype')}")
+        s_dtype_map = {"F16": np.float16, "F32": np.float32}
+        if s_meta.get("dtype") not in s_dtype_map:
+            raise ValueError(f"Unsupported scales dtype in {self.path}: {s_meta.get('dtype')}")
+        self._weight_i8: np.memmap = np.memmap(
+            self.path,
+            dtype=np.int8,
+            mode="r",
+            offset=data_off + int(w_meta["data_offsets"][0]),
+            shape=tuple(int(d) for d in w_meta["shape"]),
+        )
+        scales_mm = np.memmap(
+            self.path,
+            dtype=s_dtype_map[s_meta["dtype"]],
+            mode="r",
+            offset=data_off + int(s_meta["data_offsets"][0]),
+            shape=tuple(int(d) for d in s_meta["shape"]),
+        )
+        self.scales = np.array(scales_mm, dtype=np.float32, copy=True)
         self.vocab_size, self.hidden_size = int(self._weight_i8.shape[0]), int(self._weight_i8.shape[1])
 
     def embed_to_device(self, input_ids_cpu: torch.Tensor, device: str, dtype: torch.dtype) -> torch.Tensor:
@@ -141,11 +165,10 @@ class SafeOpenInt8Embedding:
             bsz, seq_len = int(input_ids_cpu.shape[0]), int(input_ids_cpu.shape[1])
         flat = input_ids_cpu.reshape(-1).numpy()
         uniq, inv = np.unique(flat, return_inverse=True)
-        non_blocking = str(device).startswith("cuda")
-        q_u = torch.from_numpy(np.array(self._weight_i8[uniq], copy=True)).to(device=device, non_blocking=non_blocking)
-        s_u = torch.from_numpy(np.array(self.scales[uniq], copy=True)).to(device=device, non_blocking=non_blocking)
+        q_u = torch.from_numpy(np.array(self._weight_i8[uniq], copy=True)).to(device=device)
+        s_u = torch.from_numpy(np.array(self.scales[uniq], copy=True)).to(device=device)
         emb_u = q_u.to(dtype) * s_u.to(dtype).unsqueeze(-1)
-        inv_dev = torch.from_numpy(inv).to(device=device, dtype=torch.long, non_blocking=non_blocking)
+        inv_dev = torch.from_numpy(inv).to(device=device, dtype=torch.long)
         return emb_u.index_select(0, inv_dev).view(bsz, seq_len, self.hidden_size)
 
 
@@ -511,6 +534,135 @@ def pack_hf_model_to_bundle_w8a8(
     return manifest
 
 
+_EMBED_WEIGHT_KEYS = ("embed_tokens.weight", "model.embed_tokens.weight")
+
+
+def _hf_dir_has_embed_weight(model_dir: Path) -> bool:
+    """Fast header-only check whether any HF safetensors file in `model_dir` still holds `embed_tokens.weight`."""
+    idx_p = model_dir / "model.safetensors.index.json"
+    if idx_p.is_file():
+        try:
+            wm = json.loads(idx_p.read_text(encoding="utf-8")).get("weight_map") or {}
+            return any(k in wm for k in _EMBED_WEIGHT_KEYS)
+        except Exception:
+            pass
+    for sf in sorted(model_dir.glob("model*.safetensors")):
+        try:
+            with open(sf, "rb") as fp:
+                hdr_len = struct.unpack("<Q", fp.read(8))[0]
+                hdr = json.loads(fp.read(hdr_len))
+            if any(k in hdr for k in _EMBED_WEIGHT_KEYS):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _strip_embed_tokens_from_hf_dir(dst: Path) -> None:
+    """Strip redundant FP16/BF16 `embed_tokens.weight` from single OR sharded HF safetensors in `dst`."""
+    idx_p = dst / "model.safetensors.index.json"
+    if idx_p.is_file():
+        idx_data = json.loads(idx_p.read_text(encoding="utf-8"))
+        wm: dict[str, str] = dict(idx_data.get("weight_map") or {})
+        touched_shards: set[str] = set()
+        removed_bytes = 0
+        for k in _EMBED_WEIGHT_KEYS:
+            if k in wm:
+                touched_shards.add(wm.pop(k))
+        if touched_shards:
+            for shard_name in sorted(touched_shards):
+                shard_p = dst / shard_name
+                if not shard_p.is_file():
+                    continue
+                tensors: dict[str, torch.Tensor] = {}
+                with safe_open(str(shard_p), framework="pt", device="cpu") as handle:
+                    meta_st = handle.metadata()
+                    for k in handle.keys():
+                        t = handle.get_tensor(k)
+                        if k in _EMBED_WEIGHT_KEYS:
+                            removed_bytes += int(t.numel() * t.element_size())
+                            continue
+                        tensors[k] = t
+                if tensors:
+                    st_save(tensors, str(shard_p), metadata=meta_st)
+                else:
+                    shard_p.unlink()
+                del tensors
+            idx_data["weight_map"] = wm
+            if isinstance(idx_data.get("metadata"), dict) and "total_size" in idx_data["metadata"]:
+                idx_data["metadata"]["total_size"] = max(0, int(idx_data["metadata"]["total_size"]) - removed_bytes)
+            idx_p.write_text(json.dumps(idx_data, indent=2) + "\n", encoding="utf-8")
+        return
+
+    single_sf = dst / "model.safetensors"
+    if single_sf.is_file():
+        tensors = {}
+        with safe_open(str(single_sf), framework="pt", device="cpu") as handle:
+            meta_st = handle.metadata()
+            for k in handle.keys():
+                if k in _EMBED_WEIGHT_KEYS:
+                    continue
+                tensors[k] = handle.get_tensor(k)
+        st_save(tensors, str(single_sf), metadata=meta_st)
+        del tensors
+
+
+def apply_offline_swiglu_smooth(model: torch.nn.Module, layer_scales: dict[int, torch.Tensor]) -> None:
+    """Lossless offline SwiGLU channel smoothing (`W_up[j] /= s_j`, `W_down[:, j] *= s_j`; 0 runtime ops/VRAM)."""
+    layers = getattr(model, "layers", None)
+    if layers is None and hasattr(model, "model"):
+        layers = getattr(model.model, "layers", None)
+    if layers is None:
+        raise AttributeError("Could not locate decoder `.layers` for SwiGLU channel smoothing")
+    with torch.no_grad():
+        for li, raw_s in layer_scales.items():
+            mlp = layers[int(li)].mlp
+            w_up = mlp.up_proj.weight
+            w_down = mlp.down_proj.weight
+            s = raw_s.detach().to(device=w_up.device, dtype=torch.float32).clamp(min=1e-3, max=1e3).view(-1)
+            if s.numel() != w_up.shape[0] or s.numel() != w_down.shape[1]:
+                raise ValueError(
+                    f"Layer {li} smooth scale length {s.numel()} != intermediate_size ({w_up.shape[0]}, {w_down.shape[1]})"
+                )
+            w_up.copy_((w_up.float() / s.unsqueeze(1)).to(w_up.dtype))
+            w_down.copy_((w_down.float() * s.unsqueeze(0)).to(w_down.dtype))
+
+
+def _extract_embed_int8_from_hf_dir(src: Path, out_embed_path: Path) -> None:
+    emb_w: torch.Tensor | None = None
+    for sf in sorted(src.glob("*.safetensors")):
+        with safe_open(str(sf), framework="pt", device="cpu") as handle:
+            keys = set(handle.keys())
+            for cand in _EMBED_WEIGHT_KEYS:
+                if cand in keys:
+                    emb_w = handle.get_tensor(cand)
+                    break
+        if emb_w is not None:
+            break
+    if emb_w is None:
+        raise FileNotFoundError(f"embed_tokens.weight not found in {src}")
+    st_save(quantize_embed_int8(emb_w), str(out_embed_path))
+    del emb_w
+
+
+def _copy_tokenizer_files(src: Path, dst: Path) -> None:
+    import shutil
+
+    for fname in (
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "tokenizer.model",
+        "vocab.json",
+        "merges.txt",
+        "added_tokens.json",
+        "special_tokens_map.json",
+        "chat_template.jinja",
+    ):
+        sp = src / fname
+        if sp.is_file():
+            shutil.copy2(sp, dst / fname)
+
+
 def pack_hf_model_to_bundle_bnb_int8(
     src_hf_dir: str | Path,
     out_dir: str | Path,
@@ -527,36 +679,22 @@ def pack_hf_model_to_bundle_bnb_int8(
     """Export a standard `transformers` + `bitsandbytes` INT8 `fovea_bundle_v1` (<1 GB disk & VRAM).
 
     - Linear backbone weights are pre-quantized via `BitsAndBytesConfig(load_in_8bit=True)` skipping only
-      verified outlier `down_proj` layers (e.g. `[4, 22, 23]` on MiniCPM5-1B) so zero custom kernels are needed.
-    - `embed_tokens.weight` (401 MB FP16 for 130K vocab) is quantized to `embed_int8.safetensors` (201 MB)
-      and stripped from `model.safetensors` so total disk stays ~880 MB (<1 GB) and VRAM ~705 MB via CPU mmap.
+      explicitly provided outlier `down_proj` layers so zero custom kernels are needed.
+    - `embed_tokens.weight` is quantized to `embed_int8.safetensors` and stripped from `model*.safetensors`
+      for zero-VRAM CPU mmap serving.
     """
     from transformers import BitsAndBytesConfig, LlamaModel
-    import shutil
 
     src = Path(src_hf_dir)
     dst = Path(out_dir)
     dst.mkdir(parents=True, exist_ok=True)
-    skip_layers = [int(x) for x in (fp16_down_layers if fp16_down_layers is not None else [4, 22, 23])]
+    skip_layers = [int(x) for x in (fp16_down_layers or [])]
     skip_modules = [f"layers.{i}.mlp.down_proj" for i in skip_layers]
 
     # 1. Quantize `embed_tokens.weight` -> standalone CPU-mmap `embed_int8.safetensors`
-    emb_w: torch.Tensor | None = None
-    for sf in sorted(src.glob("*.safetensors")):
-        with safe_open(str(sf), framework="pt", device="cpu") as handle:
-            keys = set(handle.keys())
-            for cand in ("embed_tokens.weight", "model.embed_tokens.weight"):
-                if cand in keys:
-                    emb_w = handle.get_tensor(cand)
-                    break
-        if emb_w is not None:
-            break
-    if emb_w is None:
-        raise FileNotFoundError(f"embed_tokens.weight not found in {src}")
-    st_save(quantize_embed_int8(emb_w), str(dst / "embed_int8.safetensors"))
-    del emb_w
+    _extract_embed_int8_from_hf_dir(src, dst / "embed_int8.safetensors")
 
-    # 2. Pre-quantize backbone via standard `transformers` + `bitsandbytes` INT8 on CUDA
+    # 2. Pre-quantize backbone via standard `transformers` + `bitsandbytes` INT8
     qcfg = BitsAndBytesConfig(
         load_in_8bit=True,
         llm_int8_threshold=float(llm_int8_threshold),
@@ -575,39 +713,15 @@ def pack_hf_model_to_bundle_bnb_int8(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    # 3. Strip redundant 401 MB FP16 `embed_tokens.weight` from saved `model.safetensors` (served by `embed_int8.safetensors`)
-    single_sf = dst / "model.safetensors"
-    if single_sf.is_file():
-        tensors: dict[str, torch.Tensor] = {}
-        meta_st: dict[str, str] | None = None
-        with safe_open(str(single_sf), framework="pt", device="cpu") as handle:
-            meta_st = handle.metadata()
-            for k in handle.keys():
-                if k in ("embed_tokens.weight", "model.embed_tokens.weight"):
-                    continue
-                tensors[k] = handle.get_tensor(k)
-        st_save(tensors, str(single_sf), metadata=meta_st)
-        del tensors
+    # 3. Strip redundant FP16 `embed_tokens.weight` from single or sharded HF safetensors
+    _strip_embed_tokens_from_hf_dir(dst)
 
     # 4. Unquantized pure-FP32 head (+ optional pure-FP32 Expectile safety policy) & tokenizer files
     save_v1_heads_safetensors(head, dst / "fovea_heads.safetensors")
     has_policy = policy is not None
     if policy is not None:
         policy.save(dst / "fovea_policy.safetensors")
-
-    for fname in (
-        "tokenizer.json",
-        "tokenizer_config.json",
-        "tokenizer.model",
-        "vocab.json",
-        "merges.txt",
-        "added_tokens.json",
-        "special_tokens_map.json",
-        "chat_template.jinja",
-    ):
-        sp = src / fname
-        if sp.is_file():
-            shutil.copy2(sp, dst / fname)
+    _copy_tokenizer_files(src, dst)
 
     cal = dict(calibration or {})
     cal.setdefault("exists_temp", float(head.cfg.exists_temp))
@@ -633,16 +747,107 @@ def pack_hf_model_to_bundle_bnb_int8(
     return manifest
 
 
+def pack_hf_model_to_bundle_bnb_nf4(
+    src_hf_dir: str | Path,
+    out_dir: str | Path,
+    *,
+    head: FoveaV1Head,
+    policy: ExpectileSafetyPolicy | None = None,
+    model_id: str = "fovea-3b-bnb-nf4",
+    bidir_from_layer: int = 0,
+    fp16_down_layers: list[int] | None = None,
+    compute_dtype: torch.dtype | None = None,
+    calibration: dict[str, Any] | None = None,
+    max_native_tokens: int = 16384,
+) -> dict[str, Any]:
+    """Export a standard cross-platform `transformers` + `bitsandbytes` 4-bit NF4 double-quant `fovea_bundle_v1`.
+
+    - Runs across CUDA (SM>=7.5), ROCm, Apple MPS, Intel XPU, and CPU with zero custom Triton kernels.
+    - Supports dynamic load-time compute dtype adaptation (BF16 on Ampere+/XPU, FP16 on Turing/MPS) and
+      true CPU idle offload (`Params4bit` + `quant_state` to CPU -> ~0 MB VRAM, bit-exact wake).
+    - Offloads `embed_tokens.weight` into `embed_int8.safetensors` (~0 MB VRAM, ~0 MB anon RSS via OS mmap).
+    """
+    from transformers import BitsAndBytesConfig, LlamaModel
+
+    src = Path(src_hf_dir)
+    dst = Path(out_dir)
+    dst.mkdir(parents=True, exist_ok=True)
+    skip_layers = [int(x) for x in (fp16_down_layers or [])]
+    skip_modules = [f"layers.{i}.mlp.down_proj" for i in skip_layers]
+    if compute_dtype is None:
+        compute_dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
+
+    # 1. Quantize `embed_tokens.weight` -> standalone CPU-mmap `embed_int8.safetensors`
+    _extract_embed_int8_from_hf_dir(src, dst / "embed_int8.safetensors")
+
+    # 2. Pre-quantize backbone via standard `transformers` + `bitsandbytes` NF4 double-quant
+    qcfg = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=compute_dtype,
+        llm_int8_skip_modules=skip_modules or None,
+    )
+    device_map: Any = {"": 0} if torch.cuda.is_available() else {"": "cpu"}
+    bb = LlamaModel.from_pretrained(
+        src,
+        quantization_config=qcfg,
+        dtype=compute_dtype,
+        attn_implementation="sdpa",
+        device_map=device_map,
+    ).eval()
+    bb.save_pretrained(dst, safe_serialization=True)
+    del bb
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    # 3. Strip redundant `embed_tokens.weight` from single or sharded HF safetensors
+    _strip_embed_tokens_from_hf_dir(dst)
+
+    # 4. Unquantized pure-FP32 head (+ optional pure-FP32 Expectile safety policy) & tokenizer files
+    save_v1_heads_safetensors(head, dst / "fovea_heads.safetensors")
+    has_policy = policy is not None
+    if policy is not None:
+        policy.save(dst / "fovea_policy.safetensors")
+    _copy_tokenizer_files(src, dst)
+
+    cal = dict(calibration or {})
+    cal.setdefault("exists_temp", float(head.cfg.exists_temp))
+    cal.setdefault("exists_bias", float(getattr(head.cfg, "exists_bias", 0.0)))
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "format": "fovea_bundle_v1",
+        "model_id": model_id,
+        "backbone_format": "bnb_nf4",
+        "embed_file": "embed_int8.safetensors",
+        "heads_file": "fovea_heads.safetensors",
+        "bidir_from_layer": int(bidir_from_layer),
+        "fp16_down_layers": skip_layers,
+        "bnb_4bit_quant_type": "nf4",
+        "bnb_4bit_use_double_quant": True,
+        "max_native_tokens": int(max_native_tokens),
+        "head_config": head.cfg.to_dict(),
+        "calibration": cal,
+    }
+    if has_policy:
+        manifest["policy_file"] = "fovea_policy.safetensors"
+    (dst / MANIFEST_FILENAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    write_bundle_sha256sums(dst)
+    return manifest
+
+
 __all__ = [
     "MANIFEST_FILENAME",
     "MmapInt8EmbeddingModule",
     "NF4_QUANT_MAP",
     "SafeOpenInt8Embedding",
+    "apply_offline_swiglu_smooth",
     "is_fovea_bundle_v1",
     "load_policy_from_bundle",
     "load_v1_head_from_bundle",
     "make_nested_quant_map",
     "pack_hf_model_to_bundle_bnb_int8",
+    "pack_hf_model_to_bundle_bnb_nf4",
     "pack_hf_model_to_bundle_v1",
     "pack_hf_model_to_bundle_w8a8",
     "quantize_embed_int8",

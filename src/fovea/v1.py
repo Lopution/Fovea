@@ -42,14 +42,14 @@ def size_bucket_index(n_lines: int, *, arch_version: int = 1) -> int:
     return idx
 
 
-def bounded_xwin_penalty_np(e_w_logit: float) -> float:
-    """Bounded cross-window suppression penalty `1.5 * sigmoid(-e_w)` (eliminates unbounded multi-hop drop)."""
-    return float(1.5 / (1.0 + math.exp(max(min(float(e_w_logit), 30.0), -30.0))))
+def bounded_xwin_penalty_np(e_w_logit: float, *, scale: float = 0.75) -> float:
+    """Bounded cross-window suppression penalty `scale * sigmoid(-e_w)` (default 0.75 avoids double suppression)."""
+    return float(scale / (1.0 + math.exp(max(min(float(e_w_logit), 30.0), -30.0))))
 
 
-def bounded_xwin_penalty_torch(e_w_logit: torch.Tensor) -> torch.Tensor:
-    """Differentiable bounded cross-window suppression penalty `1.5 * sigmoid(-e_w)`."""
-    return 1.5 * torch.sigmoid(-e_w_logit)
+def bounded_xwin_penalty_torch(e_w_logit: torch.Tensor, *, scale: float = 0.75) -> torch.Tensor:
+    """Differentiable bounded cross-window suppression penalty `scale * sigmoid(-e_w)`."""
+    return float(scale) * torch.sigmoid(-e_w_logit)
 
 
 def extract_universal_layout_feats(

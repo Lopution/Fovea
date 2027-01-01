@@ -98,9 +98,11 @@ def load_nanbeige_as_native_llama(
             attn_implementation=attn_implementation,
             low_cpu_mem_usage=True,
         )
-        if hasattr(model, "rotary_emb") and hasattr(model.rotary_emb, "inv_freq"):
-            if model.rotary_emb.inv_freq.dtype != torch.float32:
-                model.rotary_emb.inv_freq = model.rotary_emb.inv_freq.to(torch.float32)
+        if hasattr(model, "rotary_emb"):
+            for rope_attr in ("inv_freq", "original_inv_freq"):
+                buf = getattr(model.rotary_emb, rope_attr, None)
+                if isinstance(buf, torch.Tensor) and buf.dtype != torch.float32:
+                    setattr(model.rotary_emb, rope_attr, buf.to(torch.float32))
         return model
 
     rp = getattr(cfg, "rope_parameters", None) or {}
@@ -143,15 +145,19 @@ def load_nanbeige_as_native_llama(
             nk = k[len("model."):] if k.startswith("model.") else k
             state[nk] = v
 
-    def _cast_params_keep_fp32_rope(m: LlamaModel) -> LlamaModel:
-        inv_freq_fp32 = (
-            m.rotary_emb.inv_freq.detach().to(torch.float32).clone()
-            if (hasattr(m, "rotary_emb") and hasattr(m.rotary_emb, "inv_freq"))
-            else None
-        )
-        m.to(dtype=dtype)
-        if inv_freq_fp32 is not None:
-            m.rotary_emb.inv_freq = inv_freq_fp32
+    def _instantiate_native_llama() -> LlamaModel:
+        """Instantiate `LlamaModel` directly in target `dtype` (halves CPU RAM peak) while keeping RoPE in FP32."""
+        prev_dtype = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(dtype)
+            m = LlamaModel(llama_cfg)
+        finally:
+            torch.set_default_dtype(prev_dtype)
+        if hasattr(m, "rotary_emb"):
+            for rope_attr in ("inv_freq", "original_inv_freq"):
+                buf = getattr(m.rotary_emb, rope_attr, None)
+                if isinstance(buf, torch.Tensor) and buf.dtype != torch.float32:
+                    setattr(m.rotary_emb, rope_attr, buf.to(torch.float32))
         return m
 
     if qlora:
@@ -159,7 +165,7 @@ def load_nanbeige_as_native_llama(
         slug = "".join(c if c.isalnum() else "_" for c in str(base_model))[-48:]
         tmp_dir = Path(f"/tmp/fovea_llama_{slug}")
         if not (tmp_dir / "config.json").is_file():
-            m_cpu = _cast_params_keep_fp32_rope(LlamaModel(llama_cfg))
+            m_cpu = _instantiate_native_llama()
             missing, unexpected = m_cpu.load_state_dict(state, strict=True)
             assert not missing and not unexpected, f"Weight map mismatch: {missing} / {unexpected}"
             tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -177,7 +183,7 @@ def load_nanbeige_as_native_llama(
             device_map="auto",
         )
 
-    model = _cast_params_keep_fp32_rope(LlamaModel(llama_cfg))
+    model = _instantiate_native_llama()
     missing, unexpected = model.load_state_dict(state, strict=True)
     assert not missing and not unexpected, f"Weight map mismatch: {missing} / {unexpected}"
     del state

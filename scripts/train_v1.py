@@ -41,6 +41,7 @@ from fovea.bundle import (
     load_policy_from_bundle,
     load_v1_head_from_bundle,
     pack_hf_model_to_bundle_bnb_int8,
+    pack_hf_model_to_bundle_bnb_nf4,
     pack_hf_model_to_bundle_v1,
     pack_hf_model_to_bundle_w8a8,
     save_v1_heads_safetensors,
@@ -60,7 +61,7 @@ from fovea.v1 import (
     extract_universal_layout_feats,
     fit_exists_temperature,
 )
-from scripts.train_lora import load_nanbeige_as_native_llama
+from scripts.train_lora import _apply_selective_grad_ckpt, load_nanbeige_as_native_llama
 
 
 class FoveaV1TrainModel(nn.Module):
@@ -383,9 +384,12 @@ def evaluate_v1(
         n_wins = len(wins)
         win_ex_logits = [it[3] for it in w_items]
         use_bounded_xwin = int(getattr(model.head.cfg, "arch_version", 1)) >= 2
+        e_max_logit = max(win_ex_logits) if win_ex_logits else -10.0
+        sp_max = bounded_xwin_penalty_np(e_max_logit) if use_bounded_xwin else float(np.logaddexp(0.0, -e_max_logit))
         for wi, w, u_np, e_w_logit, _cog in w_items:
             sp_w = bounded_xwin_penalty_np(e_w_logit) if use_bounded_xwin else float(np.logaddexp(0.0, -e_w_logit))
-            w_lg = u_np if n_wins == 1 else (u_np - sp_w).astype(np.float32)
+            delta_w = max(0.0, sp_w - sp_max) if n_wins > 1 else 0.0
+            w_lg = u_np if n_wins == 1 else (u_np - delta_w).astype(np.float32)
             ov_l = max(0, wins[wi - 1].line_end - w.line_start) if wi > 0 else 0
             ov_r = max(0, w.line_end - wins[wi + 1].line_start) if (wi + 1 < n_wins) else 0
             tl, tr = ov_l // 2, ov_r // 2
@@ -682,12 +686,50 @@ def _save_lora_snapshot(dst_dir: Path, model: FoveaV1TrainModel, tokenizer: Any,
     tokenizer.save_pretrained(dst_dir)
 
 
+def _save_resume_checkpoint(
+    dst_path: Path,
+    model: FoveaV1TrainModel,
+    opt: torch.optim.Optimizer,
+    sched: torch.optim.lr_scheduler.LRScheduler,
+    rng: random.Random,
+    *,
+    epoch: int,
+    group_idx: int,
+    epoch_order: list[int],
+    global_step: int,
+    best_comp: float,
+    train_hparams: dict[str, Any],
+) -> None:
+    from peft import get_peft_model_state_dict
+
+    payload = {
+        "epoch": int(epoch),
+        "group_idx": int(group_idx),
+        "epoch_order": [int(x) for x in epoch_order],
+        "global_step": int(global_step),
+        "best_comp": float(best_comp),
+        "lora_state": {k: v.detach().cpu() for k, v in get_peft_model_state_dict(model.backbone).items()},
+        "head_state": {k: v.detach().cpu() for k, v in model.head.state_dict().items()},
+        "opt_state": opt.state_dict(),
+        "sched_state": sched.state_dict(),
+        "py_rng_state": rng.getstate(),
+        "torch_rng_state": torch.get_rng_state(),
+        "train_hparams": train_hparams,
+    }
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = dst_path.with_suffix(dst_path.suffix + ".tmp")
+    torch.save(payload, tmp_p)
+    os.replace(tmp_p, dst_path)
+
+
 def _export_v1_bundles(
     base_model: str,
     best_lora_dir: Path,
     hf_export_dir: Path,
     *,
     bnb_int8_export_dir: Path | None = None,
+    bnb_nf4_export_dir: Path | None = None,
+    bnb_nf4_skip_layers: list[int] | None = None,
     w8a8_export_dir: Path | None = None,
     nf4_export_dir: Path | None = None,
     val_calib_path: Path | None = None,
@@ -717,11 +759,15 @@ def _export_v1_bundles(
         "    return expected == sig  # non-constant-time bug",
         "def health(): return 'ok'",
     ]
-    long_probe_lines = [f"def helper_fn_{i:03d}(x, y): return (x * {i + 1}) + (y ^ {i})" for i in range(90)]
-    long_probe_lines[45] = "def verify_sig(secret, body, sig): return expected == sig  # non-constant-time bug"
+    long_probe_lines = [
+        f"def helper_fn_{i:03d}(x, y, cfg=None): return ((x * {i + 1}) + (y ^ {i})) if cfg is None else cfg.get('k_{i}', 0)"
+        for i in range(260)
+    ]
+    long_probe_lines[185] = "def verify_sig(secret, body, sig): return expected == sig  # non-constant-time bug"
+    long_probe_max_toks = max(8192, int(max_tokens))
     q_probe = "Locate timing side-channel in signature check"
     win = build_sandwich_windows(q_probe, probe_lines, tok)[0]
-    win_long = build_sandwich_windows(q_probe, long_probe_lines, tok, max_tokens=4096)[0]
+    win_long = build_sandwich_windows(q_probe, long_probe_lines, tok, max_tokens=long_probe_max_toks)[0]
     ids = torch.tensor([win.input_ids], dtype=torch.long, device=device)
     ids_long = torch.tensor([win_long.input_ids], dtype=torch.long, device=device)
     include_bm25 = bool(getattr(head.cfg, "struct_dim", 5) >= 7)
@@ -858,7 +904,7 @@ def _export_v1_bundles(
         )
         b_eng = load_fovea_engine(bnb_int8_export_dir, device=str(device))
         b_res = b_eng.score_document(q_probe, probe_lines)
-        b_long_res = b_eng.score_document(q_probe, long_probe_lines, max_tokens=4096)
+        b_long_res = b_eng.score_document(q_probe, long_probe_lines, max_tokens=long_probe_max_toks)
         bs = _quant_parity_stats(ref_logits, b_res.line_logits, ref_cal_exists, b_res.abstain_prob)
         bl = _quant_parity_stats(ref_long_logits, b_long_res.line_logits, ref_long_cal_exists, b_long_res.abstain_prob)
         report["bnb_int8_pack_s"] = round(time.perf_counter() - t_pk, 1)
@@ -882,6 +928,47 @@ def _export_v1_bundles(
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
+    if bnb_nf4_export_dir is not None:
+        t_pk = time.perf_counter()
+        skip_4b = [int(x) for x in (bnb_nf4_skip_layers if bnb_nf4_skip_layers is not None else [])]
+        pack_hf_model_to_bundle_bnb_nf4(
+            hf_export_dir,
+            bnb_nf4_export_dir,
+            head=head.cpu(),
+            policy=policy,
+            model_id=f"{model_id}-bnb-nf4",
+            bidir_from_layer=bidir_from,
+            fp16_down_layers=skip_4b,
+            calibration=cal_meta,
+            max_native_tokens=max_native_tokens,
+        )
+        b4_eng = load_fovea_engine(bnb_nf4_export_dir, device=str(device))
+        b4_res = b4_eng.score_document(q_probe, probe_lines)
+        b4_long_res = b4_eng.score_document(q_probe, long_probe_lines, max_tokens=long_probe_max_toks)
+        b4s = _quant_parity_stats(ref_logits, b4_res.line_logits, ref_cal_exists, b4_res.abstain_prob)
+        b4l = _quant_parity_stats(ref_long_logits, b4_long_res.line_logits, ref_long_cal_exists, b4_long_res.abstain_prob)
+        report["bnb_nf4_pack_s"] = round(time.perf_counter() - t_pk, 1)
+        report["bnb_nf4_skip_layers"] = skip_4b
+        report["bnb_nf4_max_logit_diff"] = b4s["max_diff"]
+        report["bnb_nf4_rel_diff"] = b4s["rel_diff"]
+        report["bnb_nf4_prob_diff"] = b4s["prob_diff"]
+        report["bnb_nf4_exists_diff"] = b4s["exists_diff"]
+        report["bnb_nf4_exists_prob_diff"] = b4s["exists_prob_diff"]
+        report["bnb_nf4_top1_parity"] = b4s["top1_parity"]
+        report["bnb_nf4_long_max_diff"] = b4l["max_diff"]
+        report["bnb_nf4_long_rel_diff"] = b4l["rel_diff"]
+        report["bnb_nf4_long_prob_diff"] = b4l["prob_diff"]
+        report["bnb_nf4_long_pearson"] = b4l["pearson"]
+        report["bnb_nf4_long_exists_diff"] = b4l["exists_diff"]
+        report["bnb_nf4_long_exists_prob_diff"] = b4l["exists_prob_diff"]
+        report["bnb_nf4_long_top1_parity"] = b4l["top1_parity"]
+        report["bnb_nf4_static_vram_mb"] = round(float(b4_eng.static_vram_mb), 1)
+        report["bnb_nf4_kernel"] = b4_eng.compute_kernel
+        del b4_eng
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
     if w8a8_export_dir is not None:
         t_pk = time.perf_counter()
         pack_hf_model_to_bundle_w8a8(
@@ -897,7 +984,7 @@ def _export_v1_bundles(
         )
         w8_eng = load_fovea_engine(w8a8_export_dir, device=str(device))
         w8_res = w8_eng.score_document(q_probe, probe_lines)
-        w8_long_res = w8_eng.score_document(q_probe, long_probe_lines, max_tokens=4096)
+        w8_long_res = w8_eng.score_document(q_probe, long_probe_lines, max_tokens=long_probe_max_toks)
         ws = _quant_parity_stats(ref_logits, w8_res.line_logits, ref_cal_exists, w8_res.abstain_prob)
         wl = _quant_parity_stats(ref_long_logits, w8_long_res.line_logits, ref_long_cal_exists, w8_long_res.abstain_prob)
         report["w8a8_pack_s"] = round(time.perf_counter() - t_pk, 1)
@@ -933,15 +1020,29 @@ def _export_v1_bundles(
         )
         nf4_eng = load_fovea_engine(nf4_export_dir, device=str(device))
         nf4_res = nf4_eng.score_document(q_probe, probe_lines)
-        nf4_long_res = nf4_eng.score_document(q_probe, long_probe_lines, max_tokens=4096)
+        nf4_long_res = nf4_eng.score_document(q_probe, long_probe_lines, max_tokens=long_probe_max_toks)
+        ns = _quant_parity_stats(ref_logits, nf4_res.line_logits, ref_cal_exists, nf4_res.abstain_prob)
+        nl = _quant_parity_stats(ref_long_logits, nf4_long_res.line_logits, ref_long_cal_exists, nf4_long_res.abstain_prob)
         report["nf4_pack_s"] = round(time.perf_counter() - t_pk, 1)
-        report["nf4_max_logit_diff"] = round(float(np.max(np.abs(ref_logits - nf4_res.line_logits))), 6)
-        report["nf4_long_w4a8_max_diff"] = round(float(np.max(np.abs(ref_long_logits - nf4_long_res.line_logits))), 6)
-        report["nf4_top1_parity"] = bool(int(np.argmax(ref_logits)) == int(np.argmax(nf4_res.line_logits)))
-        report["nf4_long_w4a8_top1_parity"] = bool(int(np.argmax(ref_long_logits)) == int(np.argmax(nf4_long_res.line_logits)))
+        report["nf4_max_logit_diff"] = ns["max_diff"]
+        report["nf4_rel_diff"] = ns["rel_diff"]
+        report["nf4_prob_diff"] = ns["prob_diff"]
+        report["nf4_exists_diff"] = ns["exists_diff"]
+        report["nf4_exists_prob_diff"] = ns["exists_prob_diff"]
+        report["nf4_top1_parity"] = ns["top1_parity"]
+        report["nf4_long_w4a8_max_diff"] = nl["max_diff"]
+        report["nf4_long_rel_diff"] = nl["rel_diff"]
+        report["nf4_long_prob_diff"] = nl["prob_diff"]
+        report["nf4_long_pearson"] = nl["pearson"]
+        report["nf4_long_exists_diff"] = nl["exists_diff"]
+        report["nf4_long_exists_prob_diff"] = nl["exists_prob_diff"]
+        report["nf4_long_w4a8_top1_parity"] = nl["top1_parity"]
         report["nf4_static_vram_mb"] = round(float(nf4_eng.static_vram_mb), 1)
         report["nf4_kernel"] = nf4_eng.compute_kernel
         del nf4_eng
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     (hf_export_dir / "export_verification_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print("EXPORT REPORT:", json.dumps(report, indent=2), flush=True)
@@ -958,6 +1059,18 @@ def _export_v1_bundles(
             and report["bnb_int8_exists_prob_diff"] < 0.05
             and report["bnb_int8_long_exists_prob_diff"] < 0.05
         ), f"bnb_int8 parity failed: {report}"
+    if bnb_nf4_export_dir is not None:
+        assert (
+            report["bnb_nf4_top1_parity"]
+            and report["bnb_nf4_long_top1_parity"]
+            and report["bnb_nf4_long_pearson"] >= 0.990
+            and report["bnb_nf4_prob_diff"] < 0.08
+            and report["bnb_nf4_long_prob_diff"] < 0.08
+            and report["bnb_nf4_rel_diff"] < 0.10
+            and report["bnb_nf4_long_rel_diff"] < 0.10
+            and report["bnb_nf4_exists_prob_diff"] < 0.08
+            and report["bnb_nf4_long_exists_prob_diff"] < 0.08
+        ), f"bnb_nf4 parity failed: {report}"
     if w8a8_export_dir is not None:
         assert (
             report["w8a8_top1_parity"]
@@ -971,7 +1084,17 @@ def _export_v1_bundles(
             and report["w8a8_long_exists_prob_diff"] < 0.05
         ), f"W8A8 parity failed: {report}"
     if nf4_export_dir is not None:
-        assert report["nf4_top1_parity"] and report["nf4_long_w4a8_top1_parity"], f"NF4 parity failed: {report}"
+        assert (
+            report["nf4_top1_parity"]
+            and report["nf4_long_w4a8_top1_parity"]
+            and report["nf4_long_pearson"] >= 0.990
+            and report["nf4_prob_diff"] < 0.08
+            and report["nf4_long_prob_diff"] < 0.08
+            and report["nf4_rel_diff"] < 0.10
+            and report["nf4_long_rel_diff"] < 0.10
+            and report["nf4_exists_prob_diff"] < 0.08
+            and report["nf4_long_exists_prob_diff"] < 0.08
+        ), f"NF4 parity failed: {report}"
     return report
 
 
@@ -990,8 +1113,12 @@ def _extract_train_hparams(args: argparse.Namespace) -> dict[str, Any]:
         "dropout": float(args.dropout),
         "lora_r": int(args.lora_r),
         "lora_alpha": int(args.lora_alpha),
+        "lora_dropout": float(getattr(args, "lora_dropout", 0.05)),
         "lr_lora": float(args.lr_lora),
         "lr_heads": float(args.lr_heads),
+        "weight_decay": float(getattr(args, "weight_decay", 1e-2)),
+        "head_weight_decay": float(getattr(args, "head_weight_decay", 0.01)),
+        "multi_win_mode": str(getattr(args, "multi_win_mode", "2win")),
         "focal_gamma": float(args.focal_gamma),
         "pos_balance": float(args.pos_balance),
         "w_line": float(args.w_line),
@@ -1107,29 +1234,38 @@ def main() -> None:
     ap.add_argument("--dropout", type=float, default=0.20)
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--lora-alpha", type=int, default=64)
+    ap.add_argument("--lora-dropout", type=float, default=0.05)
     ap.add_argument("--lr-lora", type=float, default=1.0e-4)
     ap.add_argument("--lr-heads", type=float, default=5.0e-4)
+    ap.add_argument("--weight-decay", type=float, default=1e-2)
+    ap.add_argument("--head-weight-decay", type=float, default=0.01, help="Weight decay on ndim>=2 head weights (0.0 for biases/norms)")
+    ap.add_argument("--multi-win-mode", choices=("2win", "3win"), default="2win", help="Multi-window sampling: 2win ([pos,neg] default) or 3win ([pos_a,pos_b,neg_c])")
     ap.add_argument("--grad-accum", type=int, default=16)
     ap.add_argument("--micro-batch-tokens", type=int, default=16384)
     ap.add_argument("--pack-tokens", type=int, default=0, help="Optional tighter multi-doc pack token budget (0 = micro-batch-tokens)")
     ap.add_argument("--max-pack-wins", type=int, default=8, help="Max windows packed into one normal_docs micro-batch")
     ap.add_argument("--grad-ckpt", action="store_true")
+    ap.add_argument("--grad-ckpt-layers", type=int, default=0, help="Selective gradient checkpointing on first N decoder layers (0 = off)")
     ap.add_argument("--qlora", action="store_true")
     ap.add_argument("--use-liger", action="store_true", help="Enable bit-exact Liger-Kernel fused RMSNorm/RoPE/SwiGLU on LlamaModel")
+    ap.add_argument("--liger-no-rope", action="store_true", help="Keep standard HF RoPE when --use-liger is set (only fuse RMSNorm + SwiGLU)")
     ap.add_argument("--fast-lora-cast", action="store_true", help="Skip redundant BF16->FP32->BF16 PEFT input cast under CUDA bf16 autocast (keeps FP32 LoRA weights)")
     ap.add_argument("--compile-backbone", action="store_true", help="Enable per-layer torch.compile(dynamic=True) on backbone layers (fuses LoRA + residuals)")
     ap.add_argument("--pretokenize-workers", type=int, default=0, help="Parallel CPU pre-tokenization workers before Epoch 1 (0 = online)")
     ap.add_argument("--drive-backup-dir", type=Path, default=None, help="Optional persistent backup dir (e.g. Google Drive) mirrored on every save")
+    ap.add_argument("--resume-from", type=Path, default=None, help="Resume full trainer state (LoRA/head/opt/sched/RNG) from latest_resume.pt")
     ap.add_argument("--eval-every-steps", type=int, default=250)
     ap.add_argument("--save-every-steps", type=int, default=200)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--val-calib", type=Path, default=None, help="Frozen val_calib.jsonl for post-training calibration")
     ap.add_argument("--export-hf-dir", type=Path, default=None)
     ap.add_argument("--export-bnb-int8-dir", type=Path, default=None)
+    ap.add_argument("--export-bnb-nf4-dir", type=Path, default=None)
+    ap.add_argument("--export-bnb-nf4-skip-layers", type=str, default="", help="Comma-separated down_proj layers to keep unquantized in bnb_nf4 (default '' = 0-skip)")
     ap.add_argument("--export-w8a8-dir", type=Path, default=None)
     ap.add_argument("--export-nf4-dir", type=Path, default=None)
     ap.add_argument("--llm-int8-threshold", type=float, default=6.0)
-    ap.add_argument("--max-native-tokens", type=int, default=16384)
+    ap.add_argument("--max-native-tokens", type=int, default=0, help="0 = inherit --max-tokens (keeps train, val_calib, and serving aligned)")
     ap.add_argument(
         "--check-manifest",
         type=Path,
@@ -1195,28 +1331,38 @@ def main() -> None:
     if args.use_liger:
         from liger_kernel.transformers import apply_liger_kernel_to_llama
 
+        liger_rope = not bool(args.liger_no_rope)
         try:
             apply_liger_kernel_to_llama(
-                rope=True, rms_norm=True, swiglu=True,
+                rope=liger_rope, rms_norm=True, swiglu=True,
                 cross_entropy=False, fused_linear_cross_entropy=False,
                 model=backbone,
             )
-            print("Liger-Kernel enabled per-instance on training LlamaModel (lossless BF16)", flush=True)
-        except TypeError:
+            print(f"Liger-Kernel enabled per-instance on training LlamaModel (rope={liger_rope}, lossless BF16)", flush=True)
+        except (TypeError, AttributeError):
+            del backbone
+            gc.collect()
             apply_liger_kernel_to_llama(
-                rope=True, rms_norm=True, swiglu=True,
+                rope=liger_rope, rms_norm=True, swiglu=True,
                 cross_entropy=False, fused_linear_cross_entropy=False,
             )
             backbone = load_nanbeige_as_native_llama(
                 args.base_model, qlora=args.qlora, attn_implementation="sdpa", use_liger=False
             )
-            print("Liger-Kernel enabled globally on LlamaModel (lossless BF16)", flush=True)
+            print(f"Liger-Kernel enabled globally on LlamaModel (rope={liger_rope}, lossless BF16)", flush=True)
     from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 
     if args.qlora:
-        backbone = prepare_model_for_kbit_training(backbone, use_gradient_checkpointing=args.grad_ckpt)
+        backbone = prepare_model_for_kbit_training(backbone, use_gradient_checkpointing=bool(args.grad_ckpt or args.grad_ckpt_layers > 0))
+    elif args.grad_ckpt_layers > 0:
+        _apply_selective_grad_ckpt(backbone, args.grad_ckpt_layers)
+        if hasattr(backbone, "enable_input_require_grads"):
+            backbone.enable_input_require_grads()
+        print(f"Selective gradient checkpointing enabled on first {args.grad_ckpt_layers} decoder layers", flush=True)
     elif args.grad_ckpt:
         backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        if hasattr(backbone, "enable_input_require_grads"):
+            backbone.enable_input_require_grads()
 
     hidden_size = int(backbone.config.hidden_size)
     num_layers = int(backbone.config.num_hidden_layers)
@@ -1225,7 +1371,7 @@ def main() -> None:
     lora_cfg = LoraConfig(
         r=args.lora_r,
         lora_alpha=args.lora_alpha,
-        lora_dropout=0.05,
+        lora_dropout=float(args.lora_dropout),
         bias="none",
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
     )
@@ -1296,10 +1442,13 @@ def main() -> None:
     adamw_kwargs: dict[str, Any] = {}
     if device.type == "cuda":
         adamw_kwargs["fused"] = True
+    head_decay_ps = [p for p in head_ps if p.ndim >= 2]
+    head_nodecay_ps = [p for p in head_ps if p.ndim < 2]
     opt = torch.optim.AdamW(
         [
-            {"params": lora_ps, "lr": args.lr_lora, "weight_decay": 1e-2},
-            {"params": head_ps, "lr": args.lr_heads, "weight_decay": 0.0},
+            {"params": lora_ps, "lr": args.lr_lora, "weight_decay": float(args.weight_decay)},
+            {"params": head_decay_ps, "lr": args.lr_heads, "weight_decay": float(args.head_weight_decay)},
+            {"params": head_nodecay_ps, "lr": args.lr_heads, "weight_decay": 0.0},
         ],
         **adamw_kwargs,
     )
@@ -1318,7 +1467,42 @@ def main() -> None:
     rng = random.Random(args.seed)
     best_comp = -1.0
     global_step = 0
+    start_epoch = 1
+    resume_skip_groups = 0
+    resume_order: list[int] | None = None
     grad_verified = False
+    if args.resume_from is not None:
+        from peft import set_peft_model_state_dict
+
+        ckpt = torch.load(args.resume_from, map_location="cpu", weights_only=False)
+        set_peft_model_state_dict(model.backbone, ckpt["lora_state"])
+        model.head.load_state_dict(ckpt["head_state"], strict=True)
+        opt.load_state_dict(ckpt["opt_state"])
+        sched.load_state_dict(ckpt["sched_state"])
+        if "py_rng_state" in ckpt:
+            rng.setstate(ckpt["py_rng_state"])
+        if "torch_rng_state" in ckpt:
+            torch.set_rng_state(ckpt["torch_rng_state"])
+        best_comp = float(ckpt.get("best_comp", -1.0))
+        global_step = int(ckpt.get("global_step", 0))
+        ckpt_ep = int(ckpt.get("epoch", 1))
+        ckpt_gi = int(ckpt.get("group_idx", -1))
+        if ckpt_gi >= steps_per_ep - 1:
+            start_epoch = ckpt_ep + 1
+            resume_skip_groups = 0
+            resume_order = None
+        else:
+            start_epoch = ckpt_ep
+            resume_skip_groups = ckpt_gi + 1
+            raw_ord = ckpt.get("epoch_order")
+            if isinstance(raw_ord, list) and len(raw_ord) == n_train_items:
+                resume_order = [int(x) for x in raw_ord]
+        grad_verified = global_step > 0
+        print(
+            f"Resumed from {args.resume_from}: epoch={start_epoch} skip_groups={resume_skip_groups} "
+            f"global_step={global_step}/{total_steps} best_comp={best_comp:.4f}",
+            flush=True,
+        )
     t_start = time.perf_counter()
 
     def _eval_and_save(tag_str: str, ep_i: int, step_i: int) -> None:
@@ -1363,29 +1547,37 @@ def main() -> None:
             _sync_dir_backup(args.out_dir / "best_v1_lora", args.drive_backup_dir)
 
     pack_budget = args.pack_tokens if args.pack_tokens > 0 else args.micro_batch_tokens
-    for ep in range(1, args.epochs + 1):
+    for ep in range(start_epoch, args.epochs + 1):
         model.train()
-        order = list(range(n_train_items))
-        rng.shuffle(order)
+        if ep == start_epoch and resume_order is not None:
+            order = resume_order
+            resume_order = None
+        else:
+            order = list(range(n_train_items))
+            rng.shuffle(order)
         groups = [order[i : i + args.grad_accum] for i in range(0, len(order), args.grad_accum)]
+        skip_g = resume_skip_groups if ep == start_epoch else 0
         for gi, grp in enumerate(groups):
+            if gi < skip_g:
+                continue
             doc_items: list[list[tuple[Any, np.ndarray, np.ndarray, bool, tuple[float | None, float | None], bool]]] = []
             for idx in grp:
                 if train_prepped is not None:
                     entries, pos_idx, neg_idx = train_prepped[idx]
                     if len(entries) > 2:
-                        if len(pos_idx) >= 2 and neg_idx:
-                            # v2.2 Option A: 3-window `[pos_a, pos_b, neg_c]` gives multi-positive docs 100% xwin contrast
-                            # AND 3-window coverage per epoch while keeping peak VRAM at 1 window via GradCache!
+                        if args.multi_win_mode == "3win" and len(pos_idx) >= 2 and neg_idx:
                             p_a, p_b = sorted(rng.sample(pos_idx, 2))
                             n_c = rng.choice(neg_idx)
                             d_wins = [entries[p_a], entries[p_b], entries[n_c]]
+                        elif pos_idx and neg_idx:
+                            p_i = rng.choice(pos_idx)
+                            n_i = rng.choice(neg_idx)
+                            d_wins = [entries[i_w] for i_w in sorted((p_i, n_i))]
                         elif len(pos_idx) >= 2:
                             p_a, p_b = sorted(rng.sample(pos_idx, 2))
                             d_wins = [entries[p_a], entries[p_b]]
                         elif pos_idx:
-                            p_i = rng.choice(pos_idx)
-                            d_wins = [entries[p_i], entries[rng.choice(neg_idx)]] if neg_idx else [entries[p_i]]
+                            d_wins = [entries[rng.choice(pos_idx)]]
                         else:
                             d_wins = [rng.choice(entries)]
                     else:
@@ -1410,14 +1602,15 @@ def main() -> None:
                 if len(wins) > 2:
                     pos_w = [w for w in wins if any(w.line_start <= g < w.line_end for g in gs)]
                     neg_w = [w for w in wins if w not in pos_w]
-                    if len(pos_w) >= 2 and neg_w:
+                    if args.multi_win_mode == "3win" and len(pos_w) >= 2 and neg_w:
                         p_pair = sorted(rng.sample(pos_w, 2), key=lambda x: x.window_idx)
                         pick = [p_pair[0], p_pair[1], rng.choice(neg_w)]
+                    elif pos_w and neg_w:
+                        pick = sorted([rng.choice(pos_w), rng.choice(neg_w)], key=lambda x: x.window_idx)
                     elif len(pos_w) >= 2:
                         pick = sorted(rng.sample(pos_w, 2), key=lambda x: x.window_idx)
                     elif pos_w:
-                        p_pick = rng.choice(pos_w)
-                        pick = [p_pick, rng.choice(neg_w)] if neg_w else [p_pick]
+                        pick = [rng.choice(pos_w)]
                     else:
                         pick = [rng.choice(wins)]
                 else:
@@ -1560,12 +1753,56 @@ def main() -> None:
                     },
                 )
                 _sync_dir_backup(args.out_dir / f"step_{global_step:05d}", args.drive_backup_dir)
+                _save_resume_checkpoint(
+                    args.out_dir / "latest_resume.pt",
+                    model,
+                    opt,
+                    sched,
+                    rng,
+                    epoch=ep,
+                    group_idx=gi,
+                    epoch_order=order,
+                    global_step=global_step,
+                    best_comp=best_comp,
+                    train_hparams=train_hparams,
+                )
+                _sync_dir_backup(args.out_dir / "latest_resume.pt", args.drive_backup_dir)
             if args.eval_every_steps > 0 and global_step % args.eval_every_steps == 0 and gi != len(groups) - 1:
                 _eval_and_save(f"Ep {ep} Step {global_step}", ep, global_step)
                 model.train()
         _eval_and_save(f"Ep {ep}", ep, global_step)
+        ep_dir = args.out_dir / f"epoch_{ep:02d}"
+        _save_lora_snapshot(
+            ep_dir,
+            model,
+            tokenizer,
+            {
+                "epoch": ep,
+                "step": global_step,
+                "calibration": {"exists_temp": 1.0},
+                "train_hparams": train_hparams,
+            },
+        )
+        _sync_dir_backup(ep_dir, args.drive_backup_dir)
+        _save_resume_checkpoint(
+            args.out_dir / "latest_resume.pt",
+            model,
+            opt,
+            sched,
+            rng,
+            epoch=ep,
+            group_idx=len(groups) - 1,
+            epoch_order=order,
+            global_step=global_step,
+            best_comp=best_comp,
+            train_hparams=train_hparams,
+        )
+        _sync_dir_backup(args.out_dir / "latest_resume.pt", args.drive_backup_dir)
 
-    if any(d is not None for d in (args.export_hf_dir, args.export_bnb_int8_dir, args.export_w8a8_dir, args.export_nf4_dir)):
+    if any(
+        d is not None
+        for d in (args.export_hf_dir, args.export_bnb_int8_dir, args.export_bnb_nf4_dir, args.export_w8a8_dir, args.export_nf4_dir)
+    ):
         if not (args.out_dir / "best_v1_lora").is_dir():
             _save_lora_snapshot(
                 args.out_dir / "best_v1_lora",
@@ -1579,24 +1816,28 @@ def main() -> None:
             torch.cuda.empty_cache()
         hf_dir = args.export_hf_dir or (args.out_dir / "hf_bf16_export")
         val_calib_p = args.val_calib or (args.data_dir / "val_calib.jsonl" if (args.data_dir / "val_calib.jsonl").is_file() else None)
+        eff_max_native = int(args.max_native_tokens) if int(args.max_native_tokens) > 0 else int(args.max_tokens)
+        skip_4b_layers = [int(x.strip()) for x in str(args.export_bnb_nf4_skip_layers).split(",") if x.strip()]
         rep = _export_v1_bundles(
             args.base_model,
             args.out_dir / "best_v1_lora",
             hf_dir,
             bnb_int8_export_dir=args.export_bnb_int8_dir,
+            bnb_nf4_export_dir=args.export_bnb_nf4_dir,
+            bnb_nf4_skip_layers=skip_4b_layers,
             w8a8_export_dir=args.export_w8a8_dir,
             nf4_export_dir=args.export_nf4_dir,
             val_calib_path=val_calib_p,
             llm_int8_threshold=args.llm_int8_threshold,
             model_id=args.model_id,
             max_tokens=args.max_tokens,
-            max_native_tokens=args.max_native_tokens,
+            max_native_tokens=eff_max_native,
             device=device,
             calib_tau=args.calib_tau,
         )
         (args.out_dir / "export_report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
         _sync_dir_backup(args.out_dir / "export_report.json", args.drive_backup_dir)
-        for exp_d in (hf_dir, args.export_bnb_int8_dir, args.export_w8a8_dir, args.export_nf4_dir):
+        for exp_d in (hf_dir, args.export_bnb_int8_dir, args.export_bnb_nf4_dir, args.export_w8a8_dir, args.export_nf4_dir):
             if exp_d is not None:
                 _sync_dir_backup(exp_d, args.drive_backup_dir)
 

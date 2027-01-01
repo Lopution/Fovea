@@ -385,7 +385,7 @@ async def _score_locked(
     lines: list[str],
     *,
     source: str = "",
-    max_tokens: int = 8192,
+    max_tokens: int | None = None,
     exit_layer: str | None = None,
     max_hops: int = 1,
     request: Request | None = None,
@@ -811,7 +811,7 @@ async def lifespan(_app: FastAPI):
         state.engine.static_vram_mb,
         state.engine.load_time_s,
     )
-    if state.idle_offload_s > 0 and state.engine.device in ("cuda", "mps", "xpu"):
+    if state.idle_offload_s > 0 and state.engine.device.split(":", 1)[0] in ("cuda", "mps", "xpu"):
         state.idle_task = asyncio.create_task(_idle_offload_loop())
     try:
         async with mcp_server.session_manager.run():
@@ -846,9 +846,17 @@ async def health() -> dict[str, Any]:
         "default_exit": getattr(eng, "exit_layer", state.exit_layer) if eng else state.exit_layer,
         "available_exits": exits,
         "quant": (
-            "bnb_int8"
-            if (eng and getattr(eng, "_is_bnb_int8", False))
-            else ("nf4" if (eng and eng.packed_checkpoint) else "none")
+            "bnb_nf4"
+            if (eng and getattr(eng, "_is_bnb_nf4", False))
+            else (
+                "bnb_int8"
+                if (eng and getattr(eng, "_is_bnb_int8", False))
+                else (
+                    "w8a8"
+                    if (eng and getattr(eng, "_backbone_format", "") == "int8_w8a8")
+                    else ("nf4" if (eng and eng.packed_checkpoint) else "none")
+                )
+            )
         ),
         "compute_kernel": eng.compute_kernel if eng else None,
         "packed_checkpoint": eng.packed_checkpoint if eng else False,
@@ -888,7 +896,7 @@ async def manual_offload_http() -> JSONResponse:
     return JSONResponse(
         status_code=200,
         content={
-            "offloaded": was_on_gpu,
+            "offloaded": bool(was_on_gpu and not eng.resident_on_gpu),
             "offload_ms": round(off_ms, 1),
             "resident_on_gpu": eng.resident_on_gpu,
             "current_vram_mb": alloc_mb,

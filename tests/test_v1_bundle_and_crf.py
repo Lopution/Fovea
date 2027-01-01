@@ -11,9 +11,15 @@ from transformers import LlamaConfig, LlamaModel
 
 from fovea.bundle import (
     MANIFEST_FILENAME,
+    SafeOpenInt8Embedding,
+    _hf_dir_has_embed_weight,
+    _strip_embed_tokens_from_hf_dir,
+    apply_offline_swiglu_smooth,
     is_fovea_bundle_v1,
+    pack_hf_model_to_bundle_bnb_nf4,
     pack_hf_model_to_bundle_v1,
     pack_hf_model_to_bundle_w8a8,
+    quantize_embed_int8,
     save_v1_heads_safetensors,
 )
 from fovea.prompt import build_sandwich_windows
@@ -21,6 +27,8 @@ from fovea.v1 import (
     FoveaV1Head,
     FoveaV1HeadConfig,
     FoveaV1Loss,
+    bounded_xwin_penalty_np,
+    bounded_xwin_penalty_torch,
     extract_policy_telemetry,
     extract_universal_layout_feats,
     fit_expectile_policy,
@@ -546,4 +554,260 @@ def test_train_v1_manifest_drift_guard(tmp_path: Path) -> None:
         check_manifest_drift(_mk_args(xwin_weight=0.15, lr_lora=8e-5), full_m, allow_diff={"lr_lora"})
     diffs = check_manifest_drift(_mk_args(xwin_weight=0.15, lr_lora=8e-5), full_m, allow_diff={"lr_lora", "xwin_weight"})
     assert diffs == {"lr_lora": (1.5e-4, 8e-5), "xwin_weight": (0.35, 0.15)}
+    with pytest.raises(ValueError, match="multi_win_mode"):
+        check_manifest_drift(_mk_args(multi_win_mode="3win"), full_m)
+
+
+def test_v2_3b_bundle_bnb_nf4_mmap_smooth_and_offload(tmp_path: Path) -> None:
+    """Verify true-mmap INT8 embed, sharded embed stripping, lossless SwiGLU smooth, and bnb_nf4 round-trip."""
+    from safetensors.torch import save_file as st_save
+
+    # 1. True OS-mmap SafeOpenInt8Embedding
+    torch.manual_seed(7)
+    raw_emb = torch.randn(64, 32, dtype=torch.float32)
+    emb_path = tmp_path / "embed_int8.safetensors"
+    st_save(quantize_embed_int8(raw_emb), str(emb_path))
+    emb = SafeOpenInt8Embedding(emb_path)
+    assert isinstance(emb._weight_i8, np.memmap)
+    ids = torch.tensor([[3, 17, 3, 42]], dtype=torch.long)
+    out_emb = emb.embed_to_device(ids, device="cpu", dtype=torch.float32)
+    assert out_emb.shape == (1, 4, 32)
+    assert float((out_emb[0, 0] - out_emb[0, 2]).abs().max()) == 0.0
+    assert float((out_emb[0, 1] - raw_emb[17]).abs().max()) < 0.06
+
+    # 2. Sharded HF directory embed_tokens stripping + header-only presence check
+    sharded = tmp_path / "sharded_hf"
+    sharded.mkdir()
+    w_emb = torch.randn(16, 8, dtype=torch.float16)
+    w_norm = torch.ones(8, dtype=torch.float16)
+    w_q = torch.randn(8, 8, dtype=torch.float16)
+    st_save({"embed_tokens.weight": w_emb, "norm.weight": w_norm}, str(sharded / "model-00001-of-00002.safetensors"))
+    st_save({"layers.0.self_attn.q_proj.weight": w_q}, str(sharded / "model-00002-of-00002.safetensors"))
+    orig_total = (w_emb.numel() + w_norm.numel() + w_q.numel()) * 2
+    (sharded / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": orig_total},
+                "weight_map": {
+                    "embed_tokens.weight": "model-00001-of-00002.safetensors",
+                    "norm.weight": "model-00001-of-00002.safetensors",
+                    "layers.0.self_attn.q_proj.weight": "model-00002-of-00002.safetensors",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _hf_dir_has_embed_weight(sharded) is True
+    _strip_embed_tokens_from_hf_dir(sharded)
+    assert _hf_dir_has_embed_weight(sharded) is False
+    idx_after = json.loads((sharded / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    assert "embed_tokens.weight" not in idx_after["weight_map"]
+    assert idx_after["weight_map"]["norm.weight"] == "model-00001-of-00002.safetensors"
+    assert idx_after["metadata"]["total_size"] == orig_total - w_emb.numel() * 2
+
+    # 3. Lossless offline SwiGLU smoothing (`W_up /= s`, `W_down *= s`) preserves exact forward output
+    lcfg = LlamaConfig(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        max_position_embeddings=256,
+        tie_word_embeddings=False,
+    )
+    bb = LlamaModel(lcfg).to(torch.float32).eval()
+    probe_ids = torch.randint(0, 256, (1, 24), dtype=torch.long)
+    with torch.no_grad():
+        y_before = bb(input_ids=probe_ids, use_cache=False).last_hidden_state.clone()
+    scales = {0: torch.empty(256).uniform_(0.25, 4.0), 1: torch.empty(256).uniform_(0.25, 4.0)}
+    apply_offline_swiglu_smooth(bb, scales)
+    with torch.no_grad():
+        y_after = bb(input_ids=probe_ids, use_cache=False).last_hidden_state.clone()
+    assert float((y_before - y_after).abs().max()) < 1e-5
+
+    # 4. bnb_nf4 pack + zero-spike load + Params4bit CPU offload/wake bit-exact parity (CUDA)
+    if torch.cuda.is_available():
+        tok = _ZeroBosTokenizer()
+        hcfg = FoveaV1HeadConfig(
+            hidden_size=128,
+            d_model=32,
+            num_heads=4,
+            num_layers=1,
+            struct_dim=7,
+            dropout=0.0,
+            bidir_from_layer=0,
+            layer_tag="L2",
+            arch_version=2,
+            aux_layers=(1,),
+        )
+        head = FoveaV1Head(hcfg).eval()
+        hf_dir = tmp_path / "hf_src"
+        nf4_dir = tmp_path / "bnb_nf4_out"
+        hf_dir.mkdir()
+        bb.to(torch.float16).save_pretrained(hf_dir, safe_serialization=True)
+        tok.save_pretrained(hf_dir)
+        man = pack_hf_model_to_bundle_bnb_nf4(
+            hf_dir,
+            nf4_dir,
+            head=head,
+            model_id="test-3b-bnb-nf4",
+            bidir_from_layer=0,
+            fp16_down_layers=[],
+            max_native_tokens=16384,
+        )
+        assert man["backbone_format"] == "bnb_nf4" and is_fovea_bundle_v1(nf4_dir)
+        assert not _hf_dir_has_embed_weight(nf4_dir)
+
+        import fovea.nf4_engine as eng_mod
+
+        orig_at = eng_mod.AutoTokenizer
+        try:
+            class _FakeAT:
+                @staticmethod
+                def from_pretrained(*_a, **_kw):
+                    return tok
+
+            eng_mod.AutoTokenizer = _FakeAT  # type: ignore[assignment]
+            eng = eng_mod.load_fovea_engine(nf4_dir, device="cuda:0")
+            assert eng._is_bnb_nf4 and eng.max_native_tokens == 16384
+            lines = ["import os", "def verify(a, b):", "    return a == b", "# ok"]
+            r1 = eng.score_document("find verify bug", lines)
+            off_ms = eng.offload_resident_to_cpu()
+            assert off_ms >= 0.0 and not eng.resident_on_gpu
+            assert torch.cuda.memory_allocated() / (1024 * 1024) < 1.0
+            r2 = eng.score_document("find verify bug", lines)
+            assert eng.resident_on_gpu
+            assert float(np.max(np.abs(r1.line_logits - r2.line_logits))) < 1e-6
+        finally:
+            eng_mod.AutoTokenizer = orig_at
+
+
+def test_v2_xwin_relative_stitching_and_server_contract(tmp_path: Path) -> None:
+    """Verify 0.75 xwin penalty cap, relative delta_w logit/prob alignment, aux fail-loud, and server contracts."""
+    import asyncio
+    import pytest
+    import fovea.server as srv
+
+    # 1. Bounded xwin cap = 0.75
+    assert abs(bounded_xwin_penalty_np(-30.0) - 0.75) < 1e-4
+    assert abs(float(bounded_xwin_penalty_torch(torch.tensor(-30.0)).item()) - 0.75) < 1e-4
+    assert abs(bounded_xwin_penalty_np(0.0) - 0.375) < 1e-6
+
+    # 2. Multi-window relative delta_w alignment: line_probs == sigmoid(line_logits) even across >=2 windows
+    torch.manual_seed(11)
+    lcfg = LlamaConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=512,
+        tie_word_embeddings=False,
+    )
+    bb = LlamaModel(lcfg).to(torch.float32).eval()
+    hcfg = FoveaV1HeadConfig(
+        hidden_size=64,
+        d_model=16,
+        num_heads=4,
+        num_layers=1,
+        struct_dim=7,
+        dropout=0.0,
+        bidir_from_layer=0,
+        layer_tag="L2",
+        arch_version=2,
+        aux_layers=(1,),
+    )
+    head = FoveaV1Head(hcfg).eval()
+    tok = _ZeroBosTokenizer()
+    bdir = tmp_path / "xwin_bundle"
+    bdir.mkdir()
+    bb.save_pretrained(bdir, safe_serialization=True)
+    tok.save_pretrained(bdir)
+    save_v1_heads_safetensors(head, bdir / "fovea_heads.safetensors")
+    (bdir / MANIFEST_FILENAME).write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "format": "fovea_bundle_v1",
+                "model_id": "test-xwin",
+                "backbone_format": "hf_bf16",
+                "heads_file": "fovea_heads.safetensors",
+                "bidir_from_layer": 0,
+                "max_native_tokens": 128,
+                "head_config": hcfg.to_dict(),
+                "calibration": {"exists_temp": 1.0, "exists_bias": 0.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    import fovea.nf4_engine as eng_mod
+
+    orig_at = eng_mod.AutoTokenizer
+    try:
+        class _FakeAT:
+            @staticmethod
+            def from_pretrained(*_a, **_kw):
+                return tok
+
+        eng_mod.AutoTokenizer = _FakeAT  # type: ignore[assignment]
+        eng = eng_mod.load_fovea_engine(bdir, device="cpu", dtype="fp32")
+        assert eng.max_native_tokens == 128
+        many_lines = [f"def fn_{i:02d}(x): return x + {i}" for i in range(28)]
+        res = eng.score_document("find fn_20", many_lines)  # inherits max_native_tokens=128 -> >=2 windows
+        assert res.windows_scored >= 2 and res.line_probs is not None
+        expected_probs = 1.0 / (1.0 + np.exp(-np.clip(res.line_logits.astype(np.float64), -30.0, 30.0)))
+        assert float(np.max(np.abs(res.line_probs - expected_probs))) < 1e-5
+
+        # 3. Missing aux_layers fails loudly instead of silently passing truncated list
+        eng.heads.cfg.aux_layers = (99,)
+        with pytest.raises(RuntimeError, match="Missing aux_layers"):
+            eng.score_document("find fn_20", many_lines[:3])
+    finally:
+        eng_mod.AutoTokenizer = orig_at
+
+    # 4. Server /health quant reporting & /v1/offload truthfulness when engine stays on GPU
+    class _StubEng:
+        backend_name = "fovea"
+        model_id = "stub"
+        model_dir = Path("/tmp")
+        device = "cuda:0"
+        dtype = torch.float16
+        exit_layer = "L22"
+        available_exits = ["L22"]
+        compute_kernel = "bnb_int8_fp16"
+        packed_checkpoint = False
+        _is_bnb_int8 = True
+        _is_bnb_nf4 = False
+        _backbone_format = "bnb_int8"
+        resident_on_gpu = True
+        offload_count = 0
+        last_wake_ms = 0.0
+        load_time_s = 1.0
+        static_vram_mb = 650.0
+
+        def offload_resident_to_cpu(self) -> float:
+            return 0.0  # bnb_int8 refuses offload
+
+    prev_eng, prev_lock = srv.state.engine, srv.state.lock
+    try:
+        srv.state.engine = _StubEng()  # type: ignore[assignment]
+        srv.state.lock = asyncio.Lock()
+        h_int8 = asyncio.run(srv.health())
+        assert h_int8["quant"] == "bnb_int8"
+        resp = asyncio.run(srv.manual_offload_http())
+        body = json.loads(resp.body.decode("utf-8"))
+        assert body["offloaded"] is False and body["resident_on_gpu"] is True
+
+        srv.state.engine._is_bnb_int8 = False
+        srv.state.engine._is_bnb_nf4 = True
+        h_nf4 = asyncio.run(srv.health())
+        assert h_nf4["quant"] == "bnb_nf4"
+    finally:
+        srv.state.engine, srv.state.lock = prev_eng, prev_lock
+
 
