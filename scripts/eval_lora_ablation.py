@@ -39,20 +39,31 @@ def score_doc_bf16(
     source: str,
     device: torch.device,
     max_tokens: int = 8192,
-) -> tuple[np.ndarray, float, np.ndarray, float]:
+) -> tuple[np.ndarray, float, np.ndarray, float, float | None]:
     work_lines, line_map = expand_long_lines(lines, max_line_chars=1200)
     wins = build_sandwich_windows(query, work_lines, tokenizer, source=source, max_tokens=max_tokens, max_line_chars=1200)
     nw = len(work_lines)
     lg16 = np.full(nw, -1e9, dtype=np.float32)
     lg22 = np.full(nw, -1e9, dtype=np.float32)
     abs16, abs22 = [], []
+    best_peak22 = -1e9
+    tau22: float | None = None
     for w in wins:
         ids = torch.tensor([w.input_ids], dtype=torch.long, device=device)
         o16, o22 = model.forward_window(
-            ids, w.line_end_pos, w.dec_pos, line_rel_toks=w.line_rel_toks, doc_start=w.doc_start
+            ids, w.line_end_pos, w.dec_pos,
+            line_rel_toks=w.line_rel_toks, doc_start=w.doc_start,
+            line_struct_feats=getattr(w, "line_struct_feats", None),
         )
-        lg16[w.line_start : w.line_end] = np.maximum(lg16[w.line_start : w.line_end], o16.line_logits.cpu().numpy())
-        lg22[w.line_start : w.line_end] = np.maximum(lg22[w.line_start : w.line_end], o22.line_logits.cpu().numpy())
+        w16 = o16.line_logits.cpu().numpy()
+        w22 = o22.line_logits.cpu().numpy()
+        lg16[w.line_start : w.line_end] = np.maximum(lg16[w.line_start : w.line_end], w16)
+        lg22[w.line_start : w.line_end] = np.maximum(lg22[w.line_start : w.line_end], w22)
+        if o22.doc_threshold is not None and w22.size > 0:
+            wp = float(np.max(w22))
+            if wp > best_peak22:
+                best_peak22 = wp
+                tau22 = float(o22.doc_threshold.item())
         abs16.append(float(o16.abstain_prob.item()))
         abs22.append(float(o22.abstain_prob.item()))
     if line_map is not None:
@@ -62,13 +73,13 @@ def score_doc_bf16(
         np.maximum.at(o16_f, lm, lg16)
         np.maximum.at(o22_f, lm, lg22)
         lg16, lg22 = o16_f, o22_f
-    return lg16, (min(abs16) if abs16 else 1.0), lg22, (min(abs22) if abs22 else 1.0)
+    return lg16, (min(abs16) if abs16 else 1.0), lg22, (min(abs22) if abs22 else 1.0), tau22
 
 
 def _eval_v4_ood(model: FoveaDualExitModel, tokenizer: Any, ood_rows: list, device: torch.device) -> dict[str, float]:
     aucs22, aucs16, r15_22, r25_22, negs, abs22 = [], [], [], [], [], []
     for s in ood_rows:
-        lg16, _, lg22, ab22 = score_doc_bf16(model, tokenizer, s.query, s.lines, s.source, device)
+        lg16, _, lg22, ab22, _ = score_doc_bf16(model, tokenizer, s.query, s.lines, s.source, device)
         negs.append(s.is_negative)
         abs22.append(ab22)
         if not s.is_negative and s.gold_lines:
@@ -134,9 +145,13 @@ def main() -> None:
     ]
     ood_m = _eval_v4_ood(model, tokenizer, ood_rows, device)
 
-    # 1b. Unseen 2026 Coding-Agent Utility OOD (when present in v6_agent_hf/val_ood.jsonl)
+    # 1b. Unseen Coding-Agent Utility OOD (strict RepoOOD + optional TaskOOD when present)
     util_ood_rows = [s for s in all_ood if s.domain.startswith("utility_")]
     util_ood_m = _eval_v4_ood(model, tokenizer, util_ood_rows, device) if util_ood_rows else None
+    repo_ood_p = args.val_ood.parent / "val_utility_repo_ood.jsonl"
+    task_ood_p = args.val_ood.parent / "val_utility_task_ood.jsonl"
+    repo_ood_m = _eval_v4_ood(model, tokenizer, load_jsonl(repo_ood_p), device) if repo_ood_p.is_file() else None
+    task_ood_m = _eval_v4_ood(model, tokenizer, load_jsonl(task_ood_p), device) if task_ood_p.is_file() else None
 
     # Optional dual-mode fallback audit when Q_probe @ K^T is enabled
     ood_hidden_only: dict[str, float] | None = None
@@ -148,15 +163,16 @@ def main() -> None:
 
     # 2. Squeez 618 held-out evaluation
     sq_rows = [json.loads(l) for l in args.squeez_test.read_text(encoding="utf-8").splitlines() if l.strip()]
-    l22_all, l16_all, a22_all, tok_lens, is_negs = [], [], [], [], []
+    l22_all, l16_all, a22_all, tau22_all, tok_lens, is_negs = [], [], [], [], [], []
     for r in sq_rows:
         lines = r["tool_output"].split("\n")
         tok_lens.append([max(1, len(ln) // 4) for ln in lines])
         src = f"{r.get('tool_type', 'tool')} {r.get('command', '')}".strip()[:120]
-        lg16, _, lg22, ab22 = score_doc_bf16(model, tokenizer, str(r.get("query") or ""), lines, src, device)
+        lg16, _, lg22, ab22, tau22 = score_doc_bf16(model, tokenizer, str(r.get("query") or ""), lines, src, device)
         l16_all.append(lg16)
         l22_all.append(lg22)
         a22_all.append(ab22)
+        tau22_all.append(tau22)
         _, ref = extract_gold_indices_and_lines(r["tool_output"], r.get("gold_spans") or [])
         is_negs.append(len(ref) == 0)
 
@@ -203,11 +219,34 @@ def main() -> None:
     best_single = max(sweep, key=lambda x: x["span_f1"])
     best_hyst = max(hyst_sweep + viterbi_sweep, key=lambda x: x["span_f1"])
 
+    # Zero-train Relative-to-Peak (RelPeak) & Learned Per-Doc Dynamic Threshold (tau_doc) evaluation
+    dynamic_sweep = []
+    for fl, dlt in ((-1.0, 2.0), (-0.5, 2.5), (0.0, 2.0)):
+        preds = [
+            [] if ab >= 0.50 else [lines[i] for i in range(len(lines)) if lg[i] >= max(fl, float(np.max(lg)) - dlt)]
+            for r, lg, ab in zip(sq_rows, l22_all, a22_all)
+            for lines in (r["tool_output"].split("\n"),)
+        ]
+        dynamic_sweep.append(_eval_pred_set(sq_rows, preds, f"RelPeak(f={fl:+.1f}/d={dlt:.1f})"))
+    if all(t is not None for t in tau22_all):
+        for off in (-0.3, 0.0, 0.3):
+            preds = [
+                [] if ab >= 0.50 else [lines[i] for i in range(len(lines)) if lg[i] >= (float(t) + off)]
+                for r, lg, ab, t in zip(sq_rows, l22_all, a22_all, tau22_all)
+                for lines in (r["tool_output"].split("\n"),)
+            ]
+            lbl = "LearnedTau" if off == 0.0 else f"LearnedTau({off:+.1f})"
+            dynamic_sweep.append(_eval_pred_set(sq_rows, preds, lbl))
+    best_dynamic = max(dynamic_sweep, key=lambda x: x["span_f1"])
+
     report = {
         "tag": args.tag,
         "elapsed_s": round(time.perf_counter() - t0, 1),
         "aux_layers_l22": list(h22.cfg.aux_layers),
         "attn_layers_l22": list(h22.cfg.attn_layers),
+        "use_doc_threshold": bool(h22.cfg.use_doc_threshold),
+        "bidir_from_layer": int(getattr(h22.cfg, "bidir_from_layer", 0) or 0),
+        "struct_feat_dim": int(getattr(h22.cfg, "struct_feat_dim", 0) or 0),
         "v4_ood_n": len(ood_rows),
         "v4_ood_l22_auc": ood_m["l22_auc"],
         "v4_ood_l16_auc": ood_m["l16_auc"],
@@ -217,6 +256,8 @@ def main() -> None:
         "v4_ood_hidden_only_fallback": ood_hidden_only,
         "utility_ood_n": len(util_ood_rows),
         "utility_ood": util_ood_m,
+        "utility_repo_ood": repo_ood_m,
+        "utility_task_ood": task_ood_m,
         "squeez_l22_auc": b22["roc_auc"],
         "squeez_l16_auc": b16["roc_auc"],
         "squeez_l22_tok_rec": b22["token_budget_recall"],
@@ -224,19 +265,22 @@ def main() -> None:
         "squeez_abs_auroc": round(float(sq_abs_auc), 4),
         "squeez_best": best_single,
         "squeez_best_hysteresis": best_hyst,
+        "squeez_best_dynamic": best_dynamic,
         "squeez_sweep": sweep,
         "squeez_hyst_sweep": hyst_sweep,
         "squeez_viterbi_sweep": viterbi_sweep,
+        "squeez_dynamic_sweep": dynamic_sweep,
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    repo_str = f" | RepoOOD={repo_ood_m['l22_auc']:.4f}" if repo_ood_m else ""
     print(
         f"\n[ABLATION {args.tag}] ({report['elapsed_s']}s) "
-        f"| v4_OOD L22 AUC={report['v4_ood_l22_auc']:.4f} R15={report['v4_ood_l22_r15']*100:.1f}% Abs={report['v4_ood_abs_auroc']:.4f} "
+        f"| v4_OOD L22 AUC={report['v4_ood_l22_auc']:.4f} R15={report['v4_ood_l22_r15']*100:.1f}% Abs={report['v4_ood_abs_auroc']:.4f}{repo_str} "
         f"| Squeez618 AUC={report['squeez_l22_auc']:.4f} TokR10/20={b22['token_budget_recall']['10%']:.3f}/{b22['token_budget_recall']['20%']:.3f} "
         f"| Single({best_single['name']}): P={best_single['span_p']:.4f} R={best_single['span_r']:.4f} F1={best_single['span_f1']:.4f} "
-        f"| Hyst({best_hyst['name']}): P={best_hyst['span_p']:.4f} R={best_hyst['span_r']:.4f} F1={best_hyst['span_f1']:.4f} FuzF1={best_hyst['fuzzy_f1']:.4f} "
-        f"NegE={best_hyst['neg_empty_recall']:.4f} Lng30R={best_hyst['long_ge30_r']:.4f}",
+        f"| Dyn({best_dynamic['name']}): P={best_dynamic['span_p']:.4f} R={best_dynamic['span_r']:.4f} F1={best_dynamic['span_f1']:.4f} Ex={best_dynamic['exact']:.4f} "
+        f"NegE={best_dynamic['neg_empty_recall']:.4f} Lng30R={best_dynamic['long_ge30_r']:.4f}",
         flush=True,
     )
 

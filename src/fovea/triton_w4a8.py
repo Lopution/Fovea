@@ -65,7 +65,7 @@ def can_use_triton_nf4(device: str, sample_linear: Any | None = None) -> bool:
     """True when Triton NF4 unpacking is supported on the active NVIDIA CUDA GPU."""
     if not TRITON_AVAILABLE:
         return False
-    if device != "cuda" or not torch.cuda.is_available():
+    if not str(device).startswith("cuda") or not torch.cuda.is_available():
         return False
     if getattr(torch.version, "hip", None) is not None:
         return False
@@ -132,7 +132,7 @@ if TRITON_AVAILABLE:
         am_idx = tl.load(Absmax_u8_ptr + g_blk, mask=b_mask, other=0).to(tl.int32)
         am_code = tl.load(S2_code_ptr + am_idx, mask=b_mask, other=0.0)
         am_s2 = tl.load(S2_absmax_ptr + (g_blk // S2_BLOCKSIZE), mask=b_mask, other=0.0)
-        am_fp32 = am_code * am_s2 + offset
+        am_fp32 = tl.where(b_mask, am_code * am_s2 + offset, 0.0)
 
         row_max = tl.maximum(tl.max(tl.abs(am_fp32), axis=0), 1e-8)
         tl.store(Scale_f32_ptr + row, row_max / 127.0)
@@ -305,7 +305,7 @@ if TRITON_AVAILABLE:
             mask = n < INTER
             g = tl.load(c_gate + n, mask=mask, other=0).to(tl.float32) * sx * tl.load(Sw_ptr + n, mask=mask, other=0.0)
             u = tl.load(c_up + n, mask=mask, other=0).to(tl.float32) * sx * tl.load(Sw_ptr + INTER + n, mask=mask, other=0.0)
-            y = (g * tl.sigmoid(g)) * u
+            y = tl.clamp((g * tl.sigmoid(g)) * u, -65504.0, 65504.0)
             amax = tl.maximum(amax, tl.max(tl.abs(y), axis=0))
             tl.store(out_row + n, y.to(tl.float16), mask=mask)
         tl.store(Out_s_ptr + row, tl.maximum(amax / 127.0, 1e-8))

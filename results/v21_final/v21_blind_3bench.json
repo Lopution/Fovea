@@ -1,0 +1,117 @@
+{
+  "squeez_618": {
+    "fovea_v21_int8": {
+      "tag": "Fovea-Lite-1B v2.1 INT8",
+      "n": 618,
+      "auc": NaN,
+      "abs_auroc": 0.5,
+      "span_f1_0": 1.0,
+      "neg_empty": 1.0,
+      "pos_full_ret": NaN,
+      "comp": 1.0,
+      "tok_r10": NaN,
+      "tok_r20": NaN,
+      "tok_r30": NaN,
+      "tok_r50": NaN,
+      "p50_ms": 30.4,
+      "p95_ms": 30.7,
+      "elapsed_s": 19.4,
+      "static_vram_mb": 682.5,
+      "modes": {
+        "FOCUS_MAP": 618
+      },
+      "by_tool": {
+        "unknown": {
+          "n": 618,
+          "auc": null,
+          "tok_r20": null,
+          "f1": 1.0,
+          "abs": null
+        }
+      }
+    },
+    "fovea_v21_bf16": {
+      "tag": "Fovea-Lite-1B v2.1 BF16",
+      "n": 618,
+      "auc": NaN,
+      "abs_auroc": 0.5,
+      "span_f1_0": 1.0,
+      "neg_empty": 1.0,
+      "pos_full_ret": NaN,
+      "comp": 1.0,
+      "tok_r10": NaN,
+      "tok_r20": NaN,
+      "tok_r30": NaN,
+      "tok_r50": NaN,
+      "p50_ms": 8.3,
+      "p95_ms": 8.4,
+      "elapsed_s": 5.4,
+      "static_vram_mb": 1742.9,
+      "modes": {
+        "FOCUS_MAP": 618
+      },
+      "by_tool": {
+        "unknown": {
+          "n": 618,
+          "auc": null,
+          "tok_r20": null,
+          "f1": 1.0,
+          "abs": null
+        }
+      }
+    }
+  },
+  "contextbench_verified_40": {
+    "fovea_v21_int8": {
+      "model": "Fovea-Lite-1B v2.1 INT8",
+      "n_inst": 40,
+      "n_gold_files": 72,
+      "oracle_line_auc": 0.7731,
+      "oracle_r15": 0.5359,
+      "oracle_r20": 0.5904,
+      "oracle_r25": 0.6319,
+      "e2e_file_recall_top8": 0.2771,
+      "e2e_line_recall_20pct": 0.15,
+      "p50_ms_per_file": 77.8,
+      "elapsed_s": 27.8
+    },
+    "fovea_v21_bf16": {
+      "model": "Fovea-Lite-1B v2.1 BF16",
+      "n_inst": 40,
+      "n_gold_files": 72,
+      "oracle_line_auc": 0.7734,
+      "oracle_r15": 0.5324,
+      "oracle_r20": 0.5915,
+      "oracle_r25": 0.6342,
+      "e2e_file_recall_top8": 0.2771,
+      "e2e_line_recall_20pct": 0.1498,
+      "p50_ms_per_file": 54.0,
+      "elapsed_s": 25.1
+    }
+  },
+  "ruler_16k": {
+    "fovea_v21_int8": {
+      "NIAH_MK3": {
+        "4k_exact": 1.0,
+        "4k_recall": 1.0,
+        "auto_exact": 1.0,
+        "auto_fold": 0.0,
+        "mean_ms": 229.3
+      },
+      "NIAH_MV": {
+        "4k_exact": 1.0,
+        "4k_recall": 1.0,
+        "auto_exact": 1.0,
+        "auto_fold": 0.0,
+        "mean_ms": 196.0
+      },
+      "VT_4hop": {
+        "4k_exact": 0.6667,
+        "4k_recall": 0.9167,
+        "auto_exact": 1.0,
+        "auto_fold": 0.0,
+        "mean_ms": 193.3
+      }
+    }
+  }
+}

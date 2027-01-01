@@ -29,97 +29,45 @@ from safetensors import safe_open
 from transformers import AutoModel, AutoTokenizer
 
 from fovea import triton_w4a8 as w4
+from fovea.bundle import (
+    MmapInt8EmbeddingModule,
+    SafeOpenInt8Embedding,
+    is_fovea_bundle_v1,
+    load_policy_from_bundle,
+    load_v1_head_from_bundle,
+    read_manifest_v1,
+)
 from fovea.prompt import PromptWindow, build_sandwich_windows, expand_long_lines
 from fovea.qk_probe import LlamaQKProbeCapture, compute_layer_probe_line_feats
-from fovea.runtime import CompiledResult, build_hop_query, forward_llama_with_heads, load_heads_checkpoint, select_hop_anchors
+from fovea.runtime import (
+    CompiledResult,
+    build_hop_query,
+    configure_bidirectional_layers,
+    discover_exit_dirs,
+    forward_llama_with_heads,
+    load_heads_checkpoint,
+    resolve_exit_name,
+    select_hop_anchors,
+)
+from fovea.v1 import (
+    AuxLayerCapture,
+    ExpectileSafetyPolicy,
+    FoveaV1Head,
+    FoveaV1Output,
+    bounded_xwin_penalty_np,
+    extract_policy_telemetry,
+    extract_universal_layout_feats,
+)
 
 
-def _trim_host_ram() -> None:
-    if sys.platform != "linux":
-        return
-    try:
-        ctypes.CDLL("libc.so.6").malloc_trim(0)
-    except Exception:
-        pass
-
-
-def resolve_device(device: str = "auto") -> str:
-    dev = (device or "auto").strip().lower()
-    if dev != "auto":
-        return dev
-    if torch.cuda.is_available():
-        return "cuda"
-    mps_ok = getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available()
-    if mps_ok:
-        return "mps"
-    xpu = getattr(torch, "xpu", None)
-    if xpu is not None and xpu.is_available():
-        return "xpu"
-    return "cpu"
-
-
-def resolve_dtype(device: str, dtype: str = "auto", *, prefer_fp16: bool = False) -> torch.dtype:
-    raw = (dtype or "auto").strip().lower()
-    if raw in ("fp16", "float16", "half"):
-        return torch.float16
-    if raw in ("bf16", "bfloat16"):
-        return torch.bfloat16
-    if raw in ("fp32", "float32", "float"):
-        return torch.float32
-
-    if device == "cuda" and torch.cuda.is_available():
-        if prefer_fp16:
-            return torch.float16
-        try:
-            if torch.cuda.is_bf16_supported():
-                return torch.bfloat16
-        except Exception:
-            pass
-        return torch.float16
-    if device == "mps":
-        return torch.float16
-    if device == "xpu":
-        return torch.bfloat16
-    # CPU: BF16 if hardware supports fast BF16, otherwise FP32
-    cpu_bf16 = getattr(getattr(torch, "cpu", None), "is_bf16_supported", None)
-    if callable(cpu_bf16):
-        try:
-            if cpu_bf16():
-                return torch.bfloat16
-        except Exception:
-            pass
-    return torch.float32
-
-
-def _sync_device(device: str) -> None:
-    if device == "cuda" and torch.cuda.is_available():
-        torch.cuda.synchronize()
-    elif device == "mps" and getattr(torch, "mps", None) is not None:
-        torch.mps.synchronize()
-    elif device == "xpu" and getattr(torch, "xpu", None) is not None:
-        torch.xpu.synchronize()
-
-
-def _empty_device_cache(device: str) -> None:
-    if device == "cuda" and torch.cuda.is_available():
-        if hasattr(torch._C, "_cuda_clearCublasWorkspaces"):
-            torch._C._cuda_clearCublasWorkspaces()
-        torch.cuda.empty_cache()
-    elif device == "mps" and getattr(torch, "mps", None) is not None:
-        torch.mps.empty_cache()
-    elif device == "xpu" and getattr(torch, "xpu", None) is not None:
-        torch.xpu.empty_cache()
-
-
-def _device_vram_mb(device: str) -> float:
-    if device == "cuda" and torch.cuda.is_available():
-        return torch.cuda.memory_allocated() / (1024 * 1024)
-    if device == "mps" and getattr(torch, "mps", None) is not None:
-        try:
-            return torch.mps.current_allocated_memory() / (1024 * 1024)
-        except Exception:
-            return 0.0
-    return 0.0
+from fovea.device import (
+    device_vram_mb as _device_vram_mb,
+    empty_device_cache as _empty_device_cache,
+    resolve_device,
+    resolve_dtype,
+    sync_device as _sync_device,
+    trim_host_ram as _trim_host_ram,
+)
 
 
 def _unit_rms_norm(x: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
@@ -287,6 +235,34 @@ class PackedNF4Linear(nn.Module):
             use_triton_fp16=use_triton_fp16,
         )
 
+    @classmethod
+    def from_bundle_v1(
+        cls,
+        reader: Any,
+        layer_meta: dict[str, Any],
+        prefix: str,
+        quant_map: torch.Tensor,
+        nested_quant_map: torch.Tensor,
+        device: str,
+        *,
+        use_triton_fp16: bool = False,
+    ) -> PackedNF4Linear:
+        shape = layer_meta["shape"]
+        out_features, in_features = int(shape[0]), int(shape[1])
+        return cls(
+            w_packed=reader.get_tensor(f"{prefix}.weight").view(-1).to(device),
+            absmax=reader.get_tensor(f"{prefix}.absmax").view(-1).to(device),
+            nested_absmax=reader.get_tensor(f"{prefix}.nested_absmax").view(-1).float().to(device),
+            nested_quant_map=nested_quant_map,
+            quant_map=quant_map,
+            nested_offset=float(layer_meta["nested_offset"]),
+            blocksize=int(layer_meta.get("blocksize", 64)),
+            nested_blocksize=int(layer_meta.get("nested_blocksize", 256)),
+            out_features=out_features,
+            in_features=in_features,
+            use_triton_fp16=use_triton_fp16,
+        )
+
     def dequantize(self, dtype: torch.dtype) -> torch.Tensor:
         if self.use_triton_fp16 and self.w_packed.is_cuda:
             w = w4.unpack_nf4_dq_to_fp16(self)
@@ -311,18 +287,49 @@ class PackedNF4Linear(nn.Module):
         return F.linear(x, w)
 
 
+class PackedInt8Linear(nn.Module):
+    """Zero-QAT symmetric per-row INT8 linear layer for direct W8A8 `torch._int_mm` (no NF4 unpack overhead)."""
+
+    def __init__(self, w_int8: torch.Tensor, scales: torch.Tensor) -> None:
+        super().__init__()
+        self.register_buffer("w_int8", w_int8.contiguous(), persistent=False)
+        self.register_buffer("scales", scales.to(torch.float32).contiguous(), persistent=False)
+        self.out_features = int(w_int8.shape[0])
+        self.in_features = int(w_int8.shape[1])
+        self.use_triton_fp16 = False
+
+    @classmethod
+    def from_bundle_w8a8(cls, reader: Any, prefix: str, device: str) -> "PackedInt8Linear":
+        w_i8 = reader.get_tensor(f"{prefix}.weight_int8").to(device=device, dtype=torch.int8)
+        sc = reader.get_tensor(f"{prefix}.scales").to(device=device, dtype=torch.float32)
+        return cls(w_i8, sc)
+
+    def dequantize(self, dtype: torch.dtype) -> torch.Tensor:
+        return (self.w_int8.to(dtype) * self.scales.to(dtype).unsqueeze(1)).contiguous()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, self.dequantize(x.dtype))
+
+
+def _get_i8_weights(lin: PackedNF4Linear | PackedInt8Linear) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return `(w_int8, row_scales_fp32)` directly for `PackedInt8Linear`, or unpack NF4 via Triton."""
+    if isinstance(lin, PackedInt8Linear):
+        return lin.w_int8, lin.scales
+    return w4.unpack_nf4_dq_to_i8(lin)
+
+
 class _PackedAttention(nn.Module):
     def __init__(self) -> None:
         super().__init__()
-        self.qkv_proj: PackedNF4Linear | None = None
-        self.o_proj: PackedNF4Linear | None = None
+        self.qkv_proj: PackedNF4Linear | PackedInt8Linear | None = None
+        self.o_proj: PackedNF4Linear | PackedInt8Linear | None = None
 
 
 class _PackedMLP(nn.Module):
     def __init__(self) -> None:
         super().__init__()
-        self.gate_up_proj: PackedNF4Linear | None = None
-        self.down_proj: PackedNF4Linear | None = None
+        self.gate_up_proj: PackedNF4Linear | PackedInt8Linear | None = None
+        self.down_proj: PackedNF4Linear | PackedInt8Linear | None = None
 
 
 class _PackedDecoderLayer(nn.Module):
@@ -356,27 +363,69 @@ class _FoveaBaseEngine:
     _resident_on_gpu: bool
 
     @property
+    def backend_name(self) -> str:
+        return "fovea"
+
+    @property
+    def available_exits(self) -> list[str]:
+        return sorted(self.heads_by_exit.keys())
+
+    @property
     def resident_on_gpu(self) -> bool:
         return self._resident_on_gpu
 
-    def _load_heads(self, exits_to_load: list[str]) -> None:
+    def _load_heads(self, exits_to_load: list[str] | None = None) -> None:
         self.heads_by_exit = {}
         self.policy_by_exit = {}
-        for ex in exits_to_load:
-            sub = self.model_dir / ("heads_l16" if ex == "L16" else "heads_l22")
-            if sub.is_dir():
-                self.heads_by_exit[ex] = load_heads_checkpoint(sub, device=self.device)
-                cfg_json = json.loads((sub / "spotlight_config.json").read_text(encoding="utf-8"))
-                self.policy_by_exit[ex] = (cfg_json.get("meta") or {}).get("policy", {})
-        if self.exit_layer != "AUTO" and self.exit_layer not in self.heads_by_exit:
-            if not self.heads_by_exit:
-                raise FileNotFoundError(f"No heads_l16/ or heads_l22/ found under {self.model_dir}")
-            self.exit_layer = sorted(self.heads_by_exit.keys())[-1]
-        default_k = "L22" if ("L22" in self.heads_by_exit and self.exit_layer == "AUTO") else (
-            self.exit_layer if self.exit_layer in self.heads_by_exit else sorted(self.heads_by_exit.keys())[-1]
+        self._is_v1_bundle = False
+        self.crc_lambda: float | None = None
+        self.safety_policy: ExpectileSafetyPolicy | None = None
+        self.max_native_tokens: int = 8192
+
+        if is_fovea_bundle_v1(self.model_dir):
+            head, manifest = load_v1_head_from_bundle(self.model_dir, device=self.device)
+            tag = str(head.cfg.layer_tag or f"L{getattr(self, 'num_layers', 24)}").upper()
+            self.heads_by_exit = {tag: head}
+            self.policy_by_exit = {tag: {}}
+            self.fast_exit = tag
+            self.fast_exit_idx = int(tag[1:]) if (tag.startswith("L") and tag[1:].isdigit()) else int(getattr(self, "num_layers", 24))
+            self.deep_exit = tag
+            self.exit_layer = tag
+            self.heads = head
+            self.policy = {}
+            self.safety_policy = load_policy_from_bundle(self.model_dir)
+            self.bidir_from_layer = int(manifest.get("bidir_from_layer", head.cfg.bidir_from_layer) or 0)
+            self._is_v1_bundle = True
+            cal = manifest.get("calibration") or {}
+            self.crc_lambda = float(cal["crc_lambda"]) if "crc_lambda" in cal else None
+            self.max_native_tokens = int(manifest.get("max_native_tokens", 16384))
+            self.model_id = str(manifest.get("model_id", self.model_dir.name))
+            return
+
+        discovered = discover_exit_dirs(self.model_dir)
+        allowed = set(exits_to_load) if exits_to_load is not None else None
+        for _, ex, sub in discovered:
+            if allowed is not None and ex not in allowed:
+                continue
+            self.heads_by_exit[ex] = load_heads_checkpoint(sub, device=self.device)
+            cfg_json = json.loads((sub / "spotlight_config.json").read_text(encoding="utf-8"))
+            self.policy_by_exit[ex] = (cfg_json.get("meta") or {}).get("policy", {})
+        if not self.heads_by_exit:
+            raise FileNotFoundError(f"No heads_l<N>/ directories or fovea_manifest.json found under {self.model_dir}")
+        ordered = sorted(
+            self.heads_by_exit.keys(),
+            key=lambda s: int(s[1:]) if s.startswith("L") and s[1:].isdigit() else 999,
         )
+        self.fast_exit = ordered[0]
+        self.fast_exit_idx = int(self.fast_exit[1:]) if (self.fast_exit.startswith("L") and self.fast_exit[1:].isdigit()) else 16
+        self.deep_exit = ordered[-1]
+        self.exit_layer = resolve_exit_name(self.exit_layer, ordered)
+        default_k = self.deep_exit if self.exit_layer == "AUTO" else self.exit_layer
         self.heads = self.heads_by_exit[default_k]
         self.policy = self.policy_by_exit[default_k]
+        meta_bidir = int(getattr(self, "meta", {}).get("bidir_from_layer", 0) or 0) if isinstance(getattr(self, "meta", None), dict) else 0
+        head_bidir = max((int(getattr(h.cfg, "bidir_from_layer", 0) or 0) for h in self.heads_by_exit.values()), default=0)
+        self.bidir_from_layer = meta_bidir or head_bidir
 
     def offload_resident_to_cpu(self) -> float:
         return 0.0
@@ -384,7 +433,13 @@ class _FoveaBaseEngine:
     def ensure_resident_on_gpu(self) -> float:
         return 0.0
 
-    def _forward_window(self, win: PromptWindow, *, exit_layer: str | None = None) -> Any:
+    def _forward_window(
+        self,
+        win: PromptWindow,
+        *,
+        exit_layer: str | None = None,
+        layout5: np.ndarray | None = None,
+    ) -> Any:
         raise NotImplementedError
 
     def _score_single_pass(
@@ -393,41 +448,154 @@ class _FoveaBaseEngine:
         lines: list[str],
         *,
         source: str = "",
+        history: str = "",
         max_tokens: int = 8192,
         exit_layer: str | None = None,
         full_line_scan: bool = False,
-    ) -> tuple[np.ndarray, float, float, float, int, list[float] | None]:
+    ) -> tuple[np.ndarray, float, float, float, int, list[float] | None, float | None]:
         max_chunks = 0 if full_line_scan else 16
         work_lines, line_map = expand_long_lines(lines, max_line_chars=1200, max_chunks_per_line=max_chunks)
         windows = build_sandwich_windows(
-            query, work_lines, self.tokenizer, source=source, max_tokens=max_tokens, max_line_chars=1200
+            query, work_lines, self.tokenizer, source=source, history=history, max_tokens=max_tokens, max_line_chars=1200
         )
         n_work = len(work_lines)
         pass_logits = np.full(n_work, -1e9, dtype=np.float32)
+        fb_logits = np.full(n_work, -1e9, dtype=np.float32)
+        v1_probs_arr: np.ndarray | None = None
+        v1_fb_probs: np.ndarray | None = None
+        interior_written = np.zeros(n_work, dtype=np.bool_)
+        v1_spans_acc: list[tuple[int, int]] = []
         abs_ps, safe_ps, esc_ps = [], [], []
         brisk_list: list[np.ndarray] = []
+        best_win_peak = -1e9
+        best_doc_tau: float | None = None
         tok_total = 0
-        for w in windows:
+        n_wins = len(windows)
+        is_v1 = bool(getattr(self, "_is_v1_bundle", False))
+        v1_head_ref = None
+        if is_v1:
+            resolved_ex = resolve_exit_name((exit_layer or self.exit_layer).upper(), list(self.heads_by_exit.keys()))
+            if resolved_ex == "AUTO":
+                resolved_ex = self.deep_exit
+            v1_head_ref = self.heads_by_exit.get(resolved_ex, getattr(self, "heads", None))
+        v1_arch_ver = int(getattr(v1_head_ref.cfg, "arch_version", 1)) if isinstance(v1_head_ref, FoveaV1Head) else 1
+        v1_include_bm25 = bool(isinstance(v1_head_ref, FoveaV1Head) and getattr(v1_head_ref.cfg, "struct_dim", 5) >= 7)
+        all_layout5 = extract_universal_layout_feats(work_lines, query=query, include_bm25=v1_include_bm25) if is_v1 else None
+        v1_win_outputs: list[tuple[int, PromptWindow, np.ndarray, float, dict[str, float]]] = []
+        for wi, w in enumerate(windows):
             tok_total += len(w.input_ids)
-            ho = self._forward_window(w, exit_layer=exit_layer)
-            pass_logits[w.line_start : w.line_end] = np.maximum(
-                pass_logits[w.line_start : w.line_end], ho.line_logits.cpu().numpy()
-            )
-            abs_ps.append(float(ho.abstain_prob.item()))
-            safe_ps.append(float(ho.safe_fold_prob.item()))
-            esc_ps.append(float(ho.escalate_deep_prob.item()))
-            if ho.budget_risk_probs is not None:
-                brisk_list.append(ho.budget_risk_probs.detach().cpu().numpy().astype(np.float32))
+            w_layout5 = all_layout5[w.line_start : w.line_end] if (is_v1 and all_layout5 is not None) else None
+            ho = self._forward_window(w, exit_layer=exit_layer, layout5=w_layout5)
+            if isinstance(ho, FoveaV1Output):
+                u_np = ho.line_logits.cpu().numpy()
+                e_w_logit = float(ho.exists_logit.item())
+                cog = ho.cognitive_probs_dict()
+                v1_win_outputs.append((wi, w, u_np, e_w_logit, cog))
+                abs_ps.append(1.0 - cog["exists"])
+                safe_ps.append(cog["exists"] * cog["is_closed"] * (1.0 - cog["conflict_or_override"]))
+                esc_ps.append(0.0)
+            else:
+                w_logits = ho.line_logits.cpu().numpy()
+                pass_logits[w.line_start : w.line_end] = np.maximum(
+                    pass_logits[w.line_start : w.line_end], w_logits
+                )
+                if ho.doc_threshold is not None and w_logits.size > 0:
+                    w_peak = float(np.max(w_logits))
+                    if w_peak > best_win_peak:
+                        best_win_peak = w_peak
+                        best_doc_tau = float(ho.doc_threshold.item())
+                abs_ps.append(float(ho.abstain_prob.item()))
+                safe_ps.append(float(ho.safe_fold_prob.item()))
+                esc_ps.append(float(ho.escalate_deep_prob.item()))
+                if ho.budget_risk_probs is not None:
+                    brisk_list.append(ho.budget_risk_probs.detach().cpu().numpy().astype(np.float32))
+        doc_cog: dict[str, float] | None = None
+        win_peak_gap = 0.0
+        if v1_win_outputs:
+            v1_probs_arr = np.zeros(n_work, dtype=np.float32)
+            v1_fb_probs = np.zeros(n_work, dtype=np.float32)
+            e_max_logit = max(item[3] for item in v1_win_outputs)
+            sp_max = bounded_xwin_penalty_np(e_max_logit) if v1_arch_ver >= 2 else float(np.logaddexp(0.0, -e_max_logit))
+            win_peaks = [float(np.max(item[2])) if item[2].size > 0 else -10.0 for item in v1_win_outputs]
+            if len(win_peaks) >= 2:
+                sp_sorted = sorted(win_peaks, reverse=True)
+                win_peak_gap = sp_sorted[0] - sp_sorted[1]
+            # Aggregate 3-dim cognitive state across windows conservatively
+            best_idx = max(range(len(v1_win_outputs)), key=lambda idx_i: v1_win_outputs[idx_i][3])
+            pos_cogs = [item[4] for item in v1_win_outputs if item[4]["exists"] >= 0.50] or [v1_win_outputs[best_idx][4]]
+            doc_cog = {
+                "exists": max(item[4]["exists"] for item in v1_win_outputs),
+                "is_closed": min(c["is_closed"] for c in pos_cogs),
+                "conflict_or_override": max(c["conflict_or_override"] for c in pos_cogs),
+            }
+            for wi, w, u_np, e_w_logit, cog in v1_win_outputs:
+                sp_w = bounded_xwin_penalty_np(e_w_logit) if v1_arch_ver >= 2 else float(np.logaddexp(0.0, -e_w_logit))
+                # Global cross-window ranking: v2+ uses bounded `1.5*sigmoid(-e_w)` to protect multi-hop late windows.
+                w_logits = u_np if n_wins == 1 else (u_np - sp_w).astype(np.float32)
+                delta_w = max(0.0, sp_w - sp_max) if n_wins > 1 else 0.0
+                w_probs = (1.0 / (1.0 + np.exp(-np.clip(u_np.astype(np.float64) - delta_w, -30.0, 30.0)))).astype(np.float32)
+                # Adaptive interior-only stitching matched to actual adjacent window overlap
+                ov_l = max(0, windows[wi - 1].line_end - w.line_start) if wi > 0 else 0
+                ov_r = max(0, w.line_end - windows[wi + 1].line_start) if (wi + 1 < n_wins) else 0
+                trim_l = ov_l // 2
+                trim_r = ov_r // 2
+                if trim_l + trim_r >= len(w_logits):
+                    trim_l, trim_r = 0, 0
+                lo_i = w.line_start + trim_l
+                hi_i = w.line_end - trim_r
+                pass_logits[lo_i:hi_i] = np.maximum(pass_logits[lo_i:hi_i], w_logits[trim_l : len(w_logits) - trim_r])
+                v1_probs_arr[lo_i:hi_i] = np.maximum(v1_probs_arr[lo_i:hi_i], w_probs[trim_l : len(w_probs) - trim_r])
+                interior_written[lo_i:hi_i] = True
+                fb_logits[w.line_start : w.line_end] = np.maximum(fb_logits[w.line_start : w.line_end], w_logits)
+                v1_fb_probs[w.line_start : w.line_end] = np.maximum(v1_fb_probs[w.line_start : w.line_end], w_probs)
+                # Clean zero-CRF discrete spans from calibrated probability >= 0.50 (with 1-line gap bridge)
+                if cog["exists"] >= 0.50:
+                    active = [i for i in range(trim_l, len(w_probs) - trim_r) if float(w_probs[i]) >= 0.50]
+                    if active:
+                        sa = active[0]
+                        sb = active[0]
+                        for idx_a in active[1:]:
+                            if idx_a <= sb + 2:
+                                sb = idx_a
+                            else:
+                                v1_spans_acc.append((w.line_start + sa, w.line_start + sb))
+                                sa = sb = idx_a
+                        v1_spans_acc.append((w.line_start + sa, w.line_start + sb))
+        if v1_probs_arr is not None and v1_fb_probs is not None:
+            missing_m = ~interior_written
+            if np.any(missing_m):
+                pass_logits[missing_m] = fb_logits[missing_m]
+                v1_probs_arr[missing_m] = v1_fb_probs[missing_m]
         if line_map is not None:
             orig_logits = np.full(len(lines), -1e9, dtype=np.float32)
             np.maximum.at(orig_logits, np.asarray(line_map, dtype=np.int64), pass_logits)
             pass_logits = orig_logits
+            if v1_probs_arr is not None:
+                orig_probs = np.zeros(len(lines), dtype=np.float32)
+                np.maximum.at(orig_probs, np.asarray(line_map, dtype=np.int64), v1_probs_arr)
+                v1_probs_arr = orig_probs
+                v1_spans_acc = [(line_map[a], line_map[b]) for a, b in v1_spans_acc if 0 <= a < len(line_map) and 0 <= b < len(line_map)]
+        # Merge overlapping/adjacent spans cleanly
+        merged_spans: list[tuple[int, int]] = []
+        for a, b in sorted(v1_spans_acc):
+            if merged_spans and a <= merged_spans[-1][1] + 1:
+                merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], b))
+            else:
+                merged_spans.append((a, b))
+        self._last_v1_probs = v1_probs_arr
+        self._last_v1_spans = tuple(merged_spans)
+        self._last_v1_cog = doc_cog
+        self._last_win_peak_gap = win_peak_gap
+        self._last_n_windows = max(1, n_wins)
         doc_abs = float(min(abs_ps)) if abs_ps else 1.0
-        doc_safe = float(min(safe_ps)) if safe_ps else 0.0
+        if doc_cog is not None:
+            doc_safe = float(doc_cog["exists"] * doc_cog["is_closed"] * (1.0 - doc_cog["conflict_or_override"]))
+        else:
+            doc_safe = float(min(safe_ps)) if safe_ps else 0.0
         doc_esc = float(max(esc_ps)) if esc_ps else 0.0
         # Conservative worst-window miss probability per token-budget bin [10%, 20%, 30%, 50%]
         doc_brisk = np.max(np.stack(brisk_list, axis=0), axis=0).tolist() if brisk_list else None
-        return pass_logits, doc_abs, doc_safe, doc_esc, tok_total, doc_brisk
+        return pass_logits, doc_abs, doc_safe, doc_esc, tok_total, doc_brisk, best_doc_tau
 
     @torch.inference_mode()
     def score_document(
@@ -436,6 +604,7 @@ class _FoveaBaseEngine:
         lines: list[str],
         *,
         source: str = "",
+        history: str = "",
         max_tokens: int = 8192,
         abstain_thresh: float = 0.55,
         keep_frac: float = 0.20,
@@ -444,17 +613,15 @@ class _FoveaBaseEngine:
         max_hops: int = 1,
         global_rerank: bool = False,
         full_line_scan: bool = False,
-        hop_min_logit: float = 1.5,
-        hop_peak_frac: float = 0.35,
+        hop_min_logit: float = 0.0,
+        hop_peak_frac: float = 0.25,
         hop_rel_margin: float = 1.5,
         hop_max_anchors: int = 2,
     ) -> CompiledResult:
         if not self._resident_on_gpu:
             self.ensure_resident_on_gpu()
         requested_exit = (exit_layer or self.exit_layer).upper()
-        active_exit = requested_exit
-        if active_exit != "AUTO" and active_exit not in self.heads_by_exit:
-            active_exit = self.exit_layer
+        active_exit = resolve_exit_name(requested_exit, list(self.heads_by_exit.keys()))
 
         _sync_device(self.device)
         t0 = time.perf_counter()
@@ -467,32 +634,38 @@ class _FoveaBaseEngine:
         windows_scored = 1
 
         # Determine whether global cross-window rerank is actually needed:
-        # if tokenizer is available and the document fits in 1 window, run active_exit directly in 1 pass (never silently downgrade to L16!).
-        use_global_rerank = bool(global_rerank and "L16" in self.heads_by_exit and "L22" in self.heads_by_exit and n > 64)
+        # if tokenizer is available and the document fits in 1 window, run active_exit directly in 1 pass (never silently downgrade to fast_exit!).
+        fast_ex = getattr(self, "fast_exit", "L16")
+        deep_ex = getattr(self, "deep_exit", "L22")
+        use_global_rerank = bool(global_rerank and fast_ex in self.heads_by_exit and deep_ex in self.heads_by_exit and n > 64)
         if use_global_rerank and getattr(self, "tokenizer", None) is not None:
             wl, _ = expand_long_lines(lines, max_line_chars=1200, max_chunks_per_line=(0 if full_line_scan else 16))
-            pre_wins = build_sandwich_windows(query, wl, self.tokenizer, source=source, max_tokens=max_tokens, max_line_chars=1200)
+            pre_wins = build_sandwich_windows(query, wl, self.tokenizer, source=source, history=history, max_tokens=max_tokens, max_line_chars=1200)
             windows_scored = max(1, len(pre_wins))
             if len(pre_wins) <= 1:
                 use_global_rerank = False
 
-        def _call_single_pass(q_in: str, ls_in: list[str], ex_in: str) -> tuple[np.ndarray, float, float, float, int, list[float] | None]:
+        def _call_single_pass(q_in: str, ls_in: list[str], ex_in: str) -> tuple[np.ndarray, float, float, float, int, list[float] | None, float | None]:
+            kw: dict[str, Any] = {"source": source, "max_tokens": max_tokens, "exit_layer": ex_in}
+            if history:
+                kw["history"] = history
             if full_line_scan:
-                return self._score_single_pass(q_in, ls_in, source=source, max_tokens=max_tokens, exit_layer=ex_in, full_line_scan=True)
-            return self._score_single_pass(q_in, ls_in, source=source, max_tokens=max_tokens, exit_layer=ex_in)
+                kw["full_line_scan"] = True
+            return self._score_single_pass(q_in, ls_in, **kw)
 
         if use_global_rerank:
             # Stage 1: L16 high-recall coarse scan across all windows
-            coarse_logits, doc_abs, doc_safe, doc_esc, total_toks, doc_brisk = _call_single_pass(query, lines, "L16")
+            coarse_logits, doc_abs, doc_safe, doc_esc, total_toks, doc_brisk, doc_tau = _call_single_pass(query, lines, fast_ex)
             merged = coarse_logits.copy()
-            actual_exit = "L16"
+            actual_exit = fast_ex
             windows_scored = max(windows_scored, max(1, int(math.ceil(total_toks / max(max_tokens, 1)))))
             # Only trigger Stage 2 global L22 rerank when doc actually spanned multiple windows (total_toks > max_tokens)
             if total_toks > max_tokens and doc_abs < abstain_thresh:
                 # Score-priority candidate packing (position-independent!):
                 # 1) Reserve top anchors in strict descending L16 score order + spatial window quotas so head/mid/tail evidence ALWAYS fits.
-                # 2) Expand +/-1..3 neighbor context ONLY with remaining char budget.
-                # 3) Sort selected lines by original line number for coherent L22 global rerank.
+                # 2) Preserve nearest preceding structural/section header line (within 20 lines) so L22 never loses block context.
+                # 3) Expand +/-1..3 neighbor context ONLY with remaining char budget.
+                # 4) Sort selected lines by original line number for coherent L22 global rerank.
                 max_pack_chars = max(1024, int(max_tokens * 2.8))
                 k_cand = min(n, max(80, int(round(n * 0.28))))
                 rank_order = np.argsort(-coarse_logits).tolist()
@@ -509,6 +682,17 @@ class _FoveaBaseEngine:
                     selected.add(idx_i)
                     used_chars += cost
                     return True
+
+                def _is_struct_header(ln_s: str) -> bool:
+                    s = ln_s.strip()
+                    if not s or len(s) > 160:
+                        return False
+                    if s.startswith(("def ", "async def ", "class ", "fn ", "pub fn ", "func ", "function ", "struct ", "impl ", "diff --git ", "@@ ", "### ", "## ", "# ", "=== ")):
+                        return True
+                    # Block/section banner ending with ':' (e.g. "NEEDLES (...):", "ERRORS:", "SECTION 1:")
+                    if s.endswith(":") and len(s) <= 96 and s[0].isupper():
+                        return True
+                    return False
 
                 # 1a. Guarantee global top anchors first (strict descending L16 score)
                 anchors_locked: list[int] = []
@@ -534,6 +718,15 @@ class _FoveaBaseEngine:
                             if _try_add(g_idx):
                                 anchors_locked.append(g_idx)
 
+                # 1c. Preserve nearest preceding structural/section header within 20 lines of locked anchors
+                for a_idx in anchors_locked:
+                    if used_chars >= max_pack_chars - 64:
+                        break
+                    for back in range(1, min(21, a_idx + 1)):
+                        if _is_struct_header(lines[a_idx - back]):
+                            _try_add(a_idx - back)
+                            break
+
                 # 2. Adaptive context expansion (radius 1 -> 2 -> 3) around locked anchors in descending score order
                 for rad in (1, 2, 3):
                     if used_chars >= max_pack_chars - 64:
@@ -555,35 +748,44 @@ class _FoveaBaseEngine:
                     prev_idx = idx_i
 
                 if packed_lines:
-                    rr_logits, rr_abs, rr_safe, rr_esc, rr_toks, rr_brisk = _call_single_pass(query, packed_lines, "L22")
+                    rr_logits, rr_abs, rr_safe, rr_esc, rr_toks, rr_brisk, rr_tau = _call_single_pass(query, packed_lines, deep_ex)
                     total_toks += rr_toks
-                    actual_exit = "L22"
-                    rerank_applied = True
-                    rerank_cand_count = len(cand_set)
                     windows_scored += max(1, int(math.ceil(rr_toks / max(max_tokens, 1))))
-                    # Preserve relative L16 ordering among non-reranked lines cleanly shifted below reranked minimum
-                    reranked_mask = np.zeros(n, dtype=bool)
-                    for orig_i in cand_set:
-                        reranked_mask[orig_i] = True
-                    rr_min = float(np.min(rr_logits))
-                    if not np.all(reranked_mask):
-                        non_cand_max = float(np.max(coarse_logits[~reranked_mask]))
-                        shift = max(0.0, non_cand_max - (rr_min - 1.0))
-                        merged = coarse_logits.astype(np.float32, copy=True) - shift
-                    else:
-                        merged = coarse_logits.astype(np.float32, copy=True)
-                    for pi, orig_i in enumerate(packed_map):
-                        if orig_i >= 0:
-                            merged[orig_i] = float(rr_logits[pi])
-                    doc_abs = min(doc_abs, rr_abs)
-                    doc_safe = rr_safe
-                    doc_esc = rr_esc
-                    if rr_brisk is not None:
-                        doc_brisk = rr_brisk
+                    # Confidence-collapse guard: if detached deep packing drops peak >2.5 logits below fast, keep fast honestly
+                    rr_cand_vals = [float(rr_logits[pi]) for pi, orig_i in enumerate(packed_map) if orig_i >= 0]
+                    rr_top = max(rr_cand_vals) if rr_cand_vals else -1e9
+                    coarse_top = float(np.max(coarse_logits)) if n > 0 else -1e9
+                    if rr_top >= coarse_top - 2.5:
+                        actual_exit = deep_ex
+                        rerank_applied = True
+                        rerank_cand_count = len(cand_set)
+                        # Preserve relative L16 ordering among non-reranked lines cleanly shifted below reranked minimum
+                        reranked_mask = np.zeros(n, dtype=bool)
+                        for orig_i in cand_set:
+                            reranked_mask[orig_i] = True
+                        rr_min = float(np.min(rr_logits))
+                        if not np.all(reranked_mask):
+                            non_cand_max = float(np.max(coarse_logits[~reranked_mask]))
+                            shift = max(0.0, non_cand_max - (rr_min - 1.0))
+                            merged = coarse_logits.astype(np.float32, copy=True) - shift
+                        else:
+                            merged = coarse_logits.astype(np.float32, copy=True)
+                        for pi, orig_i in enumerate(packed_map):
+                            if orig_i >= 0:
+                                merged[orig_i] = float(rr_logits[pi])
+                        doc_abs = min(doc_abs, rr_abs)
+                        doc_safe = rr_safe
+                        doc_esc = rr_esc
+                        if rr_tau is not None:
+                            doc_tau = rr_tau
+                        if rr_brisk is not None:
+                            doc_brisk = rr_brisk
         else:
-            merged, doc_abs, doc_safe, doc_esc, total_toks, doc_brisk = _call_single_pass(query, lines, active_exit)
+            merged, doc_abs, doc_safe, doc_esc, total_toks, doc_brisk, doc_tau = _call_single_pass(query, lines, active_exit)
             actual_exit = active_exit
             windows_scored = max(windows_scored, max(1, int(math.ceil(total_toks / max(max_tokens, 1)))))
+        v1_probs = getattr(self, "_last_v1_probs", None)
+        v1_spans = getattr(self, "_last_v1_spans", ())
         hops_used = 1
 
         if max_hops > 1 and doc_abs < abstain_thresh and n > 0:
@@ -601,12 +803,18 @@ class _FoveaBaseEngine:
             seen_anchors.update(frontier_idx)
             while frontier_idx and hops_used < max_hops:
                 hop_query = build_hop_query(query, [lines[i] for i in frontier_idx])
-                hop_logits, hop_abs, hop_safe, hop_esc, hop_toks, hop_brisk = self._score_single_pass(
-                    hop_query, lines, source=source, max_tokens=max_tokens, exit_layer=active_exit
+                hop_logits, hop_abs, hop_safe, hop_esc, hop_toks, hop_brisk, _ = _call_single_pass(
+                    hop_query, lines, active_exit
                 )
                 total_toks += hop_toks
                 hops_used += 1
                 merged = np.maximum(merged, hop_logits)
+                hop_vp = getattr(self, "_last_v1_probs", None)
+                if v1_probs is not None and hop_vp is not None:
+                    v1_probs = np.maximum(v1_probs, hop_vp)
+                hop_vs = getattr(self, "_last_v1_spans", None)
+                if hop_vs:
+                    v1_spans = tuple(sorted(set((v1_spans or ()) + tuple(hop_vs))))
                 doc_abs = min(doc_abs, hop_abs)
                 doc_safe = max(doc_safe, hop_safe)
                 doc_esc = max(doc_esc, hop_esc)
@@ -624,11 +832,55 @@ class _FoveaBaseEngine:
 
         _sync_device(self.device)
         ms = (time.perf_counter() - t0) * 1000.0
+        windows_scored = max(windows_scored, int(getattr(self, "_last_n_windows", 1)))
 
         policy = self.policy_by_exit.get(actual_exit, self.policy_by_exit.get(active_exit, self.policy))
-        if doc_abs >= abstain_thresh:
+        crc_lam = getattr(self, "crc_lambda", None)
+        v1_cog: dict[str, float] | None = getattr(self, "_last_v1_cog", None)
+        safety_pol: ExpectileSafetyPolicy | None = getattr(self, "safety_policy", None)
+        if v1_cog is not None and safety_pol is not None and n > 0:
+            doc_chars = sum(len(ln) + 1 for ln in lines)
+            tel = extract_policy_telemetry(
+                merged,
+                v1_cog,
+                n_lines=n,
+                doc_chars=doc_chars,
+                budget_chars=max(1, int(doc_chars * keep_frac)),
+                n_windows=windows_scored,
+                win_peak_gap=float(getattr(self, "_last_win_peak_gap", 0.0)),
+            )
+            r_mode, _ = safety_pol.route(tel, v1_cog)
+            if r_mode == "NO_MATCH":
+                mode = "ABSTAIN"
+                kept = []
+            else:
+                mode = r_mode
+                k = max(1, int(round(n * keep_frac)))
+                top = np.argsort(-merged)[:k].tolist()
+                kept = sorted({j for i in top for j in range(max(0, i - context_pad), min(n, i + context_pad + 1))})
+        elif v1_cog is not None and n > 0:
+            # Conservative cognitive guardrail fallback when no Expectile policy is attached yet
+            if v1_cog["exists"] < 0.15:
+                mode = "ABSTAIN"
+                kept = []
+            else:
+                k = max(1, int(round(n * keep_frac)))
+                top = np.argsort(-merged)[:k].tolist()
+                kept = sorted({j for i in top for j in range(max(0, i - context_pad), min(n, i + context_pad + 1))})
+                safe_cog = (
+                    v1_cog["exists"] >= 0.55
+                    and v1_cog["is_closed"] >= 0.50
+                    and v1_cog["conflict_or_override"] <= 0.35
+                )
+                if safe_cog and v1_probs is not None and crc_lam is not None and crc_lam > 0.0:
+                    tok_w = np.asarray([max(1.0, len(ln) / 4.0) for ln in lines], dtype=np.float64)
+                    c_req = float(tok_w[v1_probs >= crc_lam].sum())
+                    mode = "SAFE_FOLD" if c_req <= float(tok_w.sum()) * keep_frac else "FOCUS_MAP"
+                else:
+                    mode = "FOCUS_MAP"
+        elif doc_abs >= abstain_thresh:
             mode = "ABSTAIN"
-            kept: list[int] = []
+            kept = []
         else:
             k = max(1, int(round(n * keep_frac)))
             top = np.argsort(-merged)[:k].tolist()
@@ -651,6 +903,11 @@ class _FoveaBaseEngine:
             rerank_applied=rerank_applied,
             windows_scored=windows_scored,
             rerank_candidate_count=rerank_cand_count,
+            doc_threshold=doc_tau,
+            line_probs=v1_probs,
+            spans=v1_spans,
+            conformal_threshold=crc_lam,
+            cognitive_probs=v1_cog,
         )
 
 
@@ -668,7 +925,6 @@ class FoveaNF4Engine(_FoveaBaseEngine):
     ) -> None:
         self.model_dir = Path(model_dir)
         self.exit_layer = exit_layer.upper()
-        assert self.exit_layer in ("L16", "L22", "AUTO")
         self.device = resolve_device(device)
         self.packed_checkpoint = True
 
@@ -680,21 +936,44 @@ class FoveaNF4Engine(_FoveaBaseEngine):
         self._use_triton_fp16 = w4.can_use_triton_nf4(self.device) and self.dtype == torch.float16
 
         t0 = time.perf_counter()
-        self.meta = json.loads((self.model_dir / "pack_meta.json").read_text(encoding="utf-8"))
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_dir, use_fast=True, local_files_only=True)
-
-        self.hidden_size = int(self.meta["hidden_size"])
-        self.intermediate_size = int(self.meta["intermediate_size"])
-        self.num_heads = int(self.meta["num_attention_heads"])
-        self.num_kv_heads = int(self.meta["num_key_value_heads"])
-        self.head_dim = int(self.meta["head_dim"])
-        self.rms_norm_eps = float(self.meta["rms_norm_eps"])
-        self.rope_theta = float(self.meta["rope_theta"])
-        self.fp16_down_layers = set(int(x) for x in self.meta.get("fp16_down_layers", [1, 19, 21]))
-        self.num_active_layers = 16 if self.exit_layer == "L16" else int(self.meta["num_layers"])
-
-        self._packed_file = self.model_dir / "model_nf4_packed.safetensors"
-        self.int8_embed = MmapInt8Embedding(self._packed_file)
+        self._bundle_v1_format = is_fovea_bundle_v1(self.model_dir)
+        self._backbone_format = "nf4_legacy"
+        if self._bundle_v1_format:
+            manifest = read_manifest_v1(self.model_dir)
+            self._backbone_format = str(manifest.get("backbone_format", "nf4_packed"))
+            hf_cfg = json.loads((self.model_dir / "config.json").read_text(encoding="utf-8"))
+            self.meta = manifest
+            self.hidden_size = int(hf_cfg["hidden_size"])
+            self.intermediate_size = int(hf_cfg["intermediate_size"])
+            self.num_heads = int(hf_cfg["num_attention_heads"])
+            self.num_kv_heads = int(hf_cfg.get("num_key_value_heads", self.num_heads))
+            self.head_dim = int(hf_cfg.get("head_dim") or (self.hidden_size // self.num_heads))
+            self.rms_norm_eps = float(hf_cfg.get("rms_norm_eps", 1e-5))
+            rp = hf_cfg.get("rope_parameters") or {}
+            self.rope_theta = float(hf_cfg.get("rope_theta") or rp.get("rope_theta") or 10000.0)
+            self.fp16_down_layers = set(int(x) for x in manifest.get("fp16_down_layers", []))
+            self.num_layers = int(hf_cfg["num_hidden_layers"])
+            self._load_heads()
+            self.num_active_layers = self.num_layers
+            default_bb = "backbone_int8.safetensors" if self._backbone_format == "int8_w8a8" else "backbone_nf4.safetensors"
+            self._packed_file = self.model_dir / str(manifest.get("backbone_file", default_bb))
+            self.int8_embed: Any = SafeOpenInt8Embedding(self.model_dir / str(manifest.get("embed_file", "embed_int8.safetensors")))
+        else:
+            self.meta = json.loads((self.model_dir / "pack_meta.json").read_text(encoding="utf-8"))
+            self.hidden_size = int(self.meta["hidden_size"])
+            self.intermediate_size = int(self.meta["intermediate_size"])
+            self.num_heads = int(self.meta["num_attention_heads"])
+            self.num_kv_heads = int(self.meta["num_key_value_heads"])
+            self.head_dim = int(self.meta["head_dim"])
+            self.rms_norm_eps = float(self.meta["rms_norm_eps"])
+            self.rope_theta = float(self.meta["rope_theta"])
+            self.fp16_down_layers = set(int(x) for x in self.meta.get("fp16_down_layers", [1, 19, 21]))
+            self.num_layers = int(self.meta["num_layers"])
+            self._load_heads()
+            self.num_active_layers = self.fast_exit_idx if self.exit_layer == self.fast_exit and self.fast_exit != self.deep_exit else self.num_layers
+            self._packed_file = self.model_dir / "model_nf4_packed.safetensors"
+            self.int8_embed = MmapInt8Embedding(self._packed_file)
         self.layers: list[_PackedDecoderLayer] = []
         self.norm: _FastRMSNorm | None = None
         self._resident_on_gpu = False
@@ -705,20 +984,36 @@ class FoveaNF4Engine(_FoveaBaseEngine):
             self.rope_theta ** (torch.arange(0, self.head_dim, 2, dtype=torch.int64, device=self.device).float() / self.head_dim)
         )
 
-        exits_to_load = ["L16", "L22"] if self.num_active_layers >= 22 else ["L16"]
-        self._load_heads(exits_to_load)
         self._load_layers_to_device()
 
-        sample_lin = self.layers[0].self_attn.qkv_proj
-        self.use_w4a8 = want_w4a8 and w4.can_use_w4a8(self.device, sample_lin)
-        self._use_triton_fp16 = self._use_triton_fp16 and w4.can_use_triton_nf4(self.device, sample_lin)
-        if self.use_w4a8:
-            self.compute_kernel = "triton_w4a8_int_mm"
-        elif self._use_triton_fp16:
-            self.compute_kernel = "triton_nf4_fp16"
+        l0 = self.layers[0]
+        sample_lins = [l0.self_attn.qkv_proj, l0.self_attn.o_proj, l0.mlp.gate_up_proj, l0.mlp.down_proj]
+        if self._backbone_format == "int8_w8a8":
+            int_mm_ok = want_w4a8 and w4.can_use_w4a8(self.device) and all(
+                ln is not None and (ln.in_features % 8 == 0) and (ln.out_features % 8 == 0) for ln in sample_lins
+            )
+            self.use_w4a8 = int_mm_ok
+            self._use_triton_fp16 = False
+            if self.use_w4a8:
+                self.compute_kernel = "triton_w8a8_int_mm"
+            else:
+                dtag = str(self.dtype).replace("torch.", "")
+                self.compute_kernel = f"torch_w8a8_{dtag}"
         else:
-            dtag = str(self.dtype).replace("torch.", "")
-            self.compute_kernel = f"torch_nf4_{dtag}"
+            self.use_w4a8 = want_w4a8 and all(w4.can_use_w4a8(self.device, ln) for ln in sample_lins)
+            self._use_triton_fp16 = self._use_triton_fp16 and all(w4.can_use_triton_nf4(self.device, ln) for ln in sample_lins)
+            if not self._use_triton_fp16:
+                for lay in self.layers:
+                    for ln in (lay.self_attn.qkv_proj, lay.self_attn.o_proj, lay.mlp.gate_up_proj, lay.mlp.down_proj):
+                        if ln is not None:
+                            ln.use_triton_fp16 = False
+            if self.use_w4a8:
+                self.compute_kernel = "triton_w4a8_int_mm"
+            elif self._use_triton_fp16:
+                self.compute_kernel = "triton_nf4_fp16"
+            else:
+                dtag = str(self.dtype).replace("torch.", "")
+                self.compute_kernel = f"torch_nf4_{dtag}"
 
         _sync_device(self.device)
         self.load_time_s = time.perf_counter() - t0
@@ -732,55 +1027,47 @@ class FoveaNF4Engine(_FoveaBaseEngine):
 
         with safe_open(str(self._packed_file), framework="pt", device="cpu") as reader:
             all_keys = list(reader.keys())
+            is_w8a8 = getattr(self, "_backbone_format", "") == "int8_w8a8"
+            is_v1_nf4 = (not is_w8a8) and (bool(getattr(self, "_bundle_v1_format", False)) or ("nf4.quant_map" in all_keys))
             qs_by_pfx: dict[str, list[str]] = {}
-            for k in all_keys:
-                if ".qs." in k:
-                    pfx = k.split(".qs.", 1)[0]
-                    qs_by_pfx.setdefault(pfx, []).append(k)
+            q_meta_v1: dict[str, dict[str, Any]] = {}
+            shared_qmap: torch.Tensor | None = None
+            shared_nqmap: torch.Tensor | None = None
+            if is_v1_nf4:
+                meta_dict = reader.metadata() or {}
+                q_meta_v1 = json.loads(meta_dict["nf4_layers"])
+                shared_qmap = reader.get_tensor("nf4.quant_map").view(-1).float().to(self.device)
+                shared_nqmap = reader.get_tensor("nf4.nested_quant_map").view(-1).float().to(self.device)
+            elif not is_w8a8:
+                for k in all_keys:
+                    if ".qs." in k:
+                        pfx = k.split(".qs.", 1)[0]
+                        qs_by_pfx.setdefault(pfx, []).append(k)
 
-            if self.num_active_layers >= 22:
+            total_layers = int(getattr(self, "num_layers", self.meta.get("num_layers", 22)))
+            if self.num_active_layers >= total_layers and "norm.weight" in all_keys:
                 self.norm = _FastRMSNorm(reader.get_tensor("norm.weight").to(device=self.device, dtype=self.dtype), self.rms_norm_eps)
+
+            def _load_lin(pfx_name: str, in_f: int, out_f: int) -> PackedNF4Linear | PackedInt8Linear:
+                if is_w8a8:
+                    return PackedInt8Linear.from_bundle_w8a8(reader, pfx_name, self.device)
+                if is_v1_nf4:
+                    assert shared_qmap is not None and shared_nqmap is not None
+                    return PackedNF4Linear.from_bundle_v1(
+                        reader, q_meta_v1[pfx_name], pfx_name, shared_qmap, shared_nqmap, self.device, use_triton_fp16=self._use_triton_fp16
+                    )
+                return PackedNF4Linear.from_reader(
+                    reader, qs_by_pfx[pfx_name], pfx_name, in_f, out_f, self.device, use_triton_fp16=self._use_triton_fp16
+                )
 
             for i in range(self.num_active_layers):
                 pfx = f"layers.{i}"
                 attn = _PackedAttention()
                 mlp = _PackedMLP()
-                attn.qkv_proj = PackedNF4Linear.from_reader(
-                    reader,
-                    qs_by_pfx[f"{pfx}.self_attn.qkv_proj"],
-                    f"{pfx}.self_attn.qkv_proj",
-                    self.hidden_size,
-                    q_dim + 2 * kv_dim,
-                    self.device,
-                    use_triton_fp16=self._use_triton_fp16,
-                )
-                attn.o_proj = PackedNF4Linear.from_reader(
-                    reader,
-                    qs_by_pfx[f"{pfx}.self_attn.o_proj"],
-                    f"{pfx}.self_attn.o_proj",
-                    q_dim,
-                    self.hidden_size,
-                    self.device,
-                    use_triton_fp16=self._use_triton_fp16,
-                )
-                mlp.gate_up_proj = PackedNF4Linear.from_reader(
-                    reader,
-                    qs_by_pfx[f"{pfx}.mlp.gate_up_proj"],
-                    f"{pfx}.mlp.gate_up_proj",
-                    self.hidden_size,
-                    2 * self.intermediate_size,
-                    self.device,
-                    use_triton_fp16=self._use_triton_fp16,
-                )
-                mlp.down_proj = PackedNF4Linear.from_reader(
-                    reader,
-                    qs_by_pfx[f"{pfx}.mlp.down_proj"],
-                    f"{pfx}.mlp.down_proj",
-                    self.intermediate_size,
-                    self.hidden_size,
-                    self.device,
-                    use_triton_fp16=self._use_triton_fp16,
-                )
+                attn.qkv_proj = _load_lin(f"{pfx}.self_attn.qkv_proj", self.hidden_size, q_dim + 2 * kv_dim)
+                attn.o_proj = _load_lin(f"{pfx}.self_attn.o_proj", q_dim, self.hidden_size)
+                mlp.gate_up_proj = _load_lin(f"{pfx}.mlp.gate_up_proj", self.hidden_size, 2 * self.intermediate_size)
+                mlp.down_proj = _load_lin(f"{pfx}.mlp.down_proj", self.intermediate_size, self.hidden_size)
                 lay = _PackedDecoderLayer(
                     _FastRMSNorm(reader.get_tensor(f"{pfx}.input_layernorm.weight").to(device=self.device, dtype=self.dtype), self.rms_norm_eps),
                     _FastRMSNorm(reader.get_tensor(f"{pfx}.post_attention_layernorm.weight").to(device=self.device, dtype=self.dtype), self.rms_norm_eps),
@@ -792,7 +1079,7 @@ class FoveaNF4Engine(_FoveaBaseEngine):
 
     def offload_resident_to_cpu(self) -> float:
         """Release resident GPU weights while idle (0 MB GPU weights, reloaded from OS page cache on wake)."""
-        if self.device not in ("cuda", "mps", "xpu") or not self._resident_on_gpu:
+        if self.device.split(":", 1)[0] not in ("cuda", "mps", "xpu") or not self._resident_on_gpu:
             return 0.0
         t0 = time.perf_counter()
         self.layers.clear()
@@ -808,7 +1095,7 @@ class FoveaNF4Engine(_FoveaBaseEngine):
 
     def ensure_resident_on_gpu(self) -> float:
         """Reload packed NF4 weights from OS page cache to accelerator."""
-        if self.device not in ("cuda", "mps", "xpu") or self._resident_on_gpu:
+        if self.device.split(":", 1)[0] not in ("cuda", "mps", "xpu") or self._resident_on_gpu:
             return 0.0
         t0 = time.perf_counter()
         self._load_layers_to_device()
@@ -825,29 +1112,47 @@ class FoveaNF4Engine(_FoveaBaseEngine):
         return emb.cos().to(self.dtype).unsqueeze(0).unsqueeze(0), emb.sin().to(self.dtype).unsqueeze(0).unsqueeze(0)
 
     @torch.inference_mode()
-    def _forward_window(self, win: PromptWindow, *, exit_layer: str | None = None):
+    def _forward_window(
+        self,
+        win: PromptWindow,
+        *,
+        exit_layer: str | None = None,
+        layout5: np.ndarray | None = None,
+    ):
         if not self._resident_on_gpu:
             self.ensure_resident_on_gpu()
-        active_exit = (exit_layer or self.exit_layer).upper()
+        active_exit = resolve_exit_name((exit_layer or self.exit_layer).upper(), list(self.heads_by_exit.keys()))
         auto_mode = (
             active_exit == "AUTO"
-            and "L16" in self.heads_by_exit
-            and "L22" in self.heads_by_exit
-            and len(self.layers) >= 16
+            and self.fast_exit != self.deep_exit
+            and self.fast_exit in self.heads_by_exit
+            and self.deep_exit in self.heads_by_exit
+            and len(self.layers) >= self.fast_exit_idx
         )
         if not auto_mode and active_exit not in self.heads_by_exit:
-            active_exit = self.exit_layer
-        target_layers = 16 if (not auto_mode and active_exit == "L16") else len(self.layers)
+            active_exit = self.deep_exit
+        target_layers = self.fast_exit_idx if (not auto_mode and active_exit == self.fast_exit and self.fast_exit != self.deep_exit) else len(self.layers)
 
         seq_len = len(win.input_ids)
         ids_cpu = torch.tensor([win.input_ids], dtype=torch.long, device="cpu")
         hidden_states = self.int8_embed.embed_to_device(ids_cpu, self.device, self.dtype)
         cos, sin = self._compute_rope(seq_len)
 
-        use_w4a8 = self.use_w4a8 and self.device == "cuda" and seq_len >= w4.W4A8_MIN_M
-        tiles = w4.tile_bounds(seq_len, w4.W4A8_M_TILE) if use_w4a8 else []
+        use_w4a8 = self.use_w4a8 and self.device.startswith("cuda") and seq_len >= w4.W4A8_MIN_M
+        tiles = w4.tile_bounds(seq_len, w4.W4A8_M_TILE) if use_w4a8 else [(i, min(i + 2048, seq_len)) for i in range(0, seq_len, 2048)]
+        max_mt = max(m1 - m0 for m0, m1 in tiles)
         swiglu_tmp = (
-            torch.empty((max(m1 - m0 for m0, m1 in tiles), self.intermediate_size), device=self.device, dtype=self.dtype)
+            torch.empty((max_mt, self.intermediate_size), device=self.device, dtype=self.dtype)
+            if use_w4a8
+            else None
+        )
+        mid_i8_tmp = (
+            torch.empty((max_mt, self.intermediate_size), device=self.device, dtype=torch.int8)
+            if use_w4a8
+            else None
+        )
+        smid_tmp = (
+            torch.empty((max_mt,), device=self.device, dtype=torch.float32)
             if use_w4a8
             else None
         )
@@ -855,13 +1160,17 @@ class FoveaNF4Engine(_FoveaBaseEngine):
         q_dim = self.num_heads * self.head_dim
         kv_dim = self.num_kv_heads * self.head_dim
 
-        eval_heads_list = [self.heads_by_exit["L16"], self.heads_by_exit["L22"]] if auto_mode else [self.heads_by_exit[active_exit]]
+        eval_heads_list = [self.heads_by_exit[self.fast_exit], self.heads_by_exit[self.deep_exit]] if auto_mode else [self.heads_by_exit[active_exit]]
         want_aux = {int(x) for h in eval_heads_list for x in (getattr(h.cfg, "aux_layers", None) or [])}
-        want_attn = {
-            int(x) for h in eval_heads_list if h.cfg.attn_dim > 0 for x in (getattr(h.cfg, "attn_layers", None) or [])
+        want_v1_aux = {
+            int(x) for h in eval_heads_list if isinstance(h, FoveaV1Head) for x in (getattr(h.cfg, "aux_layers", None) or [])
         }
-        idx_t = torch.tensor(win.line_end_pos, dtype=torch.long, device=self.device) if want_aux else None
+        want_attn = {
+            int(x) for h in eval_heads_list if getattr(h.cfg, "attn_dim", 0) > 0 for x in (getattr(h.cfg, "attn_layers", None) or [])
+        }
+        idx_t = torch.tensor(win.line_end_pos, dtype=torch.long, device=self.device) if (want_aux - want_v1_aux) else None
         aux_buf: dict[int, torch.Tensor] = {}
+        v1_aux_buf: dict[int, torch.Tensor] = {}
         attn_feats_by_layer: dict[int, torch.Tensor] = {}
         tok_idx_t: torch.Tensor | None = None
         line_ids_t: torch.Tensor | None = None
@@ -883,18 +1192,44 @@ class FoveaNF4Engine(_FoveaBaseEngine):
             line_ids_t = torch.tensor(line_id_list, dtype=torch.long, device=self.device)
 
         def _score_heads(h_mod: Any, hs_seq: torch.Tensor) -> Any:
+            if isinstance(h_mod, FoveaV1Head):
+                lf_t = torch.from_numpy(layout5).to(self.device) if layout5 is not None else None
+                v1_aux = (
+                    [v1_aux_buf[int(li)] for li in h_mod.cfg.aux_layers if int(li) in v1_aux_buf]
+                    if h_mod.cfg.aux_layers
+                    else None
+                )
+                return h_mod.forward_from_sequence(
+                    hs_seq,
+                    win.line_end_pos,
+                    win.line_rel_toks,
+                    win.doc_start,
+                    win.dec_pos,
+                    layout_feats=lf_t,
+                    aux_hs_seq=v1_aux,
+                    query_start=win.query_start,
+                    query_end=win.query_end,
+                    window_idx=win.window_idx,
+                    total_windows=win.total_windows,
+                    doc_n_lines=win.doc_n_lines,
+                    line_start=win.line_start,
+                )
             h_aux = (
                 [aux_buf[li] for li in h_mod.cfg.aux_layers if li in aux_buf]
                 if getattr(h_mod.cfg, "aux_layers", None)
                 else None
             )
             h_attn: torch.Tensor | None = None
-            if h_mod.cfg.attn_dim > 0 and getattr(h_mod.cfg, "attn_layers", None):
+            if getattr(h_mod.cfg, "attn_dim", 0) > 0 and getattr(h_mod.cfg, "attn_layers", None):
                 ord_a = [attn_feats_by_layer[li] for li in h_mod.cfg.attn_layers if li in attn_feats_by_layer]
                 if len(ord_a) == len(h_mod.cfg.attn_layers):
                     h_attn = torch.cat(ord_a, dim=-1)
+            sf_t: torch.Tensor | None = None
+            if getattr(h_mod.cfg, "struct_feat_dim", 0) > 0 and getattr(win, "line_struct_feats", None) is not None:
+                sf_t = torch.tensor(win.line_struct_feats, dtype=torch.float32, device=self.device)
             return h_mod.forward_from_sequence(
-                hs_seq, win.line_end_pos, win.line_rel_toks, win.doc_start, win.dec_pos, h_attn, aux_h_lines=h_aux
+                hs_seq, win.line_end_pos, win.line_rel_toks, win.doc_start, win.dec_pos, h_attn,
+                aux_h_lines=h_aux, struct_feats=sf_t,
             )
 
         for phys_idx in range(target_layers):
@@ -909,23 +1244,56 @@ class FoveaNF4Engine(_FoveaBaseEngine):
                 x_i8, sx = w4.fused_rms_norm_quant_i8(
                     hs_2d, layer.input_layernorm.weight, layer.input_layernorm.variance_epsilon
                 )
-                w_qkv, sw_qkv = w4.unpack_nf4_dq_to_i8(attn.qkv_proj)
-                c_qkv = torch._int_mm(x_i8, w_qkv.t())
-                del x_i8, w_qkv
-                q, k, v = w4.fused_dequant_qkv_rope_bmhd(
-                    c_qkv, sx, sw_qkv, cos, sin, self.num_heads, self.num_kv_heads, self.head_dim
-                )
-                del c_qkv, sx, sw_qkv
+                w_qkv, sw_qkv = _get_i8_weights(attn.qkv_proj)
+                if len(tiles) == 1:
+                    c_qkv = torch._int_mm(x_i8, w_qkv.t())
+                    q, k, v = w4.fused_dequant_qkv_rope_bmhd(
+                        c_qkv, sx, sw_qkv, cos, sin, self.num_heads, self.num_kv_heads, self.head_dim
+                    )
+                    del c_qkv
+                else:
+                    # Sequence-tiled W4A8 QKV: caps c_qkv int32 scratch to ~33 MB even at 32K!
+                    q = torch.empty((1, self.num_heads, seq_len, self.head_dim), device=self.device, dtype=torch.float16)
+                    k = torch.empty((1, self.num_kv_heads, seq_len, self.head_dim), device=self.device, dtype=torch.float16)
+                    v = torch.empty((1, self.num_kv_heads, seq_len, self.head_dim), device=self.device, dtype=torch.float16)
+                    for m0, m1 in tiles:
+                        c_t = torch._int_mm(x_i8[m0:m1], w_qkv.t())
+                        qt, kt, vt = w4.fused_dequant_qkv_rope_bmhd(
+                            c_t, sx[m0:m1], sw_qkv, cos[:, :, m0:m1, :].contiguous(), sin[:, :, m0:m1, :].contiguous(),
+                            self.num_heads, self.num_kv_heads, self.head_dim,
+                        )
+                        q[:, :, m0:m1, :] = qt
+                        k[:, :, m0:m1, :] = kt
+                        v[:, :, m0:m1, :] = vt
+                        del c_t, qt, kt, vt
+                del x_i8, w_qkv, sx, sw_qkv
             else:
-                residual = hidden_states
-                h = layer.input_layernorm(hidden_states)
-                qkv = attn.qkv_proj(h)
-                q = qkv[..., :q_dim].view(1, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-                k = qkv[..., q_dim : q_dim + kv_dim].view(1, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
-                v = qkv[..., q_dim + kv_dim :].view(1, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
-                del qkv
-                q = _apply_rope_single(q, cos, sin)
-                k = _apply_rope_single(k, cos, sin)
+                w_qkv_fp = attn.qkv_proj.dequantize(self.dtype)
+                if len(tiles) == 1:
+                    h = layer.input_layernorm(hidden_states)
+                    qkv = F.linear(h, w_qkv_fp)
+                    del h
+                    q = qkv[..., :q_dim].view(1, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+                    k = qkv[..., q_dim : q_dim + kv_dim].view(1, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+                    v = qkv[..., q_dim + kv_dim :].view(1, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+                    del qkv
+                    q = _apply_rope_single(q, cos, sin)
+                    k = _apply_rope_single(k, cos, sin)
+                else:
+                    q = torch.empty((1, self.num_heads, seq_len, self.head_dim), device=self.device, dtype=self.dtype)
+                    k = torch.empty((1, self.num_kv_heads, seq_len, self.head_dim), device=self.device, dtype=self.dtype)
+                    v = torch.empty((1, self.num_kv_heads, seq_len, self.head_dim), device=self.device, dtype=self.dtype)
+                    for m0, m1 in tiles:
+                        ht = layer.input_layernorm(hidden_states[:, m0:m1, :])
+                        qkvt = F.linear(ht, w_qkv_fp)
+                        qt = qkvt[..., :q_dim].view(1, m1 - m0, self.num_heads, self.head_dim).transpose(1, 2)
+                        kt = qkvt[..., q_dim : q_dim + kv_dim].view(1, m1 - m0, self.num_kv_heads, self.head_dim).transpose(1, 2)
+                        vt = qkvt[..., q_dim + kv_dim :].view(1, m1 - m0, self.num_kv_heads, self.head_dim).transpose(1, 2)
+                        q[:, :, m0:m1, :] = _apply_rope_single(qt, cos[:, :, m0:m1, :], sin[:, :, m0:m1, :])
+                        k[:, :, m0:m1, :] = _apply_rope_single(kt, cos[:, :, m0:m1, :], sin[:, :, m0:m1, :])
+                        v[:, :, m0:m1, :] = vt
+                        del ht, qkvt, qt, kt, vt
+                del w_qkv_fp
 
             # Inline O(L) probe-attention reduction per layer: ZERO K-tensor cloning & <0.1 MB peak extra VRAM!
             if (phys_idx + 1) in want_attn and tok_idx_t is not None and line_ids_t is not None:
@@ -936,75 +1304,110 @@ class FoveaNF4Engine(_FoveaBaseEngine):
                     line_ids_t,
                     n_win_lines,
                 )
+            bidir_from = int(getattr(self, "bidir_from_layer", 0) or 0)
+            layer_is_causal = not (bidir_from > 0 and (phys_idx + 1) >= bidir_from)
+            # Guard long CUDA sequences against silent O(L^2) Math-SDPA fallback
+            sdpa_ctx = None
+            if self.device.startswith("cuda") and seq_len > 4096 and hasattr(torch.nn, "attention"):
+                from torch.nn.attention import SDPBackend, sdpa_kernel
+                backends = [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]
+                if hasattr(SDPBackend, "CUDNN_ATTENTION"):
+                    backends.insert(0, SDPBackend.CUDNN_ATTENTION)
+                sdpa_ctx = sdpa_kernel(backends)
+            if sdpa_ctx is not None:
+                sdpa_ctx.__enter__()
             try:
-                out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
-            except TypeError:
-                rep = self.num_heads // self.num_kv_heads
-                out = F.scaled_dot_product_attention(
-                    q, k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1), is_causal=True
-                )
+                try:
+                    out = F.scaled_dot_product_attention(q, k, v, is_causal=layer_is_causal, enable_gqa=True)
+                except (TypeError, RuntimeError):
+                    rep = self.num_heads // self.num_kv_heads
+                    if seq_len >= 8192 and rep > 1:
+                        out = torch.empty_like(q)
+                        for g in range(self.num_kv_heads):
+                            out[:, g * rep : (g + 1) * rep] = F.scaled_dot_product_attention(
+                                q[:, g * rep : (g + 1) * rep],
+                                k[:, g : g + 1].expand(-1, rep, -1, -1),
+                                v[:, g : g + 1].expand(-1, rep, -1, -1),
+                                is_causal=layer_is_causal,
+                            )
+                    else:
+                        out = F.scaled_dot_product_attention(
+                            q, k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1), is_causal=layer_is_causal
+                        )
+            finally:
+                if sdpa_ctx is not None:
+                    sdpa_ctx.__exit__(None, None, None)
             del q, k, v
 
             if use_w4a8:
-                o_i8, so = w4.quant_row_i8(out.transpose(1, 2).contiguous().view(seq_len, q_dim))
+                o_2d = out.transpose(1, 2).contiguous().view(seq_len, q_dim)
                 del out
-                w_o, sw_o = w4.unpack_nf4_dq_to_i8(attn.o_proj)
-                c_o = torch._int_mm(o_i8, w_o.t())
-                del o_i8, w_o
-                w4.fused_dequant_add_residual(c_o, so, sw_o, hs_2d)
-                del c_o, so, sw_o
+                o_i8, so = w4.quant_row_i8(o_2d)
+                del o_2d
+                w_o, sw_o = _get_i8_weights(attn.o_proj)
+                for m0, m1 in tiles:
+                    c_o = torch._int_mm(o_i8[m0:m1], w_o.t())
+                    w4.fused_dequant_add_residual(c_o, so[m0:m1], sw_o, hs_2d[m0:m1])
+                    del c_o
+                del o_i8, so, w_o, sw_o
 
                 h2_i8, sh2 = w4.fused_rms_norm_quant_i8(
                     hs_2d, layer.post_attention_layernorm.weight, layer.post_attention_layernorm.variance_epsilon
                 )
-                w_gu, sw_gu = w4.unpack_nf4_dq_to_i8(mlp.gate_up_proj)
+                w_gu, sw_gu = _get_i8_weights(mlp.gate_up_proj)
+                assert swiglu_tmp is not None and mid_i8_tmp is not None and smid_tmp is not None
                 if phys_idx in self.fp16_down_layers:
-                    mid_fp16 = torch.empty((seq_len, self.intermediate_size), device=self.device, dtype=self.dtype)
-                    dummy_s = torch.empty((seq_len,), device=self.device, dtype=torch.float32)
-                    for m0, m1 in tiles:
-                        c_gu = torch._int_mm(h2_i8[m0:m1], w_gu.t())
-                        w4.fused_swiglu_dequant_fp16(c_gu, sh2[m0:m1], sw_gu, mid_fp16[m0:m1], dummy_s[m0:m1])
-                        del c_gu
-                    del h2_i8, sh2, w_gu, sw_gu, dummy_s
-                    hs_2d.add_(mlp.down_proj(mid_fp16))
-                    del mid_fp16
-                else:
-                    assert swiglu_tmp is not None
-                    mid_i8 = torch.empty((seq_len, self.intermediate_size), device=self.device, dtype=torch.int8)
-                    smid = torch.empty((seq_len,), device=self.device, dtype=torch.float32)
+                    w_dn_fp = mlp.down_proj.dequantize(self.dtype)
                     for m0, m1 in tiles:
                         mt = m1 - m0
                         c_gu = torch._int_mm(h2_i8[m0:m1], w_gu.t())
                         tmp_slice = swiglu_tmp[:mt]
-                        w4.fused_swiglu_dequant_fp16(c_gu, sh2[m0:m1], sw_gu, tmp_slice, smid[m0:m1])
+                        w4.fused_swiglu_dequant_fp16(c_gu, sh2[m0:m1], sw_gu, tmp_slice, smid_tmp[:mt])
                         del c_gu
-                        w4.quant_fp16_with_scale_to_i8(tmp_slice, smid[m0:m1], mid_i8[m0:m1])
-                    del h2_i8, sh2, w_gu, sw_gu
-                    w_dn, sw_dn = w4.unpack_nf4_dq_to_i8(mlp.down_proj)
-                    c_dn = torch._int_mm(mid_i8, w_dn.t())
-                    del mid_i8, w_dn
-                    w4.fused_dequant_add_residual(c_dn, smid, sw_dn, hs_2d)
-                    del c_dn, smid, sw_dn
+                        hs_2d[m0:m1].add_(F.linear(tmp_slice, w_dn_fp))
+                    del w_dn_fp
+                else:
+                    w_dn, sw_dn = _get_i8_weights(mlp.down_proj)
+                    for m0, m1 in tiles:
+                        mt = m1 - m0
+                        c_gu = torch._int_mm(h2_i8[m0:m1], w_gu.t())
+                        tmp_slice = swiglu_tmp[:mt]
+                        w4.fused_swiglu_dequant_fp16(c_gu, sh2[m0:m1], sw_gu, tmp_slice, smid_tmp[:mt])
+                        del c_gu
+                        w4.quant_fp16_with_scale_to_i8(tmp_slice, smid_tmp[:mt], mid_i8_tmp[:mt])
+                        c_dn = torch._int_mm(mid_i8_tmp[:mt], w_dn.t())
+                        w4.fused_dequant_add_residual(c_dn, smid_tmp[:mt], sw_dn, hs_2d[m0:m1])
+                        del c_dn
+                    del w_dn, sw_dn
+                del h2_i8, sh2, w_gu, sw_gu
             else:
-                out = out.transpose(1, 2).contiguous().view(1, seq_len, q_dim)
-                hidden_states = residual + attn.o_proj(out)
+                out_2d = out.transpose(1, 2).contiguous().view(seq_len, q_dim)
                 del out
-                residual = hidden_states
-                h2 = layer.post_attention_layernorm(hidden_states)
-                gu = mlp.gate_up_proj(h2)
-                g, u = gu.chunk(2, dim=-1)
-                hidden_states = residual + mlp.down_proj(F.silu(g) * u)
-                del gu, g, u
+                w_o_fp = attn.o_proj.dequantize(self.dtype)
+                for m0, m1 in tiles:
+                    hs_2d[m0:m1].add_(F.linear(out_2d[m0:m1], w_o_fp))
+                del out_2d, w_o_fp
 
+                w_gu_fp = mlp.gate_up_proj.dequantize(self.dtype)
+                w_dn_fp = mlp.down_proj.dequantize(self.dtype)
+                for m0, m1 in tiles:
+                    h2_t = layer.post_attention_layernorm(hs_2d[m0:m1])
+                    gu_t = F.linear(h2_t, w_gu_fp)
+                    g_t, u_t = gu_t.chunk(2, dim=-1)
+                    hs_2d[m0:m1].add_(F.linear(F.silu(g_t) * u_t, w_dn_fp))
+                    del h2_t, gu_t, g_t, u_t
+                del w_gu_fp, w_dn_fp
+
+            if (phys_idx + 1) in want_v1_aux:
+                # Clone raw decoder hidden state before next layer mutates `hidden_states` in place
+                v1_aux_buf[phys_idx + 1] = hidden_states[0].clone()
             if (phys_idx + 1) in want_aux and idx_t is not None:
                 aux_buf[phys_idx + 1] = _unit_rms_norm(hidden_states[0, idx_t], self.rms_norm_eps)
 
-            # True zero-recompute Matryoshka adaptive early-exit at L16:
-            # If L16 is high-confidence (clear abstain or safe fold), exit immediately (~55ms);
-            # otherwise resume seamlessly into layers 16..21 on the SAME hidden_states tensor (~78ms vs 133ms)!
-            if auto_mode and (phys_idx + 1) == 16:
+            # True zero-recompute Matryoshka adaptive early-exit at fast_exit (e.g. L16):
+            if auto_mode and (phys_idx + 1) == self.fast_exit_idx:
                 hs16_auto = _unit_rms_norm(hidden_states[0], self.rms_norm_eps)
-                o16_auto = _score_heads(self.heads_by_exit["L16"], hs16_auto)
+                o16_auto = _score_heads(self.heads_by_exit[self.fast_exit], hs16_auto)
                 del hs16_auto
                 l16_clear_abs = float(o16_auto.abstain_prob.item()) >= 0.85
                 l16_brisk_ok = (
@@ -1017,19 +1420,23 @@ class FoveaNF4Engine(_FoveaBaseEngine):
                     and l16_brisk_ok
                 )
                 if l16_clear_abs or l16_clear_safe:
-                    del swiglu_tmp
+                    del swiglu_tmp, mid_i8_tmp, smid_tmp
                     attn_feats_by_layer.clear()
                     return o16_auto
 
-        del swiglu_tmp
-        final_exit = "L22" if auto_mode else active_exit
-        if final_exit == "L22" and self.norm is not None:
-            hs_final = self.norm(hidden_states)[0].float()
+        del swiglu_tmp, mid_i8_tmp, smid_tmp
+        final_exit = self.deep_exit if auto_mode else active_exit
+        final_head = self.heads_by_exit[final_exit]
+        if final_exit == self.deep_exit and self.norm is not None:
+            normed = self.norm(hidden_states)[0]
+            # FoveaV1Head projects chunkwise directly from FP16/BF16 (eliminates 403 MB @32K FP32 copy!)
+            hs_final = normed if isinstance(final_head, FoveaV1Head) else normed.float()
         else:
             hs_final = _unit_rms_norm(hidden_states[0], self.rms_norm_eps)
 
-        out_final = _score_heads(self.heads_by_exit[final_exit], hs_final)
+        out_final = _score_heads(final_head, hs_final)
         attn_feats_by_layer.clear()
+        v1_aux_buf.clear()
         return out_final
 
 
@@ -1046,31 +1453,59 @@ class FoveaHFEngine(_FoveaBaseEngine):
     ) -> None:
         self.model_dir = Path(model_dir)
         self.exit_layer = exit_layer.upper()
-        assert self.exit_layer in ("L16", "L22", "AUTO")
         self.device = resolve_device(device)
         self.dtype = resolve_dtype(self.device, dtype)
         self.packed_checkpoint = False
         self.use_w4a8 = False
-        dtag = str(self.dtype).replace("torch.", "")
-        self.compute_kernel = f"hf_{dtag}"
+        self._is_bnb_int8 = bool(
+            is_fovea_bundle_v1(self.model_dir)
+            and read_manifest_v1(self.model_dir).get("backbone_format") == "bnb_int8"
+        )
+        if self._is_bnb_int8:
+            self.dtype = torch.float16
+            self.compute_kernel = "bnb_int8_fp16"
+        else:
+            dtag = str(self.dtype).replace("torch.", "")
+            self.compute_kernel = f"hf_{dtag}"
         self.offload_count = 0
         self.last_wake_ms = 0.0
 
         t0 = time.perf_counter()
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_dir, use_fast=True)
-        self.backbone = AutoModel.from_pretrained(
-            self.model_dir,
-            dtype=self.dtype,
-            low_cpu_mem_usage=True,
-        )
-        self.backbone.to(self.device).eval()
+        if self._is_bnb_int8:
+            self.backbone = AutoModel.from_pretrained(
+                self.model_dir,
+                dtype=torch.float16,
+                low_cpu_mem_usage=True,
+                attn_implementation="sdpa",
+                device_map={"": self.device},
+            ).eval()
+            emb_i8 = self.model_dir / "embed_int8.safetensors"
+            if emb_i8.is_file():
+                self.backbone.embed_tokens = MmapInt8EmbeddingModule(emb_i8, out_dtype=torch.float16)
+                gc.collect()
+                _empty_device_cache(self.device)
+        else:
+            self.backbone = AutoModel.from_pretrained(
+                self.model_dir,
+                dtype=self.dtype,
+                low_cpu_mem_usage=True,
+                attn_implementation="sdpa",
+            )
+            self.backbone.to(self.device).eval()
         self.rms_norm_eps = float(getattr(self.backbone.config, "rms_norm_eps", 1e-5))
-        n_layers = int(getattr(self.backbone.config, "num_hidden_layers", 22))
-        self._load_heads(["L16", "L22"] if n_layers >= 22 else ["L16"])
+        self.num_layers = int(getattr(self.backbone.config, "num_hidden_layers", 22))
+        self._load_heads()
+        if self.bidir_from_layer > 0:
+            configure_bidirectional_layers(self.backbone, self.bidir_from_layer)
         all_attn_layers = sorted(
-            {int(x) for h in self.heads_by_exit.values() if h.cfg.attn_dim > 0 for x in (getattr(h.cfg, "attn_layers", None) or [])}
+            {int(x) for h in self.heads_by_exit.values() if getattr(h.cfg, "attn_dim", 0) > 0 for x in (getattr(h.cfg, "attn_layers", None) or [])}
         )
         self._qk_capture = LlamaQKProbeCapture(self.backbone, all_attn_layers) if all_attn_layers else None
+        v1_aux_layers = sorted(
+            {int(x) for h in self.heads_by_exit.values() if isinstance(h, FoveaV1Head) for x in (h.cfg.aux_layers or ())}
+        )
+        self._v1_aux_capture = AuxLayerCapture(self.backbone, v1_aux_layers) if v1_aux_layers else None
         self._resident_on_gpu = True
 
         _sync_device(self.device)
@@ -1078,7 +1513,9 @@ class FoveaHFEngine(_FoveaBaseEngine):
         self.static_vram_mb = _device_vram_mb(self.device)
 
     def offload_resident_to_cpu(self) -> float:
-        if self.device not in ("cuda", "mps", "xpu") or not self._resident_on_gpu:
+        if getattr(self, "_is_bnb_int8", False):
+            return 0.0
+        if self.device.split(":", 1)[0] not in ("cuda", "mps", "xpu") or not self._resident_on_gpu:
             return 0.0
         t0 = time.perf_counter()
         self.backbone.to("cpu")
@@ -1091,7 +1528,7 @@ class FoveaHFEngine(_FoveaBaseEngine):
         return (time.perf_counter() - t0) * 1000.0
 
     def ensure_resident_on_gpu(self) -> float:
-        if self.device not in ("cuda", "mps", "xpu") or self._resident_on_gpu:
+        if self.device.split(":", 1)[0] not in ("cuda", "mps", "xpu") or self._resident_on_gpu:
             return 0.0
         t0 = time.perf_counter()
         self.backbone.to(self.device)
@@ -1103,15 +1540,56 @@ class FoveaHFEngine(_FoveaBaseEngine):
         return self.last_wake_ms
 
     @torch.inference_mode()
-    def _forward_window(self, win: PromptWindow, *, exit_layer: str | None = None):
+    def _forward_window(
+        self,
+        win: PromptWindow,
+        *,
+        exit_layer: str | None = None,
+        layout5: np.ndarray | None = None,
+    ):
         if not self._resident_on_gpu:
             self.ensure_resident_on_gpu()
-        active_exit = (exit_layer or self.exit_layer).upper()
-        if active_exit not in self.heads_by_exit:
-            active_exit = "L22" if "L22" in self.heads_by_exit else sorted(self.heads_by_exit.keys())[-1]
+        active_exit = resolve_exit_name((exit_layer or self.exit_layer).upper(), list(self.heads_by_exit.keys()))
+        if active_exit == "AUTO":
+            active_exit = self.deep_exit
+        head = self.heads_by_exit[active_exit]
+        if isinstance(head, FoveaV1Head):
+            ids = torch.tensor([win.input_ids], dtype=torch.long, device=self.device)
+            use_aux = self._v1_aux_capture is not None and bool(head.cfg.aux_layers)
+            aux_raw = None
+            if use_aux:
+                self._v1_aux_capture.begin()
+            try:
+                hs = self.backbone(input_ids=ids, use_cache=False).last_hidden_state[0]
+                if use_aux:
+                    aux_raw = self._v1_aux_capture.end()
+            finally:
+                if use_aux:
+                    self._v1_aux_capture.active = False
+                    self._v1_aux_capture.captured.clear()
+            aux_seq = None
+            if aux_raw and self._v1_aux_capture is not None:
+                by_li = dict(zip(self._v1_aux_capture.aux_layers, aux_raw))
+                aux_seq = [by_li[int(li)][0] for li in head.cfg.aux_layers if int(li) in by_li]
+            lf_t = torch.from_numpy(layout5).to(self.device) if layout5 is not None else None
+            return head.forward_from_sequence(
+                hs,
+                win.line_end_pos,
+                win.line_rel_toks,
+                win.doc_start,
+                win.dec_pos,
+                layout_feats=lf_t,
+                aux_hs_seq=aux_seq,
+                query_start=win.query_start,
+                query_end=win.query_end,
+                window_idx=win.window_idx,
+                total_windows=win.total_windows,
+                doc_n_lines=win.doc_n_lines,
+                line_start=win.line_start,
+            )
         return forward_llama_with_heads(
             self.backbone,
-            self.heads_by_exit[active_exit],
+            head,
             win,
             self.device,
             self.rms_norm_eps,
@@ -1136,14 +1614,16 @@ def resolve_model_dir(model_dir_or_id: str | Path) -> Path:
 def load_fovea_engine(
     model_dir_or_id: str | Path,
     *,
-    exit_layer: str = "L22",
+    exit_layer: str = "DEEP",
     device: str = "auto",
     dtype: str = "auto",
     use_w4a8: bool | None = None,
 ) -> FoveaNF4Engine | FoveaHFEngine:
-    """Load either a packed NF4 checkpoint or a standard HuggingFace checkpoint on any hardware/OS."""
+    """Load either a packed NF4 checkpoint (`fovea_bundle_v1` or legacy `v0.x`) or standard HF checkpoint."""
     resolved = resolve_model_dir(model_dir_or_id)
-    if (resolved / "model_nf4_packed.safetensors").is_file() and (resolved / "pack_meta.json").is_file():
+    is_v1_packed = is_fovea_bundle_v1(resolved) and read_manifest_v1(resolved).get("backbone_format") in ("nf4_packed", "int8_w8a8")
+    is_legacy_nf4 = (resolved / "model_nf4_packed.safetensors").is_file() and (resolved / "pack_meta.json").is_file()
+    if is_v1_packed or is_legacy_nf4:
         return FoveaNF4Engine(
             resolved,
             exit_layer=exit_layer,

@@ -1,0 +1,100 @@
+{
+  "squeez_618": {
+    "bm25": {
+      "tag": "BM25",
+      "n": 618,
+      "auc": 0.7535,
+      "abs_auroc": 0.4956,
+      "span_f1_0": 0.1872,
+      "neg_empty": 0.0,
+      "pos_full_ret": 0.3862,
+      "comp": 0.4802,
+      "tok_r10": 0.4425,
+      "tok_r20": 0.5466,
+      "tok_r30": 0.6181,
+      "tok_r50": 0.724,
+      "p50_ms": 0.9,
+      "p95_ms": 2.7,
+      "elapsed_s": 0.8,
+      "modes": {
+        "BM25": 618
+      }
+    },
+    "fovea_bf16": {
+      "tag": "Fovea-Lite-1B BF16",
+      "n": 618,
+      "auc": 0.8399,
+      "abs_auroc": 0.8277,
+      "span_f1_0": 0.2527,
+      "neg_empty": 0.7255,
+      "pos_full_ret": 0.3016,
+      "comp": 0.7639,
+      "tok_r10": 0.5268,
+      "tok_r20": 0.67,
+      "tok_r30": 0.7546,
+      "tok_r50": 0.8627,
+      "p50_ms": 36.7,
+      "p95_ms": 153.8,
+      "elapsed_s": 31.1,
+      "modes": {
+        "FOCUS_MAP": 618
+      }
+    },
+    "fovea_int8": {
+      "tag": "Fovea-Lite-1B INT8",
+      "n": 618,
+      "auc": 0.8405,
+      "abs_auroc": 0.8225,
+      "span_f1_0": 0.2559,
+      "neg_empty": 0.7451,
+      "pos_full_ret": 0.3051,
+      "comp": 0.7613,
+      "tok_r10": 0.5281,
+      "tok_r20": 0.6714,
+      "tok_r30": 0.7556,
+      "tok_r50": 0.8649,
+      "p50_ms": 59.5,
+      "p95_ms": 208.8,
+      "elapsed_s": 48.4,
+      "modes": {
+        "FOCUS_MAP": 618
+      }
+    }
+  },
+  "ruler_16k": {
+    "fovea_int8": {
+      "NIAH_MK3": {
+        "4k_exact": 1.0,
+        "4k_recall": 1.0,
+        "mean_ms": 218.8
+      },
+      "NIAH_MV": {
+        "4k_exact": 1.0,
+        "4k_recall": 1.0,
+        "mean_ms": 186.2
+      },
+      "VT_4hop": {
+        "4k_exact": 0.3333,
+        "4k_recall": 0.625,
+        "mean_ms": 181.4
+      }
+    },
+    "fovea_bf16": {
+      "NIAH_MK3": {
+        "4k_exact": 1.0,
+        "4k_recall": 1.0,
+        "mean_ms": 166.5
+      },
+      "NIAH_MV": {
+        "4k_exact": 1.0,
+        "4k_recall": 1.0,
+        "mean_ms": 140.0
+      },
+      "VT_4hop": {
+        "4k_exact": 0.1667,
+        "4k_recall": 0.625,
+        "mean_ms": 135.4
+      }
+    }
+  }
+}

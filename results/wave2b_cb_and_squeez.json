@@ -1,0 +1,86 @@
+{
+  "contextbench_verified_40": {
+    "bm25": {
+      "model": "BM25",
+      "n_inst": 40,
+      "n_gold_files": 83,
+      "oracle_line_auc": 0.5873,
+      "oracle_r15": 0.2711,
+      "oracle_r20": 0.3215,
+      "oracle_r25": 0.3808,
+      "e2e_file_recall_top8": 0.225,
+      "e2e_line_recall_20pct": 0.0586,
+      "p50_ms_per_file": 0.5,
+      "elapsed_s": 1.0
+    },
+    "fovea_int8": {
+      "model": "Fovea-Lite-1B INT8",
+      "n_inst": 40,
+      "n_gold_files": 83,
+      "oracle_line_auc": 0.6233,
+      "oracle_r15": 0.3213,
+      "oracle_r20": 0.3838,
+      "oracle_r25": 0.4318,
+      "e2e_file_recall_top8": 0.225,
+      "e2e_line_recall_20pct": 0.0925,
+      "p50_ms_per_file": 280.6,
+      "elapsed_s": 27.5
+    },
+    "swe_pruner_06b": {
+      "model": "SWE-Pruner-0.6B",
+      "n_inst": 40,
+      "n_gold_files": 83,
+      "oracle_line_auc": 0.701,
+      "oracle_r15": 0.4389,
+      "oracle_r20": 0.5063,
+      "oracle_r25": 0.5634,
+      "e2e_file_recall_top8": 0.225,
+      "e2e_line_recall_20pct": 0.1224,
+      "p50_ms_per_file": 552.5,
+      "elapsed_s": 55.6
+    },
+    "atropos_08b": {
+      "model": "Atropos-0.8B",
+      "n_inst": 40,
+      "n_gold_files": 83,
+      "oracle_line_auc": 0.7242,
+      "oracle_r15": 0.3886,
+      "oracle_r20": 0.472,
+      "oracle_r25": 0.55,
+      "e2e_file_recall_top8": 0.225,
+      "e2e_line_recall_20pct": 0.1121,
+      "p50_ms_per_file": 634.1,
+      "elapsed_s": 62.7
+    }
+  },
+  "squeez_618_competitors_g4": {
+    "swe_pruner_06b": {
+      "model": "SWE-Pruner-0.6B",
+      "auc": 0.8772,
+      "abs_auroc": 0.9375,
+      "span_f1": 0.4327,
+      "neg_empty": 0.6471,
+      "pos_full_ret": 0.2822,
+      "tok_r10": 0.6433,
+      "tok_r20": 0.7552,
+      "tok_r30": 0.8177,
+      "tok_r50": 0.9002,
+      "p50_ms_g4": 251.9,
+      "elapsed_s": 203.1
+    },
+    "atropos_08b": {
+      "model": "Atropos-0.8B",
+      "auc": 0.8165,
+      "abs_auroc": 0.8555,
+      "span_f1": 0.279,
+      "neg_empty": 0.7451,
+      "pos_full_ret": 0.1711,
+      "tok_r10": 0.5076,
+      "tok_r20": 0.6706,
+      "tok_r30": 0.7549,
+      "tok_r50": 0.8791,
+      "p50_ms_g4": 155.2,
+      "elapsed_s": 121.2
+    }
+  }
+}

@@ -1,0 +1,52 @@
+{
+  "model_id": "ImLinze/Atropos-0.8B",
+  "dtype": "bfloat16",
+  "kernel": "fla_0.6.2",
+  "granularity": "6-line/<=400ch blocks (native API)",
+  "squeez_618": {
+    "n": 618,
+    "auc": 0.8175,
+    "abs_auroc": 0.8547,
+    "p50_ms": 209.0,
+    "tok_rec": {"10%": 0.4936, "20%": 0.6563, "30%": 0.7645, "50%": 0.8858},
+    "slate": {"span_p": 0.2735, "span_r": 0.4267, "span_f1": 0.2744, "exact": 0.0372, "fuzzy_f1": 0.3393, "neg_empty_recall": 0.3333, "pos_full_retention": 0.2116, "compression": 0.9074},
+    "logit_zero": {"span_p": 0.2973, "span_r": 0.3707, "span_f1": 0.2775, "exact": 0.0647, "fuzzy_f1": 0.3191, "neg_empty_recall": 0.7059, "pos_full_retention": 0.1728, "compression": 0.9388},
+    "best_swept": {"name": "atropos_thr>=-0.5", "span_p": 0.2912, "span_r": 0.4836, "span_f1": 0.2968, "exact": 0.0502, "fuzzy_f1": 0.3388, "neg_empty_recall": 0.549, "pos_full_retention": 0.2663, "compression": 0.8868}
+  },
+  "repo_ood": {
+    "n": 278,
+    "auc": 0.6317,
+    "r15": 0.2965,
+    "r25": 0.4182,
+    "abs_auroc": 0.5,
+    "p50_ms": 133.3,
+    "clean_l4": {"n": 251, "auc": 0.6664, "r15": 0.356, "r25": 0.4767}
+  },
+  "task_ood": {
+    "n": 108,
+    "auc": 0.6156,
+    "r15": 0.2682,
+    "r25": 0.4113,
+    "abs_auroc": 0.9907,
+    "p50_ms": 134.0
+  },
+  "heldout_31": {
+    "summary": {
+      "chinese": {"n": 3, "auc": 0.9102, "r15": 0.7556, "r25": 0.7556},
+      "compact": {"n": 2, "auc": 0.8933, "r15": 0.5417, "r25": 0.8333},
+      "diff": {"n": 2, "auc": 0.9908, "r15": 1.0, "r25": 1.0},
+      "hard": {"n": 9, "auc": 0.8861, "r15": 0.5926, "r25": 0.8642},
+      "jfind": {"n": 2, "auc": 0.9698, "r15": 1.0, "r25": 1.0},
+      "multilang": {"n": 5, "auc": 0.8798, "r15": 0.6778, "r25": 0.8044},
+      "std": {"n": 6, "auc": 0.9569, "r15": 0.9057, "r25": 0.9815},
+      "OVERALL": {"n": 29, "auc": 0.9156, "r15": 0.7416, "r25": 0.8835}
+    }
+  },
+  "ruler_16k": {
+    "families": {
+      "NIAH_MK3": {"4k_exact": 1.0, "4k_recall": 1.0, "mean_ms": 3678.3},
+      "NIAH_MV": {"4k_exact": 1.0, "4k_recall": 1.0, "mean_ms": 3791.3},
+      "VT_4hop": {"4k_exact": 0.1667, "4k_recall": 0.625, "mean_ms": 3586.4}
+    }
+  }
+}

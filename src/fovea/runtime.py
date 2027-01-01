@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import json
+import math
 import re
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -12,27 +12,9 @@ import torch
 from safetensors.torch import load_file as st_load
 from safetensors.torch import save_file as st_save
 
+from fovea.backends import CompiledResult
 from fovea.heads import HeadConfig, SpotlightHeads
 from fovea.qk_probe import LlamaQKProbeCapture, aggregate_multilayer_probe_attn
-
-
-@dataclass
-class CompiledResult:
-    mode: str  # "SAFE_FOLD" | "FOCUS_MAP" | "ABSTAIN" | "LOOP2_ESCALATE"
-    line_logits: np.ndarray
-    abstain_prob: float
-    safe_fold_prob: float
-    escalate_deep_prob: float
-    kept_indices: list[int] = field(default_factory=list)
-    ms: float = 0.0
-    hops_used: int = 1
-    input_tokens: int = 0
-    exit_layer: str = "L22"
-    budget_risk_probs: list[float] | None = None  # v0.3+ [P(miss_90% | 10%, 20%, 30%, 50% token budget)]
-    requested_exit_layer: str = "L22"
-    rerank_applied: bool = False
-    windows_scored: int = 1
-    rerank_candidate_count: int = 0
 
 
 def select_hop_anchors(
@@ -40,18 +22,21 @@ def select_hop_anchors(
     lines: list[str],
     seen_anchors: set[int],
     *,
-    min_logit: float = 1.2,
+    min_logit: float = 0.0,
+    min_above_median: float = 2.5,
     rel_margin: float = 1.5,
     max_anchors: int = 2,
 ) -> list[int]:
     """Pick unseen high-confidence frontier anchor line indices for the next multi-hop pass.
 
-    Domain-agnostic: picks only unseen non-empty lines scoring >= `min_logit` and within
-    `rel_margin` of the highest-scoring unseen line on this hop (prevents distractor drift).
+    Domain-agnostic: picks unseen non-empty lines scoring >= `max(min_logit, median + min_above_median)`
+    and within `rel_margin` of the highest-scoring unseen line on this hop (works across both v0.2 and
+    calibrated v0.5/v0.6 logit scales without triggering on noisy flat documents).
     """
     n = min(len(hop_logits), len(lines))
     if n == 0 or max_anchors <= 0:
         return []
+    eff_floor = max(float(min_logit), float(np.median(hop_logits[:n])) + float(min_above_median))
     order = np.argsort(-hop_logits[:n])
     best_unseen: float | None = None
     picked: list[int] = []
@@ -60,7 +45,7 @@ def select_hop_anchors(
         if i in seen_anchors:
             continue
         score = float(hop_logits[i])
-        if score < min_logit:
+        if score < eff_floor:
             break
         if not lines[i].strip():
             continue
@@ -205,6 +190,75 @@ def decode_viterbi_spans(
     return [i for i, v in enumerate(z) if v == 1]
 
 
+def configure_bidirectional_layers(backbone: Any, bidir_from_layer: int) -> list[Any]:
+    """Set `self_attn.is_causal = False` on 1-based layers `>= bidir_from_layer` (0 = all causal).
+
+    Works on bare `LlamaModel`, `LlamaForCausalLM`, and `PeftModel`-wrapped backbones.
+    Returns the list of decoder layers modified to bidirectional mode.
+    """
+    cur = backbone
+    layers = None
+    for _ in range(6):
+        if hasattr(cur, "layers"):
+            layers = cur.layers
+            break
+        if hasattr(cur, "model"):
+            cur = cur.model
+        elif hasattr(cur, "base_model"):
+            cur = cur.base_model
+        else:
+            break
+    if layers is None:
+        return []
+    bidir_layers: list[Any] = []
+    for idx0, lay in enumerate(layers):
+        attn = getattr(lay, "self_attn", None)
+        if attn is None:
+            continue
+        is_bidir = bool(bidir_from_layer > 0 and (idx0 + 1) >= bidir_from_layer)
+        attn.is_causal = not is_bidir
+        if is_bidir:
+            bidir_layers.append(lay)
+    return bidir_layers
+
+
+_EXIT_DIR_RE = re.compile(r"^heads_l(\d+)$")
+
+
+def discover_exit_dirs(model_dir: str | Path) -> list[tuple[int, str, Path]]:
+    """Discover numeric Matryoshka exit head dirs (`heads_l16`, `heads_l22`, `heads_l24`, ...) sorted by layer."""
+    root = Path(model_dir)
+    found: list[tuple[int, str, Path]] = []
+    if not root.is_dir():
+        return found
+    for sub in root.iterdir():
+        if not sub.is_dir():
+            continue
+        m = _EXIT_DIR_RE.match(sub.name)
+        if m and (sub / "spotlight_config.json").is_file():
+            idx = int(m.group(1))
+            found.append((idx, f"L{idx}", sub))
+    found.sort(key=lambda x: x[0])
+    return found
+
+
+def resolve_exit_name(requested: str, available: list[str]) -> str:
+    """Resolve explicit (`L16`, `L22`, `L24`), alias (`FAST`, `DEEP`, `AUTO`), or legacy `L22`->deep exit."""
+    req = (requested or "DEEP").strip().upper()
+    if req == "AUTO":
+        return "AUTO"
+    if not available:
+        return req
+    ordered = sorted(available, key=lambda s: int(s[1:]) if s.startswith("L") and s[1:].isdigit() else 999)
+    if req in ordered:
+        return req
+    if req == "FAST":
+        return ordered[0]
+    if req in ("DEEP", "L22"):
+        return ordered[-1]
+    return ordered[-1]
+
+
 @torch.no_grad()
 def forward_llama_with_heads(
     model: Any,
@@ -215,15 +269,21 @@ def forward_llama_with_heads(
     *,
     qk_capture: LlamaQKProbeCapture | None = None,
 ):
-    """Canonical single-window forward for HuggingFace `LlamaModel` + any v0.2/v0.3/v0.4 `SpotlightHeads`.
+    """Canonical single-window forward for HuggingFace `LlamaModel` + any v0.2/v0.3/v0.4/v0.6 `SpotlightHeads`.
 
-    Automatically handles L16/L22 exit, `pooling_mode`, multi-layer `aux_layers`, and O(L) `attn_layers`.
+    Automatically handles dynamic Matryoshka exits (`L16`/`L22`/`L24`), `pooling_mode`,
+    `struct_feat_dim`, `bidir_from_layer`, multi-layer `aux_layers`, and O(L) `attn_layers`.
     """
     ids = torch.tensor([win.input_ids], dtype=torch.long, device=device)
     layer_tag = heads.cfg.layer_tag.upper()
     aux_layers = list(getattr(heads.cfg, "aux_layers", None) or [])
     attn_layers = list(getattr(heads.cfg, "attn_layers", None) or [])
-    need_hidden = (layer_tag == "L16") or bool(aux_layers)
+    bidir_from = int(getattr(heads.cfg, "bidir_from_layer", 0) or 0)
+    configure_bidirectional_layers(model, bidir_from)
+    n_model_layers = int(getattr(getattr(model, "config", None), "num_hidden_layers", 22))
+    req_layer_num = int(layer_tag[1:]) if (layer_tag.startswith("L") and layer_tag[1:].isdigit()) else n_model_layers
+    is_intermediate_exit = 0 < req_layer_num < n_model_layers
+    need_hidden = is_intermediate_exit or bool(aux_layers)
 
     own_cap = None
     cap = qk_capture
@@ -239,8 +299,8 @@ def forward_llama_with_heads(
         if cap is not None and attn_layers:
             cap.end()
 
-    if layer_tag == "L16" and out.hidden_states is not None and len(out.hidden_states) > 16:
-        xf = out.hidden_states[16][0].float()
+    if is_intermediate_exit and out.hidden_states is not None and len(out.hidden_states) > req_layer_num:
+        xf = out.hidden_states[req_layer_num][0].float()
         hs_final = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
     else:
         hs_final = out.last_hidden_state[0].float()
@@ -279,6 +339,10 @@ def forward_llama_with_heads(
         for h in own_cap._handles:
             h.remove()
 
+    sf_t: torch.Tensor | None = None
+    if getattr(heads.cfg, "struct_feat_dim", 0) > 0 and getattr(win, "line_struct_feats", None) is not None:
+        sf_t = torch.tensor(win.line_struct_feats, dtype=torch.float32, device=device)
+
     return heads.forward_from_sequence(
         hs_final,
         win.line_end_pos,
@@ -287,6 +351,7 @@ def forward_llama_with_heads(
         win.dec_pos,
         a_line,
         aux_h_lines=aux_h_lines,
+        struct_feats=sf_t,
     )
 
 
@@ -310,76 +375,60 @@ def load_heads_checkpoint(ckpt_dir: str | Path, device: str | torch.device = "cu
     return heads
 
 
-@torch.no_grad()
-def score_window_features(
-    heads: SpotlightHeads,
-    window_feats: list[Any],
-    n_lines: int,
-    *,
-    abstain_thresh: float = 0.55,
-    safe_fold_thresh: float = 0.55,
-    escalate_thresh: float = 0.65,
-    keep_frac: float = 0.20,
-    context_pad: int = 2,
-) -> CompiledResult:
-    """Merge single or multi-window scores into document-level line logits & routing mode."""
-    device = next(heads.parameters()).device
-    layer_tag = heads.cfg.layer_tag
-    use_attn = heads.cfg.attn_dim > 0
-
-    merged = np.full(n_lines, -1e9, dtype=np.float32)
-    abstain_probs: list[float] = []
-    safe_probs: list[float] = []
-    esc_probs: list[float] = []
-    total_ms = 0.0
-
-    for wf in window_feats:
-        total_ms += float(wf.ms)
-        if layer_tag == "L22" and wf.h_line_l22 is not None:
-            hl = torch.from_numpy(wf.h_line_l22).to(device)
-            hd = torch.from_numpy(wf.h_dec_l22).to(device)
-        else:
-            hl = torch.from_numpy(wf.h_line_l16).to(device)
-            hd = torch.from_numpy(wf.h_dec_l16).to(device)
-        al = torch.from_numpy(wf.a_line).to(device) if use_attn else None
-
-        out = heads(hl, hd, al)
-        logits_np = out.line_logits.cpu().numpy()
-        s, e = wf.line_start, wf.line_end
-        merged[s:e] = np.maximum(merged[s:e], logits_np)
-        abstain_probs.append(float(out.abstain_prob.item()))
-        safe_probs.append(float(out.safe_fold_prob.item()))
-        esc_probs.append(float(out.escalate_deep_prob.item()))
-
-    # Across windows: document abstains only if ALL windows abstain (min abstain_prob)
-    doc_abstain = float(min(abstain_probs)) if abstain_probs else 1.0
-    doc_safe = float(min(safe_probs)) if safe_probs else 0.0
-    doc_esc = float(max(esc_probs)) if esc_probs else 0.0
-
-    if doc_abstain >= abstain_thresh:
-        mode = "ABSTAIN"
-        kept: list[int] = []
-    else:
-        k = max(1, int(round(n_lines * keep_frac)))
-        top_idx = np.argsort(-merged)[:k].tolist()
-        kept_set: set[int] = set()
-        for idx in top_idx:
-            for j in range(max(0, idx - context_pad), min(n_lines, idx + context_pad + 1)):
-                kept_set.add(j)
-        kept = sorted(kept_set)
-        if doc_safe >= safe_fold_thresh:
-            mode = "SAFE_FOLD"
-        elif doc_esc >= escalate_thresh:
-            mode = "LOOP2_ESCALATE"
-        else:
-            mode = "FOCUS_MAP"
-
-    return CompiledResult(
-        mode=mode,
-        line_logits=merged,
-        abstain_prob=doc_abstain,
-        safe_fold_prob=doc_safe,
-        escalate_deep_prob=doc_esc,
-        kept_indices=kept,
-        ms=total_ms,
+def extract_doc_threshold_features(
+    logits: np.ndarray,
+    abstain_prob: float = 0.0,
+) -> np.ndarray:
+    """Extract 14 domain-agnostic distribution features from a document's line logits."""
+    arr = np.asarray(logits, dtype=np.float64)
+    n = len(arr)
+    if n == 0:
+        return np.zeros(14, dtype=np.float64)
+    s = np.sort(arr)[::-1]
+    top1 = float(s[0])
+    top3 = float(s[: min(3, n)].mean())
+    top5 = float(s[: min(5, n)].mean())
+    top10 = float(s[: min(10, n)].mean())
+    q90 = float(s[min(n - 1, int(0.10 * (n - 1)))])
+    q75 = float(s[min(n - 1, int(0.25 * (n - 1)))])
+    med = float(s[n // 2])
+    mean = float(arr.mean())
+    std = float(arr.std()) if n > 1 else 0.0
+    gap90 = top1 - q90
+    frac0 = float(np.mean(arr > 0.0))
+    frac1 = float(np.mean(arr > 1.0))
+    return np.array(
+        [
+            top1, top3, top5, top10, q90, q75, med, mean, std,
+            gap90, frac0, frac1, math.log1p(n), float(abstain_prob),
+        ],
+        dtype=np.float64,
     )
+
+
+def predict_doc_threshold(
+    calibrator: dict[str, Any],
+    logits: np.ndarray,
+    abstain_prob: float = 0.0,
+) -> float:
+    """Apply a fitted post-hoc `doc_threshold_calibrator` to a document (pure NumPy, <0.05 ms)."""
+    arr = np.asarray(logits, dtype=np.float64)
+    if arr.size == 0:
+        return 0.0
+    top1 = float(np.max(arr))
+    floor = float(calibrator.get("floor", -1.5))
+    if calibrator.get("type") != "soft_fbeta_mlp_v1":
+        return max(floor, top1 - float(calibrator.get("delta", 2.0)))
+    x = extract_doc_threshold_features(arr, abstain_prob)
+    mu = np.asarray(calibrator["norm_mu"], dtype=np.float64)
+    sd = np.asarray(calibrator["norm_sd"], dtype=np.float64)
+    xn = np.clip((x - mu) / np.maximum(sd, 1e-4), -5.0, 5.0)
+    w1 = np.asarray(calibrator["w1"], dtype=np.float64)
+    b1 = np.asarray(calibrator["b1"], dtype=np.float64)
+    w2 = np.asarray(calibrator["w2"], dtype=np.float64)
+    b2 = np.asarray(calibrator["b2"], dtype=np.float64)
+    h = xn @ w1.T + b1
+    h = h / (1.0 + np.exp(-np.clip(h, -30.0, 30.0)))  # SiLU = x * sigmoid(x)
+    raw = float((h @ w2.T + b2).reshape(-1)[0])
+    delta = 0.20 + 5.80 / (1.0 + math.exp(-max(-30.0, min(30.0, raw))))
+    return float(max(floor, top1 - delta))

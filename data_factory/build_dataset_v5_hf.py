@@ -92,7 +92,7 @@ def _row_to_sample(row: dict[str, Any], idx: int, prefix: str) -> SpotlightSampl
         return None
     tool_out = str(row.get("tool_output") or "")
     lines = tool_out.split("\n")
-    if len(lines) < 6 or len(lines) > 2500:
+    if len(lines) < 3 or len(lines) > 2500:
         return None
     query = str(row.get("query") or "").strip()
     if len(query) < 8:

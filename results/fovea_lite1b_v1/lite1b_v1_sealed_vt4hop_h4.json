@@ -1,0 +1,8 @@
+{
+  "vt4hop_max_hops_4": {
+    "4k_exact": 0.6667,
+    "4k_recall": 0.9167,
+    "mean_ms": 4131.5,
+    "mean_hops": 3.5
+  }
+}

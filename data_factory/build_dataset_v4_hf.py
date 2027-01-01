@@ -66,7 +66,7 @@ def _is_ood_hash(key: str, mod: int = 10) -> bool:
 
 
 def _passes_clean_check(s: SpotlightSample, heldout_6grams: set[str]) -> bool:
-    if len(s.lines) < 12 or not s.query.strip():
+    if len(s.lines) < 3 or not s.query.strip():
         return False
     if not s.is_negative and not s.gold_lines:
         return False
@@ -74,7 +74,8 @@ def _passes_clean_check(s: SpotlightSample, heldout_6grams: set[str]) -> bool:
         return False
     if any(g < 0 or g >= len(s.lines) for g in s.gold_lines):
         return False
-    if not s.is_negative and len(s.gold_lines) > max(90, int(len(s.lines) * 0.78)):
+    max_gold = max(90, int(len(s.lines) * (0.90 if len(s.lines) <= 20 else 0.78)))
+    if not s.is_negative and len(s.gold_lines) > max_gold:
         return False
     low = (s.query + "\n" + s.source + "\n" + "\n".join(s.lines[:40])).lower()
     if any(b in low for b in HARD_FORBIDDEN_SUBSTRINGS):

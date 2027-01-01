@@ -1,0 +1,20 @@
+{
+  "BF16_orig": {
+    "unary_exact": 0.0,
+    "unary_rec": 0.625,
+    "crf_exact": 0.0,
+    "crf_rec": 0.5417
+  },
+  "NF4_orig": {
+    "unary_exact": 0.0,
+    "unary_rec": 0.625,
+    "crf_exact": 0.0,
+    "crf_rec": 0.625
+  },
+  "NF4_QAT": {
+    "unary_exact": 0.0,
+    "unary_rec": 0.5833,
+    "crf_exact": 0.1667,
+    "crf_rec": 0.6667
+  }
+}

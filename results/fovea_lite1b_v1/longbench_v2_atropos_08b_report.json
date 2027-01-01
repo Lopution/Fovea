@@ -1,0 +1,837 @@
+{
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "summary": {
+    "ATROPOS_16K": {
+      "overall": 0.7,
+      "non_dialogue": 0.6667,
+      "by_domain": {
+        "Code Repository Understanding": 0.75,
+        "Long Structured Data Understanding": 0.6,
+        "Single-Document QA": 0.5,
+        "Multi-Document QA": 0.8,
+        "Long-dialogue History Understanding": 0.8571
+      },
+      "mean_compression": 2.39,
+      "total_compression": 2.41
+    },
+    "ATROPOS_4K": {
+      "overall": 0.5,
+      "non_dialogue": 0.5455,
+      "by_domain": {
+        "Code Repository Understanding": 0.875,
+        "Long Structured Data Understanding": 0.6,
+        "Single-Document QA": 0.2,
+        "Multi-Document QA": 0.6,
+        "Long-dialogue History Understanding": 0.2857
+      },
+      "mean_compression": 9.49,
+      "total_compression": 9.49
+    }
+  },
+  "details": {
+    "ATROPOS_16K": [
+      {
+        "_id": "66f3ad93821e116aacb2e29f",
+        "domain": "Code Repository Understanding",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 101348,
+        "comp_chars": 66579,
+        "ratio": 1.52
+      },
+      {
+        "_id": "6708a096bb02136c067d1789",
+        "domain": "Code Repository Understanding",
+        "gold": "D",
+        "pred": "D",
+        "ok": true,
+        "raw_chars": 108019,
+        "comp_chars": 66317,
+        "ratio": 1.63
+      },
+      {
+        "_id": "66fcfb5fbb02136c067c93ae",
+        "domain": "Code Repository Understanding",
+        "gold": "D",
+        "pred": "D",
+        "ok": true,
+        "raw_chars": 129805,
+        "comp_chars": 66267,
+        "ratio": 1.96
+      },
+      {
+        "_id": "66f530ce821e116aacb32f09",
+        "domain": "Code Repository Understanding",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 193423,
+        "comp_chars": 66270,
+        "ratio": 2.92
+      },
+      {
+        "_id": "66ecf139821e116aacb1e0e1",
+        "domain": "Code Repository Understanding",
+        "gold": "C",
+        "pred": "D",
+        "ok": false,
+        "raw_chars": 197578,
+        "comp_chars": 66440,
+        "ratio": 2.97
+      },
+      {
+        "_id": "66ed3e90821e116aacb1f82f",
+        "domain": "Code Repository Understanding",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 278183,
+        "comp_chars": 66171,
+        "ratio": 4.2
+      },
+      {
+        "_id": "66fcf36fbb02136c067c919e",
+        "domain": "Code Repository Understanding",
+        "gold": "D",
+        "pred": "D",
+        "ok": true,
+        "raw_chars": 295339,
+        "comp_chars": 66273,
+        "ratio": 4.46
+      },
+      {
+        "_id": "66fa7c81bb02136c067c6e09",
+        "domain": "Code Repository Understanding",
+        "gold": "B",
+        "pred": "D",
+        "ok": false,
+        "raw_chars": 299000,
+        "comp_chars": 66258,
+        "ratio": 4.51
+      },
+      {
+        "_id": "66ed2c87821e116aacb1f149",
+        "domain": "Long Structured Data Understanding",
+        "gold": "A",
+        "pred": "D",
+        "ok": false,
+        "raw_chars": 59918,
+        "comp_chars": 60614,
+        "ratio": 0.99
+      },
+      {
+        "_id": "67062a63bb02136c067cf5ac",
+        "domain": "Long Structured Data Understanding",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 195192,
+        "comp_chars": 65990,
+        "ratio": 2.96
+      },
+      {
+        "_id": "6703a0ecbb02136c067cd11b",
+        "domain": "Long Structured Data Understanding",
+        "gold": "A",
+        "pred": "A",
+        "ok": true,
+        "raw_chars": 246048,
+        "comp_chars": 65870,
+        "ratio": 3.74
+      },
+      {
+        "_id": "66f2b5ec821e116aacb2b1ec",
+        "domain": "Long Structured Data Understanding",
+        "gold": "C",
+        "pred": "D",
+        "ok": false,
+        "raw_chars": 287498,
+        "comp_chars": 66272,
+        "ratio": 4.34
+      },
+      {
+        "_id": "66f95e11bb02136c067c5370",
+        "domain": "Long Structured Data Understanding",
+        "gold": "B",
+        "pred": "B",
+        "ok": true,
+        "raw_chars": 306252,
+        "comp_chars": 66212,
+        "ratio": 4.63
+      },
+      {
+        "_id": "66f91f2cbb02136c067c4b1e",
+        "domain": "Single-Document QA",
+        "gold": "B",
+        "pred": "D",
+        "ok": false,
+        "raw_chars": 51623,
+        "comp_chars": 52159,
+        "ratio": 0.99
+      },
+      {
+        "_id": "66ec25a5821e116aacb1b5d1",
+        "domain": "Single-Document QA",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 59693,
+        "comp_chars": 60208,
+        "ratio": 0.99
+      },
+      {
+        "_id": "66f3918f821e116aacb2d8b7",
+        "domain": "Single-Document QA",
+        "gold": "D",
+        "pred": "D",
+        "ok": true,
+        "raw_chars": 68204,
+        "comp_chars": 66327,
+        "ratio": 1.03
+      },
+      {
+        "_id": "66ebcc1e5a08c7b9b35df87d",
+        "domain": "Single-Document QA",
+        "gold": "C",
+        "pred": "A",
+        "ok": false,
+        "raw_chars": 77078,
+        "comp_chars": 66455,
+        "ratio": 1.16
+      },
+      {
+        "_id": "66ebc4af5a08c7b9b35dede0",
+        "domain": "Single-Document QA",
+        "gold": "A",
+        "pred": "B",
+        "ok": false,
+        "raw_chars": 88623,
+        "comp_chars": 66358,
+        "ratio": 1.34
+      },
+      {
+        "_id": "66f284ff821e116aacb29763",
+        "domain": "Single-Document QA",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 96492,
+        "comp_chars": 66179,
+        "ratio": 1.46
+      },
+      {
+        "_id": "66ebc95f5a08c7b9b35df497",
+        "domain": "Single-Document QA",
+        "gold": "B",
+        "pred": "B",
+        "ok": true,
+        "raw_chars": 108065,
+        "comp_chars": 66292,
+        "ratio": 1.63
+      },
+      {
+        "_id": "66ed0cb0821e116aacb1e6c1",
+        "domain": "Single-Document QA",
+        "gold": "A",
+        "pred": "A",
+        "ok": true,
+        "raw_chars": 142458,
+        "comp_chars": 67082,
+        "ratio": 2.12
+      },
+      {
+        "_id": "66fea153bb02136c067ca3e7",
+        "domain": "Single-Document QA",
+        "gold": "D",
+        "pred": "B",
+        "ok": false,
+        "raw_chars": 201717,
+        "comp_chars": 66169,
+        "ratio": 3.05
+      },
+      {
+        "_id": "66f793f4bb02136c067c306e",
+        "domain": "Single-Document QA",
+        "gold": "C",
+        "pred": "A",
+        "ok": false,
+        "raw_chars": 309484,
+        "comp_chars": 66442,
+        "ratio": 4.66
+      },
+      {
+        "_id": "66ec356a821e116aacb1c22b",
+        "domain": "Multi-Document QA",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 48765,
+        "comp_chars": 49278,
+        "ratio": 0.99
+      },
+      {
+        "_id": "66f8c6b4bb02136c067c4480",
+        "domain": "Multi-Document QA",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 58862,
+        "comp_chars": 59494,
+        "ratio": 0.99
+      },
+      {
+        "_id": "66fb5f73bb02136c067c7ae7",
+        "domain": "Multi-Document QA",
+        "gold": "D",
+        "pred": "D",
+        "ok": true,
+        "raw_chars": 76481,
+        "comp_chars": 66676,
+        "ratio": 1.15
+      },
+      {
+        "_id": "66f0ed5a821e116aacb265ab",
+        "domain": "Multi-Document QA",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 105253,
+        "comp_chars": 66201,
+        "ratio": 1.59
+      },
+      {
+        "_id": "66ec7ba6821e116aacb1d114",
+        "domain": "Multi-Document QA",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 139087,
+        "comp_chars": 66471,
+        "ratio": 2.09
+      },
+      {
+        "_id": "66f3c1c3821e116aacb2eaf6",
+        "domain": "Multi-Document QA",
+        "gold": "A",
+        "pred": "C",
+        "ok": false,
+        "raw_chars": 159675,
+        "comp_chars": 66225,
+        "ratio": 2.41
+      },
+      {
+        "_id": "66eecc45821e116aacb225c3",
+        "domain": "Multi-Document QA",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 195816,
+        "comp_chars": 66263,
+        "ratio": 2.96
+      },
+      {
+        "_id": "66fbe00fbb02136c067c84c8",
+        "domain": "Multi-Document QA",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 214954,
+        "comp_chars": 66394,
+        "ratio": 3.24
+      },
+      {
+        "_id": "66ed875e821e116aacb2023e",
+        "domain": "Multi-Document QA",
+        "gold": "A",
+        "pred": "B",
+        "ok": false,
+        "raw_chars": 259071,
+        "comp_chars": 66183,
+        "ratio": 3.91
+      },
+      {
+        "_id": "66eb873c5a08c7b9b35dd849",
+        "domain": "Multi-Document QA",
+        "gold": "B",
+        "pred": "B",
+        "ok": true,
+        "raw_chars": 296781,
+        "comp_chars": 66276,
+        "ratio": 4.48
+      },
+      {
+        "_id": "6713066fbb02136c067d3214",
+        "domain": "Long-dialogue History Understanding",
+        "gold": "D",
+        "pred": "D",
+        "ok": true,
+        "raw_chars": 87702,
+        "comp_chars": 66538,
+        "ratio": 1.32
+      },
+      {
+        "_id": "6719b9f1bb02136c067d4389",
+        "domain": "Long-dialogue History Understanding",
+        "gold": "A",
+        "pred": "D",
+        "ok": false,
+        "raw_chars": 88268,
+        "comp_chars": 66533,
+        "ratio": 1.33
+      },
+      {
+        "_id": "671b13f5bb02136c067d4ee3",
+        "domain": "Long-dialogue History Understanding",
+        "gold": "B",
+        "pred": "B",
+        "ok": true,
+        "raw_chars": 92437,
+        "comp_chars": 66394,
+        "ratio": 1.39
+      },
+      {
+        "_id": "671b2c05bb02136c067d50c8",
+        "domain": "Long-dialogue History Understanding",
+        "gold": "A",
+        "pred": "A",
+        "ok": true,
+        "raw_chars": 111001,
+        "comp_chars": 66441,
+        "ratio": 1.67
+      },
+      {
+        "_id": "671b3d9fbb02136c067d52b2",
+        "domain": "Long-dialogue History Understanding",
+        "gold": "D",
+        "pred": "D",
+        "ok": true,
+        "raw_chars": 111670,
+        "comp_chars": 66324,
+        "ratio": 1.68
+      },
+      {
+        "_id": "6719b96abb02136c067d4358",
+        "domain": "Long-dialogue History Understanding",
+        "gold": "B",
+        "pred": "B",
+        "ok": true,
+        "raw_chars": 136594,
+        "comp_chars": 66653,
+        "ratio": 2.05
+      },
+      {
+        "_id": "671b170cbb02136c067d4f4a",
+        "domain": "Long-dialogue History Understanding",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 195974,
+        "comp_chars": 66559,
+        "ratio": 2.94
+      }
+    ],
+    "ATROPOS_4K": [
+      {
+        "_id": "66f3ad93821e116aacb2e29f",
+        "domain": "Code Repository Understanding",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 101348,
+        "comp_chars": 16629,
+        "ratio": 6.09
+      },
+      {
+        "_id": "6708a096bb02136c067d1789",
+        "domain": "Code Repository Understanding",
+        "gold": "D",
+        "pred": "D",
+        "ok": true,
+        "raw_chars": 108019,
+        "comp_chars": 16571,
+        "ratio": 6.52
+      },
+      {
+        "_id": "66fcfb5fbb02136c067c93ae",
+        "domain": "Code Repository Understanding",
+        "gold": "D",
+        "pred": "D",
+        "ok": true,
+        "raw_chars": 129805,
+        "comp_chars": 16478,
+        "ratio": 7.88
+      },
+      {
+        "_id": "66f530ce821e116aacb32f09",
+        "domain": "Code Repository Understanding",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 193423,
+        "comp_chars": 16548,
+        "ratio": 11.69
+      },
+      {
+        "_id": "66ecf139821e116aacb1e0e1",
+        "domain": "Code Repository Understanding",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 197578,
+        "comp_chars": 16597,
+        "ratio": 11.9
+      },
+      {
+        "_id": "66ed3e90821e116aacb1f82f",
+        "domain": "Code Repository Understanding",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 278183,
+        "comp_chars": 16538,
+        "ratio": 16.82
+      },
+      {
+        "_id": "66fcf36fbb02136c067c919e",
+        "domain": "Code Repository Understanding",
+        "gold": "D",
+        "pred": "D",
+        "ok": true,
+        "raw_chars": 295339,
+        "comp_chars": 16522,
+        "ratio": 17.88
+      },
+      {
+        "_id": "66fa7c81bb02136c067c6e09",
+        "domain": "Code Repository Understanding",
+        "gold": "B",
+        "pred": "D",
+        "ok": false,
+        "raw_chars": 299000,
+        "comp_chars": 16526,
+        "ratio": 18.09
+      },
+      {
+        "_id": "66ed2c87821e116aacb1f149",
+        "domain": "Long Structured Data Understanding",
+        "gold": "A",
+        "pred": "D",
+        "ok": false,
+        "raw_chars": 59918,
+        "comp_chars": 16518,
+        "ratio": 3.63
+      },
+      {
+        "_id": "67062a63bb02136c067cf5ac",
+        "domain": "Long Structured Data Understanding",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 195192,
+        "comp_chars": 16346,
+        "ratio": 11.94
+      },
+      {
+        "_id": "6703a0ecbb02136c067cd11b",
+        "domain": "Long Structured Data Understanding",
+        "gold": "A",
+        "pred": "C",
+        "ok": false,
+        "raw_chars": 246048,
+        "comp_chars": 16244,
+        "ratio": 15.15
+      },
+      {
+        "_id": "66f2b5ec821e116aacb2b1ec",
+        "domain": "Long Structured Data Understanding",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 287498,
+        "comp_chars": 16578,
+        "ratio": 17.34
+      },
+      {
+        "_id": "66f95e11bb02136c067c5370",
+        "domain": "Long Structured Data Understanding",
+        "gold": "B",
+        "pred": "B",
+        "ok": true,
+        "raw_chars": 306252,
+        "comp_chars": 16539,
+        "ratio": 18.52
+      },
+      {
+        "_id": "66f91f2cbb02136c067c4b1e",
+        "domain": "Single-Document QA",
+        "gold": "B",
+        "pred": "D",
+        "ok": false,
+        "raw_chars": 51623,
+        "comp_chars": 16532,
+        "ratio": 3.12
+      },
+      {
+        "_id": "66ec25a5821e116aacb1b5d1",
+        "domain": "Single-Document QA",
+        "gold": "C",
+        "pred": "A",
+        "ok": false,
+        "raw_chars": 59693,
+        "comp_chars": 16558,
+        "ratio": 3.61
+      },
+      {
+        "_id": "66f3918f821e116aacb2d8b7",
+        "domain": "Single-Document QA",
+        "gold": "D",
+        "pred": "A",
+        "ok": false,
+        "raw_chars": 68204,
+        "comp_chars": 16546,
+        "ratio": 4.12
+      },
+      {
+        "_id": "66ebcc1e5a08c7b9b35df87d",
+        "domain": "Single-Document QA",
+        "gold": "C",
+        "pred": "A",
+        "ok": false,
+        "raw_chars": 77078,
+        "comp_chars": 16588,
+        "ratio": 4.65
+      },
+      {
+        "_id": "66ebc4af5a08c7b9b35dede0",
+        "domain": "Single-Document QA",
+        "gold": "A",
+        "pred": "B",
+        "ok": false,
+        "raw_chars": 88623,
+        "comp_chars": 16579,
+        "ratio": 5.35
+      },
+      {
+        "_id": "66f284ff821e116aacb29763",
+        "domain": "Single-Document QA",
+        "gold": "C",
+        "pred": "D",
+        "ok": false,
+        "raw_chars": 96492,
+        "comp_chars": 16368,
+        "ratio": 5.9
+      },
+      {
+        "_id": "66ebc95f5a08c7b9b35df497",
+        "domain": "Single-Document QA",
+        "gold": "B",
+        "pred": "B",
+        "ok": true,
+        "raw_chars": 108065,
+        "comp_chars": 16554,
+        "ratio": 6.53
+      },
+      {
+        "_id": "66ed0cb0821e116aacb1e6c1",
+        "domain": "Single-Document QA",
+        "gold": "A",
+        "pred": "A",
+        "ok": true,
+        "raw_chars": 142458,
+        "comp_chars": 16639,
+        "ratio": 8.56
+      },
+      {
+        "_id": "66fea153bb02136c067ca3e7",
+        "domain": "Single-Document QA",
+        "gold": "D",
+        "pred": "B",
+        "ok": false,
+        "raw_chars": 201717,
+        "comp_chars": 16551,
+        "ratio": 12.19
+      },
+      {
+        "_id": "66f793f4bb02136c067c306e",
+        "domain": "Single-Document QA",
+        "gold": "C",
+        "pred": "A",
+        "ok": false,
+        "raw_chars": 309484,
+        "comp_chars": 16614,
+        "ratio": 18.63
+      },
+      {
+        "_id": "66ec356a821e116aacb1c22b",
+        "domain": "Multi-Document QA",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 48765,
+        "comp_chars": 16633,
+        "ratio": 2.93
+      },
+      {
+        "_id": "66f8c6b4bb02136c067c4480",
+        "domain": "Multi-Document QA",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 58862,
+        "comp_chars": 16503,
+        "ratio": 3.57
+      },
+      {
+        "_id": "66fb5f73bb02136c067c7ae7",
+        "domain": "Multi-Document QA",
+        "gold": "D",
+        "pred": "B",
+        "ok": false,
+        "raw_chars": 76481,
+        "comp_chars": 16571,
+        "ratio": 4.62
+      },
+      {
+        "_id": "66f0ed5a821e116aacb265ab",
+        "domain": "Multi-Document QA",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 105253,
+        "comp_chars": 16551,
+        "ratio": 6.36
+      },
+      {
+        "_id": "66ec7ba6821e116aacb1d114",
+        "domain": "Multi-Document QA",
+        "gold": "C",
+        "pred": "A",
+        "ok": false,
+        "raw_chars": 139087,
+        "comp_chars": 16582,
+        "ratio": 8.39
+      },
+      {
+        "_id": "66f3c1c3821e116aacb2eaf6",
+        "domain": "Multi-Document QA",
+        "gold": "A",
+        "pred": "C",
+        "ok": false,
+        "raw_chars": 159675,
+        "comp_chars": 16538,
+        "ratio": 9.66
+      },
+      {
+        "_id": "66eecc45821e116aacb225c3",
+        "domain": "Multi-Document QA",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 195816,
+        "comp_chars": 16582,
+        "ratio": 11.81
+      },
+      {
+        "_id": "66fbe00fbb02136c067c84c8",
+        "domain": "Multi-Document QA",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 214954,
+        "comp_chars": 16582,
+        "ratio": 12.96
+      },
+      {
+        "_id": "66ed875e821e116aacb2023e",
+        "domain": "Multi-Document QA",
+        "gold": "A",
+        "pred": "B",
+        "ok": false,
+        "raw_chars": 259071,
+        "comp_chars": 16541,
+        "ratio": 15.66
+      },
+      {
+        "_id": "66eb873c5a08c7b9b35dd849",
+        "domain": "Multi-Document QA",
+        "gold": "B",
+        "pred": "B",
+        "ok": true,
+        "raw_chars": 296781,
+        "comp_chars": 16557,
+        "ratio": 17.92
+      },
+      {
+        "_id": "6713066fbb02136c067d3214",
+        "domain": "Long-dialogue History Understanding",
+        "gold": "D",
+        "pred": "C",
+        "ok": false,
+        "raw_chars": 87702,
+        "comp_chars": 16616,
+        "ratio": 5.28
+      },
+      {
+        "_id": "6719b9f1bb02136c067d4389",
+        "domain": "Long-dialogue History Understanding",
+        "gold": "A",
+        "pred": "C",
+        "ok": false,
+        "raw_chars": 88268,
+        "comp_chars": 16559,
+        "ratio": 5.33
+      },
+      {
+        "_id": "671b13f5bb02136c067d4ee3",
+        "domain": "Long-dialogue History Understanding",
+        "gold": "B",
+        "pred": "C",
+        "ok": false,
+        "raw_chars": 92437,
+        "comp_chars": 16498,
+        "ratio": 5.6
+      },
+      {
+        "_id": "671b2c05bb02136c067d50c8",
+        "domain": "Long-dialogue History Understanding",
+        "gold": "A",
+        "pred": "C",
+        "ok": false,
+        "raw_chars": 111001,
+        "comp_chars": 16560,
+        "ratio": 6.7
+      },
+      {
+        "_id": "671b3d9fbb02136c067d52b2",
+        "domain": "Long-dialogue History Understanding",
+        "gold": "D",
+        "pred": "C",
+        "ok": false,
+        "raw_chars": 111670,
+        "comp_chars": 16614,
+        "ratio": 6.72
+      },
+      {
+        "_id": "6719b96abb02136c067d4358",
+        "domain": "Long-dialogue History Understanding",
+        "gold": "B",
+        "pred": "B",
+        "ok": true,
+        "raw_chars": 136594,
+        "comp_chars": 16635,
+        "ratio": 8.21
+      },
+      {
+        "_id": "671b170cbb02136c067d4f4a",
+        "domain": "Long-dialogue History Understanding",
+        "gold": "C",
+        "pred": "C",
+        "ok": true,
+        "raw_chars": 195974,
+        "comp_chars": 16606,
+        "ratio": 11.8
+      }
+    ]
+  }
+}

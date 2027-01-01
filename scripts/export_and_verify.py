@@ -16,7 +16,13 @@ import torch
 from transformers import AutoTokenizer, LlamaModel
 
 from fovea.prompt import build_sandwich_windows
-from fovea.runtime import forward_llama_with_heads, load_heads_checkpoint, save_heads_checkpoint
+from fovea.runtime import (
+    configure_bidirectional_layers,
+    discover_exit_dirs,
+    forward_llama_with_heads,
+    load_heads_checkpoint,
+    save_heads_checkpoint,
+)
 from scripts.train_lora import load_nanbeige_as_native_llama
 
 
@@ -154,14 +160,25 @@ def main() -> None:
     from peft import PeftModel
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    heads_l16 = load_heads_checkpoint(args.ckpt_dir / "heads_l16", device=device)
-    heads_l22 = load_heads_checkpoint(args.ckpt_dir / "heads_l22", device=device)
+    exit_dirs = discover_exit_dirs(args.ckpt_dir)
+    assert len(exit_dirs) >= 1, f"Expected >=1 exit head dir under {args.ckpt_dir}, found {exit_dirs}"
+    fast_idx, fast_tag, fast_dir = exit_dirs[0]
+    deep_idx, deep_tag, deep_dir = exit_dirs[-1]
+    dual_exit = len(exit_dirs) >= 2 and fast_dir != deep_dir
+    loaded_exits: list[tuple[int, str, Path, Any]] = [
+        (idx, tag, p, load_heads_checkpoint(p, device=device)) for idx, tag, p in exit_dirs
+    ]
+    heads_deep = loaded_exits[-1][3]
+    heads_fast = loaded_exits[0][3]
 
     tokenizer = AutoTokenizer.from_pretrained(args.ckpt_dir, use_fast=True, trust_remote_code=True)
     backbone = load_nanbeige_as_native_llama(args.base_model, qlora=False, attn_implementation="sdpa").to(device).eval()
     eps = float(getattr(backbone.config, "rms_norm_eps", 1e-5))
 
     peft_model = PeftModel.from_pretrained(backbone, args.ckpt_dir / "lora_adapter").to(device).eval()
+    bidir_from = int(getattr(heads_deep.cfg, "bidir_from_layer", 0) or 0)
+    if bidir_from > 0:
+        configure_bidirectional_layers(peft_model, bidir_from)
 
     probe_lines = [
         "# legacy config DEPRECATED",
@@ -173,67 +190,70 @@ def main() -> None:
     win = build_sandwich_windows("Locate timing side-channel in signature check", probe_lines, tokenizer)[0]
     ids = torch.tensor([win.input_ids], dtype=torch.long, device=device)
 
+    ref_hidden: dict[str, torch.Tensor] = {}
+    ref_logits: dict[str, np.ndarray] = {}
+    num_layers = int(backbone.config.num_hidden_layers)
     with torch.no_grad():
         out_ref = peft_model(input_ids=ids, use_cache=False, output_hidden_states=True)
-        h16_ref = _unit_rms_norm(out_ref.hidden_states[16][0], eps)
-        h22_ref = out_ref.last_hidden_state[0].float()
-        ref_l16 = forward_llama_with_heads(peft_model, heads_l16, win, device, eps).line_logits.cpu().numpy()
-        ref_l22 = forward_llama_with_heads(peft_model, heads_l22, win, device, eps).line_logits.cpu().numpy()
+        for idx, tag, _, h_mod in loaded_exits:
+            ref_hidden[tag] = out_ref.last_hidden_state[0].float() if idx == num_layers else _unit_rms_norm(out_ref.hidden_states[idx][0], eps)
+            ref_logits[tag] = forward_llama_with_heads(peft_model, h_mod, win, device, eps).line_logits.cpu().numpy()
 
     merged = peft_model.merge_and_unload().eval()
     # merged is ALREADY a pure native LlamaModel (no lm_head, zero trust_remote_code!)
     args.export_dir.mkdir(parents=True, exist_ok=True)
     merged.save_pretrained(args.export_dir, safe_serialization=True)
     tokenizer.save_pretrained(args.export_dir)
-    for sub_name, h_mod in (("heads_l16", heads_l16), ("heads_l22", heads_l22)):
-        src_cfg = json.loads((args.ckpt_dir / sub_name / "spotlight_config.json").read_text(encoding="utf-8"))
-        save_heads_checkpoint(h_mod, args.export_dir / sub_name, extra_meta=src_cfg.get("meta"))
+    for _, _, p, h_mod in loaded_exits:
+        src_cfg = json.loads((p / "spotlight_config.json").read_text(encoding="utf-8"))
+        save_heads_checkpoint(h_mod, args.export_dir / p.name, extra_meta=src_cfg.get("meta"))
 
     del merged, peft_model, backbone
     torch.cuda.empty_cache()
 
-    # Reload pure standard LlamaModel WITHOUT trust_remote_code and verify parity on BOTH exits!
+    # Reload pure standard LlamaModel WITHOUT trust_remote_code and verify parity on all exits!
     reloaded = LlamaModel.from_pretrained(args.export_dir, dtype=torch.bfloat16, attn_implementation="sdpa").to(device).eval()
+    if bidir_from > 0:
+        configure_bidirectional_layers(reloaded, bidir_from)
+    exit_reports: dict[str, dict[str, Any]] = {}
     with torch.no_grad():
         out_new = reloaded(input_ids=ids, use_cache=False, output_hidden_states=True)
-        h16_new = _unit_rms_norm(out_new.hidden_states[16][0], eps)
-        h22_new = out_new.last_hidden_state[0].float()
-        new_l16 = forward_llama_with_heads(reloaded, heads_l16, win, device, eps).line_logits.cpu().numpy()
-        new_l22 = forward_llama_with_heads(reloaded, heads_l22, win, device, eps).line_logits.cpu().numpy()
+        for idx, tag, _, h_mod in loaded_exits:
+            h_new = out_new.last_hidden_state[0].float() if idx == num_layers else _unit_rms_norm(out_new.hidden_states[idx][0], eps)
+            l_new = forward_llama_with_heads(reloaded, h_mod, win, device, eps).line_logits.cpu().numpy()
+            exit_reports[tag.lower()] = {
+                "hidden_max_diff": round(float((ref_hidden[tag] - h_new).abs().max().item()), 6),
+                "line_logit_max_diff": round(float(np.max(np.abs(ref_logits[tag] - l_new))), 6),
+                "top1_selection_parity": bool(int(np.argmax(ref_logits[tag])) == int(np.argmax(l_new))),
+                "sanity_cases": _check_sanity_cases(reloaded, h_mod, tokenizer, device, eps, tag),
+            }
 
-    sanity_l16 = _check_sanity_cases(reloaded, heads_l16, tokenizer, device, eps, "L16")
-    sanity_l22 = _check_sanity_cases(reloaded, heads_l22, tokenizer, device, eps, "L22")
-
-    report = {
-        "model": "Fovea-3B",
+    arch_tag = f"Matryoshka {fast_tag}+{deep_tag}" if dual_exit else f"Single-Exit {deep_tag}"
+    report: dict[str, Any] = {
+        "model": "Fovea",
         "version": args.version,
         "base_model": args.base_model,
         "license": "Apache-2.0",
-        "exported_architecture": "LlamaModel (no lm_head, zero trust_remote_code, Matryoshka L16+L22)",
+        "exported_architecture": f"LlamaModel (no lm_head, zero trust_remote_code, {arch_tag})",
         "num_hidden_layers": int(reloaded.config.num_hidden_layers),
-        "pooling_mode": heads_l22.cfg.pooling_mode,
-        "num_budget_bins": int(heads_l22.cfg.num_budget_bins),
-        "aux_layers_l16": list(heads_l16.cfg.aux_layers),
-        "aux_layers_l22": list(heads_l22.cfg.aux_layers),
-        "attn_layers_l22": list(heads_l22.cfg.attn_layers),
-        "attn_dim_l22": int(heads_l22.cfg.attn_dim),
-        "l16": {
-            "hidden_max_diff": round(float((h16_ref - h16_new).abs().max().item()), 6),
-            "line_logit_max_diff": round(float(np.max(np.abs(ref_l16 - new_l16))), 6),
-            "top1_selection_parity": bool(int(np.argmax(ref_l16)) == int(np.argmax(new_l16))),
-            "sanity_cases": sanity_l16,
-        },
-        "l22": {
-            "hidden_max_diff": round(float((h22_ref - h22_new).abs().max().item()), 6),
-            "line_logit_max_diff": round(float(np.max(np.abs(ref_l22 - new_l22))), 6),
-            "top1_selection_parity": bool(int(np.argmax(ref_l22)) == int(np.argmax(new_l22))),
-            "sanity_cases": sanity_l22,
-        },
+        "fast_exit_layer": fast_idx,
+        "deep_exit_layer": deep_idx,
+        "pooling_mode": heads_deep.cfg.pooling_mode,
+        "bidir_from_layer": bidir_from,
+        "struct_feat_dim": int(getattr(heads_deep.cfg, "struct_feat_dim", 0) or 0),
+        "num_budget_bins": int(heads_deep.cfg.num_budget_bins),
+        "aux_layers_fast": list(heads_fast.cfg.aux_layers),
+        "aux_layers_deep": list(heads_deep.cfg.aux_layers),
+        "exits": exit_reports,
     }
+    # Preserve top-level per-exit keys (e.g. `l16`, `l22`, `l24`) for downstream report readers
+    for tag_lo, rep in exit_reports.items():
+        report[tag_lo] = rep
     (args.export_dir / "export_verification_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
-    assert report["l16"]["top1_selection_parity"] and report["l22"]["top1_selection_parity"]
-    assert report["l16"]["line_logit_max_diff"] < 0.15 and report["l22"]["line_logit_max_diff"] < 0.15
+    for tag_lo, rep in exit_reports.items():
+        assert rep["top1_selection_parity"], f"Top-1 parity failed for exit {tag_lo}"
+        assert rep["line_logit_max_diff"] < 0.15, f"Logit parity diff too large for exit {tag_lo}: {rep['line_logit_max_diff']}"
 
 
 if __name__ == "__main__":

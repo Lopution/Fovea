@@ -28,7 +28,6 @@ from typing import Any, Literal
 
 import anyio
 import numpy as np
-import torch
 import uvicorn
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
@@ -39,14 +38,9 @@ try:
 except ImportError:  # pragma: no cover - optional zstd body decompression
     zstd = None  # type: ignore[assignment]
 
+from fovea.backends import LineScorer, load_scorer_backend
+from fovea.device import empty_device_cache, vram_stats_mb
 from fovea.metrics import bm25_score_lines
-from fovea.nf4_engine import (
-    FoveaHFEngine,
-    FoveaNF4Engine,
-    _device_vram_mb,
-    _empty_device_cache,
-    load_fovea_engine,
-)
 from fovea.omp_shaper import (
     DOC_EXT_RE,
     EXEMPT_DIFF_MAX,
@@ -63,7 +57,6 @@ from fovea.omp_shaper import (
     is_diff,
     is_grid,
     is_test_source,
-    outline_and_fold_bash,
     outline_source,
     shape_seen_only,
     shape_test_run,
@@ -126,16 +119,47 @@ def resolve_shape_risk_mode(
     intent_hits: int,
     engine_mode: str = "FOCUS_MAP",
     budget_risk_probs: list[float] | None = None,
+    conformal_threshold: float | None = None,
+    required_chars: int | None = None,
+    exists_prob: float | None = None,
+    cognitive_probs: dict[str, float] | None = None,
 ) -> tuple[str, int]:
-    """Three-way + budget-aware risk router separating `no_match` from `uncertain` / unsafe budgets.
+    """Three-way + Cognitive/Expectile (v1.0) / Split CRC / legacy budget-aware risk router.
 
-    - `no_match`: high-confidence irrelevant output (`abstain>=0.85`, `max_logit<=-1.5`, zero intent hits,
-      and not an explicit file read) -> compact to `min(budget_chars, 1400)`.
-    - `uncertain`: ambiguous/OOD/low-confidence (`abstain>=0.45`, `max_logit<0.8`, low `safe_fold` on read,
-      or v0.3 `budget_risk_probs` predicting high miss probability at current budget) -> adaptively WIDEN
-      budget to the smallest safe bin (up to `9000` chars) so evidence is never silently dropped.
-    - `safe_fold` / `focus_map`: confident localized match -> normal calibrated budget.
+    - Cognitive / Expectile v1.0 path (`cognitive_probs is not None`):
+      Honors `engine_mode` (`SAFE_FOLD` / `FOCUS_MAP` / `ABSTAIN`) and 3-dim `[exists, is_closed, conflict_or_override]`.
+    - Split CRC path (`conformal_threshold is not None and required_chars is not None`):
+      * `no_match`: `exists_prob < 0.15` (non-explicit-read, zero intent hits) -> compact `<= 1400`.
+      * `safe_fold`: conformal set `required_chars <= budget_chars` -> keep budget.
+      * `uncertain`: conformal set exceeds budget -> widen to `min(required_chars, 9000)`.
+    - Legacy v0.x path: preserves exact 3-way + `budget_risk_probs` routing.
     """
+    if cognitive_probs is not None:
+        ex = float(cognitive_probs.get("exists", exists_prob if exists_prob is not None else max(0.0, 1.0 - float(abstain_prob))))
+        cl = float(cognitive_probs.get("is_closed", 1.0))
+        cf = float(cognitive_probs.get("conflict_or_override", 0.0))
+        em = engine_mode.upper()
+        if (not is_explicit_file_read) and intent_hits == 0 and (em in ("ABSTAIN", "NO_MATCH") or ex < 0.15):
+            return "no_match", min(budget_chars, 1400)
+        if em == "SAFE_FOLD" and ex >= 0.55 and cl >= 0.50 and cf <= 0.35:
+            return "safe_fold", budget_chars
+        proposed = min(int(budget_chars * 1.75), 9000, max(budget_chars, int(text_len * 0.72)))
+        return "uncertain", max(budget_chars, proposed)
+
+    if conformal_threshold is not None and required_chars is not None:
+        eff_ex = float(exists_prob) if exists_prob is not None else max(0.0, 1.0 - float(abstain_prob))
+        if (not is_explicit_file_read) and eff_ex < 0.15 and intent_hits == 0:
+            return "no_match", min(budget_chars, 1400)
+        # Gate uncertain existence or invalid/infeasible CRC (`<= 0`) BEFORE conformal sizing so low confidence
+        # NEVER shrinks `required_chars` into a false `safe_fold`!
+        if float(conformal_threshold) <= 0.0 or eff_ex < 0.55:
+            proposed = min(int(budget_chars * 1.75), 9000, max(budget_chars, int(text_len * 0.72)))
+            return "uncertain", max(budget_chars, proposed)
+        if int(required_chars) <= budget_chars:
+            return "safe_fold", budget_chars
+        widened = max(budget_chars, min(int(required_chars), 9000))
+        return "uncertain", widened
+
     is_no_match = (
         (not is_explicit_file_read)
         and abstain_prob >= 0.85
@@ -196,45 +220,12 @@ def _append_fetchback(entry: dict[str, Any]) -> None:
         pass
 
 
-def shape_lines_calibrated(
-    lines: list[str],
-    probs: np.ndarray,
-    *,
-    budget_chars: int = 3000,
-    intent: str = "",
-    head: int = 3,
-    tail: int = 4,
-    ctx: int = 1,
-    is_read: bool = False,
-    spill_dir: Path | None = None,
-    source_label: str = "output",
-    number_lines: bool = False,
-    first_line: int = 1,
-    seen_lines: set[int] | None = None,
-) -> OmpShapeOutput:
-    """Delegate calibrated window shaping to `fovea.omp_shaper.shape_window_calibrated`."""
-    return shape_window_calibrated(
-        lines=lines,
-        probs=probs,
-        budget_chars=budget_chars,
-        intent=intent,
-        head=head,
-        tail=tail,
-        ctx=ctx,
-        is_read=is_read,
-        spill_dir=spill_dir,
-        source_label=source_label,
-        number_lines=number_lines,
-        first_line=first_line,
-        seen_lines=seen_lines,
-    )
-
-
 class _ServerState:
-    engine: FoveaNF4Engine | FoveaHFEngine | None = None
+    engine: LineScorer | None = None
     lock: asyncio.Lock | None = None
     spill_dir: Path = FOVEA_HOME / "spills"
     trace_path: Path | None = None
+    backend: str = "fovea"
     exit_layer: str = "L22"
     device: str = "auto"
     dtype: str = "auto"
@@ -336,14 +327,7 @@ def _rss_mb() -> float:
 
 
 def _vram_stats_mb(device: str | None) -> tuple[float, float]:
-    dev = device or ""
-    if dev == "cuda" and torch.cuda.is_available():
-        return (
-            round(torch.cuda.memory_allocated() / 1048576.0, 1),
-            round(torch.cuda.memory_reserved() / 1048576.0, 1),
-        )
-    alloc = round(_device_vram_mb(dev), 1) if dev else 0.0
-    return alloc, alloc
+    return vram_stats_mb(device)
 
 
 async def _read_json_body(request: Request, request_id: str) -> tuple[dict[str, Any] | None, JSONResponse | None]:
@@ -381,10 +365,11 @@ def _resolve_routing(
     max_hops_override: int | None = None,
 ) -> tuple[str, int]:
     t = (thinking or "low").strip().lower()
-    if exit_override and exit_override.upper() in ("L16", "L22", "AUTO"):
-        ex = exit_override.upper()
+    req_ex = (exit_override or "").strip().upper()
+    if req_ex in ("FAST", "DEEP", "AUTO") or re.fullmatch(r"L\d+", req_ex):
+        ex = req_ex
     elif t == "fast":
-        ex = "L16"
+        ex = "FAST"
     elif t in ("balanced", "auto"):
         ex = "AUTO"
     else:
@@ -417,7 +402,8 @@ async def _score_locked(
         try:
             if not state.engine.resident_on_gpu:
                 wake_ms = await anyio.to_thread.run_sync(state.engine.ensure_resident_on_gpu)
-                log.info("Woke Fovea NF4 weights from OS page cache to GPU in %.1f ms", wake_ms)
+                if wake_ms > 0.0:
+                    log.info("Woke %s weights from OS page cache to GPU in %.1f ms", state.engine.backend_name, wake_ms)
             return await anyio.to_thread.run_sync(
                 lambda: state.engine.score_document(
                     query,
@@ -574,14 +560,19 @@ async def spotlight_read(
 
     ex, hops = _resolve_routing(thinking)
     q = intent.strip() or "Locate the most important code, errors, or definitions."
+    native_max_toks = int(getattr(state.engine, "max_native_tokens", 8192)) if state.engine is not None else 8192
     t0 = time.perf_counter()
-    res = await _score_locked(q, lines, source=f"read {p}", exit_layer=ex, max_hops=hops)
+    res = await _score_locked(q, lines, source=f"read {p}", max_tokens=native_max_toks, exit_layer=ex, max_hops=hops)
     assert res is not None
-    probs = _sigmoid(res.line_logits).astype(np.float64)
+    probs = (
+        res.line_probs.astype(np.float64)
+        if (res.line_probs is not None and len(res.line_probs) == len(lines))
+        else _sigmoid(res.line_logits).astype(np.float64)
+    )
     for i, ln in enumerate(lines):
-        if not re.search(r"\S", ln):
+        if not ln.strip():
             probs[i] = 0.0
-    shaped = shape_lines_calibrated(
+    shaped = shape_window_calibrated(
         lines=lines,
         probs=probs,
         budget_chars=budget,
@@ -590,6 +581,8 @@ async def spotlight_read(
         spill_dir=None,
         source_label=str(p),
         number_lines=True,
+        calibrated=(res.conformal_threshold is not None),
+        rank_scores=res.line_logits,
     )
     ms = (time.perf_counter() - t0) * 1000.0
     saved_pct = (1.0 - shaped.out_chars / max(shaped.in_chars, 1)) * 100.0
@@ -623,7 +616,7 @@ async def spotlight_find(
     if len(paths) <= k:
         return f"# {root_path} ({len(paths)} files, all shown)\n" + "\n".join(paths)
 
-    ex = "L16" if thinking == "low" else "L22"
+    ex = "FAST" if thinking == "low" else "DEEP"
     t0 = time.perf_counter()
     tree_lines, line_to_path = _group_paths_as_tree(paths)
     q = f"Find the source files in this repository that implement: {query}"
@@ -669,7 +662,7 @@ async def spotlight_search(
     if len(paths) > n_files:
         tree_lines, line_to_path = _group_paths_as_tree(paths)
         q_find = f"Find the source files in this repository that implement: {query}"
-        w1 = await _score_locked(q_find, tree_lines, source="git ls-files", exit_layer="L16", max_hops=1)
+        w1 = await _score_locked(q_find, tree_lines, source="git ls-files", exit_layer="FAST", max_hops=1)
         assert w1 is not None
         tree_probs = _sigmoid(w1.line_logits)
         scores = [0.0] * len(paths)
@@ -709,13 +702,18 @@ async def spotlight_search(
             sections.append(f"## [{scores[idx]:.3f}] {rel} ({len(lines)} lines, whole)\n{numbered}")
             continue
 
-        res = await _score_locked(query, lines, source=f"read {fp}", exit_layer=ex_w2, max_hops=hops_w2)
+        native_max_toks = int(getattr(state.engine, "max_native_tokens", 8192)) if state.engine is not None else 8192
+        res = await _score_locked(query, lines, source=f"read {fp}", max_tokens=native_max_toks, exit_layer=ex_w2, max_hops=hops_w2)
         assert res is not None
-        probs = _sigmoid(res.line_logits).astype(np.float64)
+        probs = (
+            res.line_probs.astype(np.float64)
+            if (res.line_probs is not None and len(res.line_probs) == len(lines))
+            else _sigmoid(res.line_logits).astype(np.float64)
+        )
         for li, ln in enumerate(lines):
-            if not re.search(r"\S", ln):
+            if not ln.strip():
                 probs[li] = 0.0
-        shaped = shape_lines_calibrated(
+        shaped = shape_window_calibrated(
             lines=lines,
             probs=probs,
             budget_chars=budget,
@@ -724,6 +722,8 @@ async def spotlight_search(
             spill_dir=None,
             source_label=str(fp),
             number_lines=True,
+            calibrated=(res.conformal_threshold is not None),
+            rank_scores=res.line_logits,
         )
         saved_pct = (1.0 - shaped.out_chars / max(shaped.in_chars, 1)) * 100.0
         sections.append(
@@ -785,7 +785,8 @@ async def lifespan(_app: FastAPI):
     state.last_activity_mono = time.monotonic()
     if state.engine is None:
         log.info(
-            "Loading %s (exit=%s, device=%s, dtype=%s, idle_offload=%.0fs) from %s ...",
+            "Loading backend=%s model=%s (exit=%s, device=%s, dtype=%s, idle_offload=%.0fs) from %s ...",
+            state.backend,
             state.model_id,
             state.exit_layer,
             state.device,
@@ -793,19 +794,22 @@ async def lifespan(_app: FastAPI):
             state.idle_offload_s,
             state.model_dir,
         )
-        state.engine = load_fovea_engine(
-            state.model_dir,
+        state.engine = load_scorer_backend(
+            state.backend,
+            model_dir=state.model_dir,
             exit_layer=state.exit_layer,
             device=state.device,
             dtype=state.dtype,
             use_w4a8=state.use_w4a8,
         )
+    exits = list(getattr(state.engine, "available_exits", None) or sorted(getattr(state.engine, "heads_by_exit", {}).keys()))
     log.info(
-        "Fovea Spotlight ready! model=%s device=%s kernel=%s exits=%s idle_offload=%.0fs static_vram=%.1f MB load=%.2fs mcp=/mcp",
+        "Fovea Server ready! backend=%s model=%s device=%s kernel=%s exits=%s idle_offload=%.0fs static_vram=%.1f MB load=%.2fs mcp=/mcp",
+        state.engine.backend_name,
         state.model_id,
         state.engine.device,
         state.engine.compute_kernel,
-        sorted(state.engine.heads_by_exit.keys()),
+        exits,
         state.idle_offload_s,
         state.engine.static_vram_mb,
         state.engine.load_time_s,
@@ -823,7 +827,7 @@ async def lifespan(_app: FastAPI):
             except asyncio.CancelledError:
                 pass
         if state.engine is not None:
-            _empty_device_cache(state.engine.device)
+            empty_device_cache(state.engine.device)
 
 
 app = FastAPI(title="Fovea-3B Spotlight & MCP Service", lifespan=lifespan)
@@ -834,15 +838,21 @@ async def health() -> dict[str, Any]:
     eng = state.engine
     alloc_mb, resv_mb = _vram_stats_mb(eng.device if eng else None)
     idle_for = round(max(0.0, time.monotonic() - state.last_activity_mono), 1) if state.last_activity_mono else 0.0
+    exits = list(getattr(eng, "available_exits", None) or sorted(getattr(eng, "heads_by_exit", {}).keys())) if eng else []
     return {
         "status": "ok",
-        "model": state.model_id,
+        "backend": eng.backend_name if eng else state.backend,
+        "model": getattr(eng, "model_id", None) or state.model_id,
         "model_dir": str(eng.model_dir if eng else state.model_dir),
         "device": eng.device if eng else state.device,
         "dtype": str(eng.dtype).replace("torch.", "") if eng else state.dtype,
-        "default_exit": state.exit_layer,
-        "available_exits": sorted(eng.heads_by_exit.keys()) if eng else [],
-        "quant": "nf4" if (eng and eng.packed_checkpoint) else "none",
+        "default_exit": getattr(eng, "exit_layer", state.exit_layer) if eng else state.exit_layer,
+        "available_exits": exits,
+        "quant": (
+            "bnb_int8"
+            if (eng and getattr(eng, "_is_bnb_int8", False))
+            else ("nf4" if (eng and eng.packed_checkpoint) else "none")
+        ),
         "compute_kernel": eng.compute_kernel if eng else None,
         "packed_checkpoint": eng.packed_checkpoint if eng else False,
         "resident_on_gpu": eng.resident_on_gpu if eng else False,
@@ -990,14 +1000,6 @@ async def shape_http(request: Request) -> Response:
     raw_seen = payload.get("seen_lines")
     seen_lines = {int(x) for x in raw_seen} if isinstance(raw_seen, list) and raw_seen else set()
     wrote_text = str(payload.get("wrote_text") or "")
-    bash_command = str(payload.get("bash_command") or "")
-    req_cwd = str(payload.get("cwd") or "")
-    raw_folded_map = payload.get("folded_by_path")
-    folded_prev_by_path: dict[str, list[list[int]]] = (
-        {str(k): v for k, v in raw_folded_map.items() if isinstance(v, list)}
-        if isinstance(raw_folded_map, dict)
-        else {}
-    )
     shape_kind = str(payload.get("shape_kind") or "auto").strip().lower()
     raw_names = payload.get("conversation_names")
     conv_names: set[str] = {str(x) for x in raw_names if isinstance(x, str) and len(x) >= 4} if isinstance(raw_names, list) else set()
@@ -1224,26 +1226,37 @@ async def shape_http(request: Request) -> Response:
     # - `> MAX_SHAPE_HARD_CHARS` in fast mode: head 48K + tail 48K neural scan + normalized BM25
     #   lexical fallback for the middle span (never zero-padded; reported in `unscored_neural_ranges`).
     total_chars_now = len(text)
+    native_max_toks = int(getattr(state.engine, "max_native_tokens", 8192)) if state.engine is not None else 8192
     unscored_neural_ranges: list[list[int]] = []
     if total_chars_now <= MAX_SHAPE_SCORE_CHARS:
         res = await _score_locked(
-            query, lines, source=source, max_tokens=8192, exit_layer=ex, max_hops=max_hops, request=request
+            query, lines, source=source, max_tokens=native_max_toks, exit_layer=ex, max_hops=max_hops, request=request
         )
         if res is None:
             return Response(status_code=499)
-        probs = _sigmoid(res.line_logits).astype(np.float64)
+        probs = (
+            res.line_probs.astype(np.float64)
+            if (res.line_probs is not None and len(res.line_probs) == len(lines))
+            else _sigmoid(res.line_logits).astype(np.float64)
+        )
+        rank_logits_full: np.ndarray | None = res.line_logits
         max_logit = float(np.max(res.line_logits)) if len(res.line_logits) else -10.0
     elif quality_mode or total_chars_now <= MAX_SHAPE_HARD_CHARS:
-        eff_ex = "L16" if (not quality_mode and max_hops <= 1 and not payload.get("exit_layer")) else ex
+        eff_ex = "FAST" if (not quality_mode and max_hops <= 1 and not payload.get("exit_layer")) else ex
         res = await _score_locked(
-            query, lines, source=source, max_tokens=8192, exit_layer=eff_ex, max_hops=max_hops, request=request
+            query, lines, source=source, max_tokens=native_max_toks, exit_layer=eff_ex, max_hops=max_hops, request=request
         )
         if res is None:
             return Response(status_code=499)
-        probs = _sigmoid(res.line_logits).astype(np.float64)
+        probs = (
+            res.line_probs.astype(np.float64)
+            if (res.line_probs is not None and len(res.line_probs) == len(lines))
+            else _sigmoid(res.line_logits).astype(np.float64)
+        )
+        rank_logits_full = res.line_logits
         max_logit = float(np.max(res.line_logits)) if len(res.line_logits) else -10.0
     else:
-        eff_ex = "L16" if (max_hops <= 1 and not payload.get("exit_layer")) else ex
+        eff_ex = "FAST" if (max_hops <= 1 and not payload.get("exit_layer")) else ex
         acc_h, h_end = 0, 0
         while h_end < len(lines) and acc_h + len(lines[h_end]) + 1 <= 48_000:
             acc_h += len(lines[h_end]) + 1
@@ -1254,14 +1267,19 @@ async def shape_http(request: Request) -> Response:
             acc_t += len(lines[t_start]) + 1
         sub_lines = lines[:h_end] + lines[t_start:]
         res = await _score_locked(
-            query, sub_lines, source=source, max_tokens=8192, exit_layer=eff_ex, max_hops=1, request=request
+            query, sub_lines, source=source, max_tokens=native_max_toks, exit_layer=eff_ex, max_hops=1, request=request
         )
         if res is None:
             return Response(status_code=499)
         full_logits = np.full(len(lines), -10.0, dtype=np.float32)
         full_logits[:h_end] = res.line_logits[:h_end]
         full_logits[t_start:] = res.line_logits[h_end : h_end + (len(lines) - t_start)]
-        probs = _sigmoid(full_logits).astype(np.float64)
+        if res.line_probs is not None and len(res.line_probs) == len(sub_lines):
+            probs = np.zeros(len(lines), dtype=np.float64)
+            probs[:h_end] = res.line_probs[:h_end]
+            probs[t_start:] = res.line_probs[h_end : h_end + (len(lines) - t_start)]
+        else:
+            probs = _sigmoid(full_logits).astype(np.float64)
         if t_start > h_end:
             mid_lines = lines[h_end:t_start]
             bm = bm25_score_lines(query, mid_lines)
@@ -1271,17 +1289,23 @@ async def shape_http(request: Request) -> Response:
             else:
                 probs[h_end:t_start] = 0.05
             unscored_neural_ranges.append([h_end + 1, t_start])
+        rank_logits_full = None if unscored_neural_ranges else full_logits
         max_logit = float(np.max(res.line_logits)) if len(res.line_logits) else -10.0
 
     for i, ln in enumerate(lines):
         if not re.search(r"\S", ln):
             probs[i] = 0.0
 
-    # 3. Structural Code Outline (`source_whole`), Markdown Fold (`doc_whole`), or Multi-Window Bash (`outlineBash`/`foldBashDocs`)
+    # Never let uncalibrated >320K BM25 middle fallback pollute Split CRC or disable lexical fallback
+    is_calibrated = (res.conformal_threshold is not None) and (not unscored_neural_ranges)
+    required_chars: int | None = None
+    if is_calibrated and res.conformal_threshold is not None:
+        crc_lam = float(res.conformal_threshold)
+        required_chars = int(sum(len(lines[i]) + 1 for i in range(len(lines)) if float(probs[i]) >= crc_lam))
+
+    # 3. Structural Code Outline (`source_whole`) or Markdown Fold (`doc_whole`)
+    # NOTE (v1.0 security boundary): HTTP `/v1/shape` is strictly pure-text and NEVER reads local files via bash_command/cwd.
     base_shaped: OmpShapeOutput | None = None
-    bash_folded_by_path: dict[str, list[list[int]]] = {}
-    bash_source_peaks: list[SourcePeak] = []
-    bash_prior_steps: tuple[str, ...] = ()
 
     if shape_kind == "source_whole":
         base_shaped = outline_source(
@@ -1300,57 +1324,6 @@ async def shape_http(request: Request) -> Response:
             first_line=first_line,
             number_lines=number_lines,
         )
-    elif bash_command and shape_kind not in ("test_run", "short_seen", "source_whole", "doc_whole"):
-        b_text, b_steps, b_folds, b_peaks, b_rec = outline_and_fold_bash(
-            bash_command,
-            text,
-            req_cwd,
-            probs,
-            conversation_names=conv_names,
-            intent_words=extract_words(f"{intent} {said}"),
-            folded_prev_by_path=folded_prev_by_path,
-        )
-        if b_rec and b_text is None and len(text) <= EXEMPT_DIFF_MAX:
-            return _bypass_resp("bypass_fold_recovery")
-        if b_text is not None:
-            bash_folded_by_path = b_folds
-            bash_source_peaks = b_peaks
-            bash_prior_steps = tuple(b_steps)
-            if len(b_text) <= max(OUTLINE_WHOLE_MAX, budget_chars):
-                wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                saved_ratio = round(1.0 - (len(b_text) / max(orig_in_chars, 1)), 4)
-                b_lines = b_text.splitlines()
-                mode_label = f"fovea_{res.exit_layer.lower()}_{'+'.join(b_steps)}"
-                return JSONResponse(
-                    status_code=200,
-                    content={
-                        "shaped_text": b_text,
-                        "in_chars": orig_in_chars,
-                        "out_chars": len(b_text),
-                        "saved_ratio": saved_ratio,
-                        "kept_lines": len(b_lines),
-                        "total_lines": len(lines),
-                        "kept_line_numbers": [],
-                        "folded_spans": [],
-                        "folded_by_path": bash_folded_by_path,
-                        "hidden_norms": [],
-                        "collapsed_norms": [],
-                        "steps": b_steps,
-                        "spill_path": None,
-                        "input_tokens": res.input_tokens,
-                        "latency_ms": wall_ms,
-                        "mode": mode_label,
-                    },
-                    headers={"x-request-id": req_id, "x-spotlight-mode": mode_label},
-                )
-            # Still > 9K after multi-window outlining: pass outlined text to secondary window cut preserving `bash_source_peaks`!
-            lines = b_text.splitlines()
-            # Re-align probs onto outlined lines (markers -> 0.0, peak rows -> peak score)
-            b_probs = np.full(len(lines), 0.1, dtype=np.float64)
-            for pk in b_peaks:
-                if 0 <= pk.line < len(b_probs):
-                    b_probs[pk.line] = max(b_probs[pk.line], pk.score)
-            probs = b_probs
 
     if base_shaped is not None:
         # Clean outlines / folded docs <= 9,000 chars bypass secondary window cutting (exact `omp` rule!)
@@ -1414,6 +1387,19 @@ async def shape_http(request: Request) -> Response:
             if sp[0] == sp[1] and sp[0] in named_set
         )
         win_budget = max(budget_chars, min(EXEMPT_DIFF_MAX, max(budget_chars, 6500) + named_chars))
+        view_rank = (
+            np.array(
+                [
+                    float(rank_logits_full[sp[0] - first_line])
+                    if (sp[0] == sp[1] and 0 <= sp[0] - first_line < len(rank_logits_full))
+                    else -10.0
+                    for sp in base_shaped.line_spans
+                ],
+                dtype=np.float64,
+            )
+            if rank_logits_full is not None
+            else None
+        )
         win = shape_window_calibrated(
             lines=base_shaped.raw_view_lines,
             probs=view_probs,
@@ -1429,6 +1415,8 @@ async def shape_http(request: Request) -> Response:
             line_spans=base_shaped.line_spans,
             named_lines=named_set,
             source_peaks=base_shaped.source_peaks,
+            calibrated=is_calibrated,
+            rank_scores=view_rank,
         )
         comb_hid = tuple(dict.fromkeys([*base_shaped.hidden_norms, *win.hidden_norms]))[:500]
         comb_col = tuple(dict.fromkeys([*base_shaped.collapsed_norms, *win.collapsed_norms]))[:500]
@@ -1457,7 +1445,7 @@ async def shape_http(request: Request) -> Response:
             headers={"x-request-id": req_id, "x-spotlight-mode": mode_label},
         )
 
-    # 4. Calibrated Fovea Window Shaper with explicit 3-way + budget-aware risk routing
+    # 4. Calibrated Fovea Window Shaper with explicit 3-way + Split CRC / budget-aware risk routing
     intent_hits = _count_intent_hits(text, intent or query)
     eff_mode, eff_budget = resolve_shape_risk_mode(
         abstain_prob=float(res.abstain_prob),
@@ -1469,9 +1457,13 @@ async def shape_http(request: Request) -> Response:
         intent_hits=intent_hits,
         engine_mode=res.mode,
         budget_risk_probs=res.budget_risk_probs,
+        conformal_threshold=res.conformal_threshold,
+        required_chars=required_chars,
+        exists_prob=res.exists_prob,
+        cognitive_probs=res.cognitive_probs,
     )
 
-    prior_w_steps = tuple([*dump_step, *bash_prior_steps, *(("tests",) if existing_test_spill else ())])
+    prior_w_steps = tuple([*dump_step, *(("tests",) if existing_test_spill else ())])
     eff_existing_spill = existing_test_spill or dump_spill
     shaped = shape_window_calibrated(
         lines=lines,
@@ -1481,30 +1473,33 @@ async def shape_http(request: Request) -> Response:
         is_read=is_explicit_file_read,
         spill_dir=state.spill_dir if (save_spill and eff_existing_spill is None) else None,
         source_label=source,
-        number_lines=number_lines and (not dump_step) and (not bash_prior_steps),
+        number_lines=number_lines and (not dump_step),
         first_line=first_line,
         seen_lines=eff_seen_lines,
         prior_steps=prior_w_steps,
         existing_spill_path=eff_existing_spill,
-        source_peaks=bash_source_peaks or None,
-        preview_chars=orig_in_chars if (not bash_prior_steps) else None,
+        preview_chars=orig_in_chars,
+        calibrated=is_calibrated,
+        rank_scores=rank_logits_full,
     )
     out_text = shaped.shaped_text
+    b_name = state.engine.backend_name if state.engine is not None else state.backend
+    b_tag = "Fovea" if b_name == "fovea" else b_name
     if eff_mode == "no_match":
         note = (
-            f"# [Fovea-{res.exit_layer} NO_MATCH p={res.abstain_prob:.2f}: no match for current intent; "
+            f"# [{b_tag}-{res.exit_layer} NO_MATCH p={res.abstain_prob:.2f}: no match for current intent; "
             f"showing compact overview — expand [A-B] if needed]\n"
         )
         out_text = note + out_text
     elif eff_mode == "uncertain" and res.abstain_prob >= 0.55:
         note = (
-            f"# [Fovea-{res.exit_layer} UNCERTAIN p={res.abstain_prob:.2f}: widened budget to avoid dropping evidence]\n"
+            f"# [{b_tag}-{res.exit_layer} UNCERTAIN p={res.abstain_prob:.2f}: widened budget to avoid dropping evidence]\n"
         )
         out_text = note + out_text
 
     wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     saved_ratio = round(1.0 - (len(out_text) / max(orig_in_chars, 1)), 4)
-    mode_label = f"fovea_{res.exit_layer.lower()}_{eff_mode}"
+    mode_label = f"{b_name}_{res.exit_layer.lower()}_{eff_mode}"
 
     _append_trace(
         {
@@ -1542,7 +1537,7 @@ async def shape_http(request: Request) -> Response:
             "kept_line_numbers": list(shaped.kept_line_numbers),
             "folded_spans": [list(sp) for sp in shaped.folded_spans],
             "unscored_neural_ranges": unscored_neural_ranges,
-            "folded_by_path": bash_folded_by_path,
+            "folded_by_path": {},
             "hidden_norms": list(shaped.hidden_norms),
             "collapsed_norms": list(shaped.collapsed_norms),
             "steps": list(shaped.steps),
@@ -1550,6 +1545,7 @@ async def shape_http(request: Request) -> Response:
             "input_tokens": res.input_tokens,
             "latency_ms": wall_ms,
             "mode": mode_label,
+            "required_chars": required_chars,
         },
         headers={"x-request-id": req_id, "x-spotlight-mode": mode_label},
     )
@@ -1583,7 +1579,12 @@ app.mount("/", mcp_http_app)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Fovea-3B Spotlight & MCP Resident Server")
+    ap = argparse.ArgumentParser(description="Fovea Shaper & MCP Resident Server")
+    ap.add_argument(
+        "--backend",
+        default=os.getenv("FOVEA_BACKEND", "fovea"),
+        help="Scorer backend: 'fovea' (default), 'bm25', 'swe-pruner', or 'module.path:factory'",
+    )
     ap.add_argument(
         "--model-dir",
         "--model",
@@ -1610,8 +1611,8 @@ def main() -> None:
     )
     ap.add_argument(
         "--exit-layer",
-        default=os.getenv("FOVEA_EXIT_LAYER", os.getenv("SPOTLIGHT_EXIT_LAYER", "L22")),
-        choices=["L16", "L22", "AUTO"],
+        default=os.getenv("FOVEA_EXIT_LAYER", os.getenv("SPOTLIGHT_EXIT_LAYER", "DEEP")),
+        help="Exit layer selector: DEEP (default), FAST, AUTO, or explicit layer tag such as L16/L22/L24",
     )
     ap.add_argument("--host", default=os.getenv("FOVEA_HOST", os.getenv("SPOTLIGHT_HOST", "127.0.0.1")))
     ap.add_argument("--port", type=int, default=int(os.getenv("FOVEA_PORT", os.getenv("SPOTLIGHT_PORT", "8787"))))
@@ -1627,6 +1628,7 @@ def main() -> None:
     )
     args = ap.parse_args()
 
+    state.backend = args.backend
     state.model_dir = args.model_dir
     state.device = args.device
     state.dtype = args.dtype

@@ -31,7 +31,7 @@ from fovea.omp_shaper import (
     shape_test_run,
     shape_window_calibrated,
 )
-from fovea.runtime import decode_hysteresis_spans, decode_viterbi_spans
+from fovea.runtime import decode_hysteresis_spans, decode_viterbi_spans, discover_exit_dirs, predict_doc_threshold
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -403,6 +403,7 @@ def main() -> None:
     ap.add_argument("--max-samples", type=int, default=0)
     ap.add_argument("--with-background", action="store_true", help="Append truncated background_task to query")
     ap.add_argument("--global-rerank", action="store_true", help="Enable L16->L22 two-stage global rerank on multi-window docs")
+    ap.add_argument("--calibrator", default="", help="Optional post-hoc doc_threshold_calibrator JSON (auto-loaded from model meta if omitted)")
     args = ap.parse_args()
 
     rows = [
@@ -424,6 +425,7 @@ def main() -> None:
     l16_logits_all: list[np.ndarray] = []
     l22_abs_all: list[float] = []
     l16_abs_all: list[float] = []
+    l16_esc_all: list[float] = []
     l22_safe_all: list[float] = []
     l22_ms_all: list[float] = []
     l16_ms_all: list[float] = []
@@ -469,6 +471,7 @@ def main() -> None:
         ms16 = (time.perf_counter() - t1) * 1000.0
         l16_logits_all.append(r16.line_logits.astype(np.float32))
         l16_abs_all.append(float(r16.abstain_prob))
+        l16_esc_all.append(float(r16.escalate_deep_prob))
         l16_ms_all.append(ms16)
 
         gold_idx, ref_lines = extract_gold_indices_and_lines(tool_out, row.get("gold_spans") or [])
@@ -484,9 +487,15 @@ def main() -> None:
                     "gold_indices": sorted(gold_idx),
                     "l22_abstain": round(float(r22.abstain_prob), 4),
                     "l22_safe_fold": round(float(r22.safe_fold_prob), 4),
+                    "l22_mode": str(r22.mode),
+                    "l22_exit_layer": str(r22.exit_layer),
+                    "l22_rerank_applied": bool(r22.rerank_applied),
+                    "l22_budget_risk": [round(float(x), 4) for x in r22.budget_risk_probs] if r22.budget_risk_probs else None,
                     "l22_ms": round(ms22, 1),
                     "l16_abstain": round(float(r16.abstain_prob), 4),
+                    "l16_escalate_deep": round(float(r16.escalate_deep_prob), 4),
                     "l16_ms": round(ms16, 1),
+                    "line_tok_lens": toks_per_line,
                     "l22_logits": [round(float(v), 3) for v in r22.line_logits.tolist()],
                     "l16_logits": [round(float(v), 3) for v in r16.line_logits.tolist()],
                 }
@@ -561,6 +570,38 @@ def main() -> None:
             eval_predictions(rows, preds, name=f"Fovea-L22 StructViterbi(t={tau:+.1f}/l={lam:.1f}) abs<0.50")
         )
 
+    # 3b2. RelPeak + Post-hoc Calibrated Dynamic Document Threshold (`tau_doc`, balanced + recall_safe)
+    rp_preds: list[list[str]] = []
+    for row, lg, ab in zip(rows, l22_logits_all, l22_abs_all):
+        if ab >= 0.50:
+            rp_preds.append([])
+            continue
+        lines = row["tool_output"].split("\n")
+        tau = max(-1.0, float(np.max(lg)) - 2.0) if lg.size else 0.0
+        rp_preds.append([lines[i] for i in range(len(lines)) if lg[i] >= tau])
+    squeez_tables.append(eval_predictions(rows, rp_preds, name="Fovea-L22 RelPeak(-1.0/2.0) abs<0.50"))
+
+    cal_bundle: dict[str, Any] = {}
+    if args.calibrator and pathlib.Path(args.calibrator).is_file():
+        cal_bundle = json.loads(pathlib.Path(args.calibrator).read_text(encoding="utf-8"))
+    else:
+        exit_dirs = discover_exit_dirs(args.model)
+        cfg_p = (exit_dirs[-1][2] / "spotlight_config.json") if exit_dirs else (pathlib.Path(args.model) / "heads_l22" / "spotlight_config.json")
+        if cfg_p.is_file():
+            cal_bundle = (json.loads(cfg_p.read_text(encoding="utf-8")).get("meta") or {}).get("doc_threshold_calibrator") or {}
+    for mode_name in ("balanced", "recall_safe"):
+        cal_obj = cal_bundle.get(mode_name) if isinstance(cal_bundle, dict) else None
+        if isinstance(cal_obj, dict) and cal_obj.get("type"):
+            cal_preds: list[list[str]] = []
+            for row, lg, ab in zip(rows, l22_logits_all, l22_abs_all):
+                if ab >= 0.50:
+                    cal_preds.append([])
+                    continue
+                lines = row["tool_output"].split("\n")
+                tau = predict_doc_threshold(cal_obj, lg, ab)
+                cal_preds.append([lines[i] for i in range(len(lines)) if lg[i] >= tau])
+            squeez_tables.append(eval_predictions(rows, cal_preds, name=f"Fovea-L22 CalibratedTau({mode_name}) abs<0.50"))
+
     # 3c. Pure Neural L16 at p>=0.50..0.80
     for prob_th in (0.50, 0.60, 0.75, 0.80):
         preds = []
@@ -593,12 +634,43 @@ def main() -> None:
             preds.append(apply_omp_shaper(row, _sigmoid(lg), budget_ratio=br))
         squeez_tables.append(eval_predictions(rows, preds, name=f"Fovea-L22 + omp_shaper ({int(br*100)}% budget)"))
 
-    # Pick best Pure Neural L22 config (single-threshold OR hysteresis span decoding) by span_f1
+    # Pick best Pure Neural L22 config (single-threshold / hysteresis / RelPeak / CalibratedTau) by span_f1
     l22_only = [
         t for t in squeez_tables
-        if t["name"].startswith(("Fovea-L22 p>=", "Fovea-L22 Hysteresis(", "Fovea-L22 StructViterbi("))
+        if t["name"].startswith((
+            "Fovea-L22 p>=", "Fovea-L22 Hysteresis(", "Fovea-L22 StructViterbi(",
+            "Fovea-L22 RelPeak(", "Fovea-L22 CalibratedTau(",
+        ))
     ]
     best_l22 = max(l22_only, key=lambda x: x["span_f1"])
+
+    # 3e. Track 4 Exp D: L16 -> L22 dynamic escalation Pareto frontier (via L16 `escalate_deep_prob`)
+    exp_d_pareto: list[dict[str, Any]] = []
+    for eth in (0.15, 0.25, 0.35, 0.50, 0.65, 0.80):
+        esc_mask = [ep >= eth for ep in l16_esc_all]
+        mix_lg = [l22 if e else l16 for e, l22, l16 in zip(esc_mask, l22_logits_all, l16_logits_all)]
+        mix_ab = [a22 if e else a16 for e, a22, a16 in zip(esc_mask, l22_abs_all, l16_abs_all)]
+        mix_ms = [m22 if e else m16 for e, m22, m16 in zip(esc_mask, l22_ms_all, l16_ms_all)]
+        mix_b = eval_fixed_budget_curves(rows, mix_lg, line_tok_lens, name=f"AUTO(esc>={eth:.2f})")
+        mix_preds = []
+        for row, lg, ab in zip(rows, mix_lg, mix_ab):
+            if ab >= 0.50:
+                mix_preds.append([])
+                continue
+            lines = row["tool_output"].split("\n")
+            probs = _sigmoid(lg)
+            mix_preds.append([lines[i] for i in range(len(lines)) if probs[i] >= 0.75])
+        mix_ev = eval_predictions(rows, mix_preds, name=f"AUTO(esc>={eth:.2f}) p>=0.75")
+        exp_d_pareto.append({
+            "esc_thr": eth,
+            "escalated_frac": round(sum(esc_mask) / max(1, len(esc_mask)), 4),
+            "mean_ms": round(statistics.mean(mix_ms), 1),
+            "p50_ms": round(statistics.median(mix_ms), 1),
+            "roc_auc": mix_b["roc_auc"],
+            "tok_r20": mix_b["token_budget_recall"]["20%"],
+            "tok_full20": mix_b["token_budget_full_retention"]["20%"],
+            "span_f1_p75": mix_ev["span_f1"],
+        })
 
     # Worst-20 positive samples by ROC-AUC
     worst_cases = []
@@ -652,6 +724,7 @@ def main() -> None:
             "L16": round(float(abs_auc_l16), 4),
         },
         "fixed_budget_curves": budget_reports,
+        "exp_d_escalation_pareto": exp_d_pareto,
         "best_pure_neural_l22": best_l22,
         "squeez_official_sweep": [{k: v for k, v in t.items() if k != "by_tool"} for t in squeez_tables],
         "best_l22_by_tool": best_l22["by_tool"],

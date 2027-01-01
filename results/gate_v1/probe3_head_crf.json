@@ -1,0 +1,78 @@
+{
+  "configs": {
+    "H1_1xProj_2L_Unary_5d": {
+      "params": 2681355,
+      "params_M": 2.681,
+      "train_s": 42.5,
+      "val_ood_auc": 0.9102,
+      "val_ood_r15": 0.7612,
+      "val_ood_r25": 0.827,
+      "val_ood_abs": 0.9476,
+      "squeez_relpeak_f1": 0.702,
+      "squeez_relpeak_fullret": 0.3051,
+      "squeez_relpeak_nege": 1.0,
+      "squeez_p50_f1": 0.6852
+    },
+    "H2_1xProj_1L_Unary_5d": {
+      "params": 2086411,
+      "params_M": 2.086,
+      "train_s": 36.5,
+      "val_ood_auc": 0.909,
+      "val_ood_r15": 0.7608,
+      "val_ood_r25": 0.8292,
+      "val_ood_abs": 0.9451,
+      "squeez_relpeak_f1": 0.7012,
+      "squeez_relpeak_fullret": 0.3069,
+      "squeez_relpeak_nege": 1.0,
+      "squeez_p50_f1": 0.7067
+    },
+    "H3_1xProj_0L_Unary_5d": {
+      "params": 1491467,
+      "params_M": 1.491,
+      "train_s": 29.4,
+      "val_ood_auc": 0.9071,
+      "val_ood_r15": 0.7602,
+      "val_ood_r25": 0.8282,
+      "val_ood_abs": 0.9358,
+      "squeez_relpeak_f1": 0.6818,
+      "squeez_relpeak_fullret": 0.2822,
+      "squeez_relpeak_nege": 1.0,
+      "squeez_p50_f1": 0.6856
+    },
+    "H4_v1_1L_CRF_5d": {
+      "params": 2087182,
+      "params_M": 2.087,
+      "train_s": 245.5,
+      "val_ood_auc": 0.909,
+      "val_ood_r15": 0.7595,
+      "val_ood_r25": 0.8343,
+      "val_ood_abs": 0.9572,
+      "squeez_relpeak_f1": 0.678,
+      "squeez_relpeak_fullret": 0.2734,
+      "squeez_relpeak_nege": 1.0,
+      "squeez_p50_f1": 0.745,
+      "squeez_crf0_f1": 0.7346,
+      "squeez_crf0_fullret": 0.582,
+      "squeez_crfsafe_f1": 0.7352,
+      "squeez_crfsafe_fullret": 0.6966
+    },
+    "H5_v1_1L_CRF_0d": {
+      "params": 2085646,
+      "params_M": 2.086,
+      "train_s": 248.1,
+      "val_ood_auc": 0.9078,
+      "val_ood_r15": 0.7512,
+      "val_ood_r25": 0.8286,
+      "val_ood_abs": 0.9421,
+      "squeez_relpeak_f1": 0.661,
+      "squeez_relpeak_fullret": 0.2628,
+      "squeez_relpeak_nege": 1.0,
+      "squeez_p50_f1": 0.7348,
+      "squeez_crf0_f1": 0.7265,
+      "squeez_crf0_fullret": 0.5626,
+      "squeez_crfsafe_f1": 0.7352,
+      "squeez_crfsafe_fullret": 0.6561
+    }
+  },
+  "elapsed_s": 961.4
+}

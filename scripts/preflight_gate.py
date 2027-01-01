@@ -210,6 +210,7 @@ def gate_three_way_parity() -> None:
             hidden_size=64, attn_dim=2 * 2 * 2, d_model=32, num_heads=4, num_layers=1, dropout=0.0,
             layer_tag="L16", pooling_mode="multi", num_budget_bins=4,
             aux_layers=[1], attn_layers=[1, 2], attn_branch_dropout=0.50,
+            use_doc_threshold=True, bidir_from_layer=0, struct_feat_dim=6,
         )
     ).eval()
     h22 = SpotlightHeads(
@@ -217,6 +218,7 @@ def gate_three_way_parity() -> None:
             hidden_size=64, attn_dim=2 * 2 * 3, d_model=32, num_heads=4, num_layers=1, dropout=0.0,
             layer_tag="L22", pooling_mode="multi", num_budget_bins=4,
             aux_layers=[1, 2], attn_layers=[1, 2, 4], attn_branch_dropout=0.50,
+            use_doc_threshold=True, bidir_from_layer=3, struct_feat_dim=6,
         )
     ).eval()
     with torch.no_grad():
@@ -224,6 +226,8 @@ def gate_three_way_parity() -> None:
         h22.aux_gates.fill_(0.25)
         h16.attn_gate.fill_(0.35)
         h22.attn_gate.fill_(0.35)
+        h16.struct_proj.weight.fill_(0.15)
+        h22.struct_proj.weight.fill_(0.15)
 
     win = SimpleNamespace(
         input_ids=list(range(10, 46)),
@@ -231,16 +235,30 @@ def gate_three_way_parity() -> None:
         line_rel_toks=[[0, 1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 11, 12], [13, 14, 15, 16, 17, 18, 19], [20, 21, 22, 23, 24, 25], [26, 27, 28, 29]],
         doc_start=5,
         dec_pos=35,
+        line_struct_feats=[[0.0, 0.0, 1.0, 0.5, 0.0, 0.2], [0.25, 0.0, 0.0, 0.4, 0.05, 0.15], [0.25, 0.0, 0.0, 0.6, 0.10, 0.10], [0.0, 1.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.3, 0.0, 0.05]],
+    )
+    # Longer 2nd window in the same micro-batch -> forces right-padding on `win` to prove ZERO bidirectional pad leakage!
+    win_pad_peer = SimpleNamespace(
+        input_ids=list(range(20, 74)),
+        line_end_pos=[12, 24, 36, 48, 52],
+        line_rel_toks=[[0, 1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12], [13, 14, 15, 16, 17], [18, 19, 20, 21], [22, 23, 24, 25]],
+        doc_start=5,
+        dec_pos=53,
+        line_struct_feats=[[0.0, 0.0, 1.0, 0.5, 0.0, 0.2]] * 5,
     )
     device = torch.device("cpu")
     dual = FoveaDualExitModel(backbone, h16, h22, rms_norm_eps=1e-5, l16_index=2).eval()
     with torch.no_grad():
         _, o22_train = dual.forward_windows_batch([win], device, pad_align=1)[0]
+        _, o22_train_b2 = dual.forward_windows_batch([win, win_pad_peer], device, pad_align=1)[0]
         o22_hf = forward_llama_with_heads(backbone, h22, win, device, 1e-5)
 
     diff_tr_hf = float((o22_train.line_logits - o22_hf.line_logits).abs().max().item())
+    diff_b2_pad = float((o22_train.line_logits - o22_train_b2.line_logits).abs().max().item())
     if diff_tr_hf > 1e-5:
-        _fail("parity", f"Train vs HF forward_llama_with_heads mismatch: {diff_tr_hf}")
+        _fail("parity", f"Train vs HF forward_llama_with_heads mismatch (bidir+struct): {diff_tr_hf}")
+    if diff_b2_pad > 1e-5:
+        _fail("parity", f"Bidirectional right-padding leaked into B=2 micro-batch! diff={diff_b2_pad}")
 
     # Pack into real FoveaNF4Engine directory & verify inline Q@K + aux_layers + AUTO exit on CPU!
     with tempfile.TemporaryDirectory() as td:
@@ -319,25 +337,52 @@ def gate_three_way_parity() -> None:
             _fail("parity", f"NF4 packed vs FP32 HF max logit diff too large: {max_q_diff:.4f}")
         if o22_nf4.budget_risk_probs is None or int(o22_nf4.budget_risk_probs.shape[0]) != 4:
             _fail("parity", "budget_risk_probs missing on FoveaNF4Engine output")
+        if o22_nf4.doc_threshold is None or o22_hf.doc_threshold is None:
+            _fail("parity", "doc_threshold missing on FoveaNF4Engine / HF output")
+        tau_q_diff = abs(float(o22_hf.doc_threshold.item()) - float(o22_nf4.doc_threshold.item()))
+        if tau_q_diff > 0.35:
+            _fail("parity", f"NF4 vs HF doc_threshold diff too large: {tau_q_diff:.4f}")
 
-    _ok("parity", f"Train==HF max_diff={diff_tr_hf:.2e} | NF4(inline Q@K+aux+AUTO) max_q_diff={max_q_diff:.4f} ({time.perf_counter()-t0:.2f}s)")
+    _ok("parity", f"4-way(bidir+struct+tau+Q@K+aux) Train==HF={diff_tr_hf:.2e} B2_pad={diff_b2_pad:.2e} | NF4 max_q={max_q_diff:.4f} tau={tau_q_diff:.4f} ({time.perf_counter()-t0:.2f}s)")
 
 
 def gate_unit_tests() -> None:
     t0 = time.perf_counter()
     import importlib.util
+    import inspect
+    import tempfile
 
-    spec = importlib.util.spec_from_file_location(
-        "_fovea_unit_tests", str(REPO_ROOT / "tests" / "test_backends_and_shaper.py")
-    )
-    assert spec is not None and spec.loader is not None
-    t = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(t)
+    # Prefer pytest when available; otherwise execute every tests/test_*.py file directly.
+    if importlib.util.find_spec("pytest") is not None:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", str(REPO_ROOT / "tests")],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            _fail("unit", f"pytest failed:\n{proc.stdout[-800:]}\n{proc.stderr[-800:]}")
+        last = next((ln.strip() for ln in reversed(proc.stdout.splitlines()) if ln.strip()), "passed")
+        _ok("unit", f"pytest: {last} ({time.perf_counter()-t0:.2f}s)")
+        return
 
-    fns = sorted(k for k in dir(t) if k.startswith("test_"))
-    for name in fns:
-        getattr(t, name)()
-    _ok("unit", f"{len(fns)}/{len(fns)} unit tests passed ({time.perf_counter()-t0:.2f}s)")
+    test_files = sorted((REPO_ROOT / "tests").glob("test_*.py"))
+    total = 0
+    for tf in test_files:
+        spec = importlib.util.spec_from_file_location(f"_fovea_unit_{tf.stem}", str(tf))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for name in sorted(k for k in dir(mod) if k.startswith("test_")):
+            fn = getattr(mod, name)
+            params = inspect.signature(fn).parameters
+            if "tmp_path" in params:
+                with tempfile.TemporaryDirectory() as td:
+                    fn(Path(td))
+            else:
+                fn()
+            total += 1
+    _ok("unit", f"{total}/{total} unit tests across {len(test_files)} files passed ({time.perf_counter()-t0:.2f}s)")
 
 
 def gate_hygiene() -> None:
@@ -453,10 +498,41 @@ def gate_dataset_contract(data_dir: Path, squeez_test: Path | None, tokenizer_pa
         if dual_tot >= 5 and dual_ok / dual_tot < 0.80:
             _fail("dataset", f"xwin_dual truly >=2 positive windows rate too low: {dual_ok}/{dual_tot} (<80%)")
 
+    # 5. Short-doc (3-11 lines) coverage + strict RepoOOD disjointness + raw sample spot-check print!
+    short_n = sum(1 for s in tr if 3 <= len(s.lines) <= 11)
+    repo_ood_p = data_dir / "val_utility_repo_ood.jsonl"
+    if repo_ood_p.is_file():
+        rood = load_jsonl(repo_ood_p)
+        tr_repos = {str((s.meta or {}).get("repo", "")) for s in tr if s.domain.startswith("utility_") and (s.meta or {}).get("repo")}
+        oo_repos = {str((s.meta or {}).get("repo", "")) for s in rood if (s.meta or {}).get("repo")}
+        overlap = tr_repos & oo_repos
+        if overlap:
+            _fail("dataset", f"RepoOOD overlap detected ({len(overlap)} repos): {sorted(overlap)[:5]}")
+        if rood and not oo_repos:
+            _fail("dataset", "val_utility_repo_ood.jsonl missing meta['repo'] provenance!")
+        bad_repos = [r for r in (tr_repos | oo_repos) if ("func_pm_" in r or "/" in r or re.search(r"\.[0-9a-f]{6,}", r))]
+        if bad_repos:
+            _fail("dataset", f"Uncanonicalized repo keys detected ({len(bad_repos)}): {sorted(bad_repos)[:5]}")
+
+    # Mandatory visual spot-check: print 3 real positive samples so bad labels are caught BEFORE GPU time!
+    spot_buckets = [
+        ("short/squeez", [s for s in tr if not s.is_negative and s.domain.startswith("squeez_") and len(s.lines) <= 15] or [s for s in tr if not s.is_negative and s.domain.startswith("squeez_")]),
+        ("utility", [s for s in tr if not s.is_negative and s.domain.startswith("utility_")]),
+        ("xwin_dual", [s for s in tr if not s.is_negative and s.domain.startswith("xwin_dual_")]),
+    ]
+    print("  [Dataset Spot-Check — Raw Query + Gold Line Inspection]", flush=True)
+    for bname, pool in spot_buckets:
+        if pool:
+            ex = pool[0]
+            g0 = ex.lines[ex.gold_lines[0]].strip()[:110] if ex.gold_lines else "<neg>"
+            print(f"    [{bname}] id={ex.sample_id} dom={ex.domain} N={len(ex.lines)} |gold|={len(ex.gold_lines)} meta_keys={sorted((ex.meta or {}).keys())}", flush=True)
+            print(f"      Q : {ex.query[:110]!r}", flush=True)
+            print(f"      G0: {g0!r}", flush=True)
+
     _ok(
         "dataset",
         f"train={len(tr)} ood={len(oo)} domains={len(dom_counts)} top={top_dom}:{top_cnt/len(tr):.1%} "
-        f"neg={neg_ratio:.1%} long>=30L={long_n} ({long_n/len(tr):.1%}) ({time.perf_counter()-t0:.1f}s)",
+        f"neg={neg_ratio:.1%} long>=30L={long_n} ({long_n/len(tr):.1%}) short(3-11L)={short_n} ({time.perf_counter()-t0:.1f}s)",
     )
 
 

@@ -68,15 +68,29 @@ def compute_ece(probs: np.ndarray, labels: np.ndarray, n_bins: int = 10) -> floa
     return float(ece)
 
 
+_CAMEL_SPLIT_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\d|\b)|\d+")
+
+
 def _tokenize_bm25(text: str) -> list[str]:
     out: list[str] = []
     for tok in _BM25_TOKEN_RE.findall(text):
         tl = tok.lower()
         out.append(tl)
-        if "_" in tl:
-            for part in tl.split("_"):
-                if len(part) >= 2:
-                    out.append(part)
+        if "_" in tok:
+            for part in tok.split("_"):
+                pl = part.lower()
+                if len(pl) >= 2 and pl != tl:
+                    out.append(pl)
+                if any(c.isupper() for c in part) and any(c.islower() for c in part):
+                    for cp in _CAMEL_SPLIT_RE.findall(part):
+                        cpl = cp.lower()
+                        if len(cpl) >= 2 and cpl != pl:
+                            out.append(cpl)
+        elif any(c.isupper() for c in tok) and any(c.islower() for c in tok):
+            for cp in _CAMEL_SPLIT_RE.findall(tok):
+                cpl = cp.lower()
+                if len(cpl) >= 2 and cpl != tl:
+                    out.append(cpl)
     return out
 
 

@@ -1473,385 +1473,6 @@ def outline_source(
     )
 
 
-# ── Step 2b: Multi-Window Bash Outlining & Doc Folding (omp outlineBash + foldBashDocs) ────
-
-_BASH_WHOLE_READ_SEG_RE = re.compile(r"^(?:cat|nl|bat|more|less)(?:\s+-[A-Za-z0-9]+)*\s+[^|<>]+$")
-_GREP_CTX_CMD_RE = re.compile(r"\b(?:grep|rg)\b[^|\n]*(?:\s-[A-Za-z]*[ABC]\s*\d+|\s--context(?:=|\s)\d+)")
-
-
-@dataclass(frozen=True)
-class _BashReadTarget:
-    arg: str
-    numbered: bool
-    cds: tuple[str, ...]
-    ranges: tuple[tuple[int, int], ...] | None = None
-
-
-@dataclass(frozen=True)
-class _BashWindow:
-    kind: str  # "source" | "doc"
-    abs_path: str
-    first_line: int
-    content: tuple[str, ...]
-    shown: tuple[str, ...]
-    at: int
-    length: int
-    start_row: int
-
-
-def _split_bash_segments(cmd: str) -> list[str]:
-    out: list[str] = []
-    q = ""
-    start = 0
-    i = 0
-    n = len(cmd)
-    while i < n:
-        ch = cmd[i]
-        if q:
-            if ch == q:
-                q = ""
-            elif ch == "\\" and q == '"':
-                i += 1
-        elif ch in ("'", '"'):
-            q = ch
-        elif ch == "\\":
-            i += 1
-        elif ch in (";", "\n") or (ch in ("&", "|") and i + 1 < n and cmd[i + 1] == ch):
-            out.append(cmd[start:i].strip())
-            if ch in ("&", "|"):
-                i += 1
-            start = i + 1
-        i += 1
-    out.append(cmd[start:].strip())
-    return [s for s in out if s]
-
-
-def _parse_sed_ranges(spec: str) -> tuple[tuple[int, int], ...] | None:
-    out: list[tuple[int, int]] = []
-    for part in spec.strip("'\"").split(";"):
-        part = part.strip()
-        if not part:
-            continue
-        m = re.match(r"^(\d+)(?:,(\d+))?p$", part)
-        if not m:
-            return None
-        out.append((int(m.group(1)), int(m.group(2) or m.group(1))))
-    return tuple(out) if out else None
-
-
-def parse_bash_read_targets(command: str) -> list[_BashReadTarget]:
-    """Parse file-printing segments from bash command (omp command.ts:158-203)."""
-    cds: list[str] = []
-    targets: list[_BashReadTarget] = []
-    for raw_seg in _split_bash_segments(command):
-        seg = re.sub(r"\s+(?:2>&1|1>&2|</dev/null)\b", "", raw_seg).strip()
-        m_cd = re.match(r"^cd\s+(\S+)\s*$", seg)
-        if m_cd:
-            cds.append(m_cd.group(1).strip("'\""))
-            continue
-        at = tuple(cds)
-        m = re.match(r"^sed\s+-n\s+(\S+)\s+(\S+)$", seg)
-        if m:
-            rng = _parse_sed_ranges(m.group(1))
-            if rng:
-                targets.append(_BashReadTarget(arg=m.group(2).strip("'\""), numbered=False, cds=at, ranges=rng))
-            continue
-        m = re.match(r"^head\s+(?:-n\s*)?-?(\d+)\s+(\S+)$", seg)
-        if m:
-            targets.append(_BashReadTarget(arg=m.group(2).strip("'\""), numbered=False, cds=at, ranges=((1, int(m.group(1))),)))
-            continue
-        m = re.match(r"^(?:nl\s+-ba|cat\s+-n)\s+(\S+)\s*\|\s*sed\s+-n\s+(\S+)$", seg)
-        if m:
-            rng = _parse_sed_ranges(m.group(2))
-            if rng:
-                targets.append(_BashReadTarget(arg=m.group(1).strip("'\""), numbered=True, cds=at, ranges=rng))
-            continue
-        m = re.match(r"^cat\s+(\S+)\s*\|\s*head\s+(?:-n\s*)?-?(\d+)$", seg)
-        if m:
-            targets.append(_BashReadTarget(arg=m.group(1).strip("'\""), numbered=False, cds=at, ranges=((1, int(m.group(2))),)))
-            continue
-        m = re.match(r"^cat\s+(\S+)\s*\|\s*sed\s+-n\s+(\S+)$", seg)
-        if m:
-            rng = _parse_sed_ranges(m.group(2))
-            if rng:
-                targets.append(_BashReadTarget(arg=m.group(1).strip("'\""), numbered=False, cds=at, ranges=rng))
-            continue
-        if not _BASH_WHOLE_READ_SEG_RE.match(seg):
-            continue
-        parts = seg.split()
-        if parts[0] == "nl" and not re.search(r"-ba\b|-b\s+a\b", seg):
-            continue
-        numbered = parts[0] == "nl" or any(re.match(r"^-[A-Za-z]*n", w) for w in parts[1:])
-        for w in parts[1:]:
-            if not w.startswith("-"):
-                targets.append(_BashReadTarget(arg=w.strip("'\""), numbered=numbered, cds=at, ranges=None))
-    return targets
-
-
-def _resolve_bash_target(target: _BashReadTarget, cwd: str) -> list[str]:
-    base_dir = Path(cwd) if cwd else Path.cwd()
-    for cd in target.cds:
-        base_dir = (base_dir / os.path.expanduser(cd)).resolve()
-    arg = os.path.expanduser(target.arg)
-    paths: list[Path] = []
-    if any(ch in arg for ch in ("*", "?", "[")):
-        try:
-            p_arg = Path(arg)
-            if p_arg.is_absolute():
-                root = Path(p_arg.anchor)
-                pat = str(p_arg.relative_to(root))
-                paths = sorted(p for p in root.glob(pat) if p.is_file())
-            else:
-                paths = sorted(p for p in base_dir.glob(arg) if p.is_file())
-        except Exception:
-            return []
-    else:
-        p = (base_dir / arg) if not Path(arg).is_absolute() else Path(arg)
-        paths = [p]
-    out: list[str] = []
-    for p in paths[:24]:
-        try:
-            rp = p.resolve()
-            if rp.is_file() and rp.stat().st_size <= 2 * 1024 * 1024:
-                out.append(str(rp))
-        except OSError:
-            continue
-    return out
-
-
-def find_bash_windows(command: str, output: str, cwd: str) -> list[_BashWindow]:
-    """Locate source & doc windows printed by bash (`cat`/`nl`/`sed`/`head` + `grep/rg -A/-B/-C`; omp outline.ts:482)."""
-    windows: list[_BashWindow] = []
-    cursor = 0
-    row = 0
-    for t in parse_bash_read_targets(command):
-        if not (any(c in t.arg for c in "*?[") or SOURCE_EXT_RE.search(t.arg) or DOC_EXT_RE.search(t.arg)):
-            continue
-        for abs_p in _resolve_bash_target(t, cwd):
-            is_src = bool(SOURCE_EXT_RE.search(abs_p))
-            is_doc = bool(DOC_EXT_RE.search(abs_p)) and (t.ranges is None)
-            if not is_src and not is_doc:
-                continue
-            try:
-                f_lines = Path(abs_p).read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                continue
-            if not f_lines:
-                continue
-            ranges = t.ranges if t.ranges is not None else ((1, len(f_lines)),)
-            for a, b in ranges:
-                lo = max(1, a)
-                hi = min(len(f_lines), b)
-                if hi < lo:
-                    continue
-                content = f_lines[lo - 1 : hi]
-                shown = [f"{lo + idx:6d}\t{ln}" for idx, ln in enumerate(content)] if t.numbered else content
-                block = "\n".join(shown)
-                at = output.find(block, cursor)
-                while 0 <= at < len(output):
-                    end_at = at + len(block)
-                    if (at == 0 or output[at - 1] == "\n") and (end_at == len(output) or output[end_at] == "\n"):
-                        break
-                    nl = output.find("\n", at)
-                    at = -1 if nl < 0 else output.find(block, nl + 1)
-                if at < 0:
-                    continue
-                row += output.count("\n", cursor, at)
-                windows.append(
-                    _BashWindow(
-                        kind="source" if is_src else "doc",
-                        abs_path=abs_p,
-                        first_line=lo,
-                        content=tuple(content),
-                        shown=tuple(shown),
-                        at=at,
-                        length=len(block),
-                        start_row=row,
-                    )
-                )
-                cursor = at + len(block) + 1
-                row += len(shown)
-
-    # Also detect `grep`/`rg` context runs (`-A/-B/-C`/`--context`) over source files (omp outline.ts:515-556)
-    if _GREP_CTX_CMD_RE.search(command):
-        m_single = re.search(r"\b(?:grep|rg)\b[^|;&\n]*\s([\w./-]+\.\w+)\s*(?:$|[;|&\n])", command)
-        single = m_single.group(1) if m_single else ""
-        o_lines = output.split("\n")
-        starts: list[int] = []
-        off = 0
-        for ln in o_lines:
-            starts.append(off)
-            off += len(ln) + 1
-
-        def _parse_g(ln: str):
-            m = re.match(r"^([\w./@+-]+\.\w+)[:-](\d+)[:-](.*)$", ln)
-            if m:
-                return (m.group(1), int(m.group(2)), m.group(3))
-            if single:
-                m2 = re.match(r"^(\d+)[:-](.*)$", ln)
-                if m2:
-                    return (single, int(m2.group(1)), m2.group(2))
-            return None
-
-        i = 0
-        while i < len(o_lines):
-            p0 = _parse_g(o_lines[i])
-            if not p0:
-                i += 1
-                continue
-            f_name, first_no, _ = p0
-            j = i + 1
-            nxt = first_no + 1
-            while j < len(o_lines):
-                p2 = _parse_g(o_lines[j])
-                if not p2 or p2[0] != f_name or p2[1] != nxt:
-                    break
-                nxt += 1
-                j += 1
-            if SOURCE_EXT_RE.search(f_name) and (j - i) >= OUTLINE_MIN_LINES:
-                shown_run = o_lines[i:j]
-                content_run = [(_parse_g(l)[2] if _parse_g(l) else "") for l in shown_run]  # type: ignore[index]
-                resolved_list = _resolve_bash_target(_BashReadTarget(arg=f_name, numbered=False, cds=()), cwd)
-                abs_p = resolved_list[0] if resolved_list else f_name
-                windows.append(
-                    _BashWindow(
-                        kind="source",
-                        abs_path=abs_p,
-                        first_line=first_no,
-                        content=tuple(content_run),
-                        shown=tuple(shown_run),
-                        at=starts[i],
-                        length=len("\n".join(shown_run)),
-                        start_row=i,
-                    )
-                )
-            i = j
-
-    windows.sort(key=lambda w: w.at)
-    return windows
-
-
-def outline_and_fold_bash(
-    command: str,
-    output: str,
-    cwd: str,
-    probs: np.ndarray,
-    *,
-    conversation_names: set[str] | None = None,
-    intent_words: set[str] | None = None,
-    folded_prev_by_path: dict[str, list[list[int]]] | None = None,
-) -> tuple[str | None, list[str], dict[str, list[list[int]]], list[SourcePeak], bool]:
-    """Outline source windows & fold doc windows printed inside bash output in place (omp outlineBash + foldBashDocs).
-
-    Returns `(new_text_or_none, steps, new_folded_by_path, rebased_source_peaks, hit_recovery)`.
-    """
-    windows = find_bash_windows(command, output, cwd)
-    if not windows:
-        return (None, [], {}, [], False)
-
-    pos = 0
-    next_row = 0
-    pieces: list[str] = []
-    steps: list[str] = []
-    new_folds: dict[str, list[list[int]]] = {}
-    all_peaks: list[SourcePeak] = []
-    changed = False
-    recovery = False
-
-    def _overlaps_prev(abs_p: str, fl: int, cnt: int) -> bool:
-        if not folded_prev_by_path:
-            return False
-        spans = folded_prev_by_path.get(abs_p)
-        if not spans:
-            return False
-        ll = fl + cnt - 1
-        return any(max(fl, int(sp[0])) <= min(ll, int(sp[1])) for sp in spans if len(sp) == 2)
-
-    for w in windows:
-        if w.at < pos:
-            continue
-        if _overlaps_prev(w.abs_path, w.first_line, len(w.content)):
-            recovery = True
-            continue
-        w_probs = probs[w.start_row : w.start_row + len(w.content)]
-        if len(w_probs) < len(w.content):
-            pad = np.zeros(len(w.content), dtype=np.float64)
-            pad[: len(w_probs)] = w_probs
-            w_probs = pad
-        res_w: OmpShapeOutput | None = None
-        if w.kind == "source":
-            res_w = outline_source(
-                w.content,
-                w_probs,
-                conversation_names=conversation_names,
-                first_line=w.first_line,
-                number_lines=False,
-            )
-            if res_w is not None and w.shown != w.content:
-                # Preserve caller's original `nl`/`cat -n`/`grep -n` prefixes on kept rows
-                orig_by_no = {w.first_line + k: w.shown[k] for k in range(len(w.shown))}
-                rebuilt: list[str] = []
-                for rv, sp in zip(res_w.raw_view_lines, res_w.line_spans):
-                    if sp[0] == sp[1] and not MARKER_RE.match(rv) and sp[0] in orig_by_no:
-                        rebuilt.append(cap_line(orig_by_no[sp[0]], sp[0]))
-                    else:
-                        rebuilt.append(rv)
-                res_w = OmpShapeOutput(
-                    shaped_text="\n".join(rebuilt),
-                    in_chars=res_w.in_chars,
-                    out_chars=len("\n".join(rebuilt)),
-                    kept_lines=res_w.kept_lines,
-                    total_lines=res_w.total_lines,
-                    kept_line_numbers=res_w.kept_line_numbers,
-                    folded_spans=res_w.folded_spans,
-                    hidden_norms=res_w.hidden_norms,
-                    collapsed_norms=res_w.collapsed_norms,
-                    steps=res_w.steps,
-                    line_spans=res_w.line_spans,
-                    raw_view_lines=tuple(rebuilt),
-                    named_line_numbers=res_w.named_line_numbers,
-                    source_peaks=res_w.source_peaks,
-                )
-        elif w.kind == "doc":
-            res_w = fold_markdown_doc(
-                w.content,
-                w_probs,
-                conversation_names=conversation_names,
-                intent_words=intent_words,
-                first_line=w.first_line,
-                number_lines=False,
-            )
-        if res_w is None:
-            continue
-        prefix = output[pos : w.at]
-        next_row += prefix.count("\n")
-        for spk in res_w.source_peaks:
-            all_peaks.append(
-                SourcePeak(
-                    line=next_row + spk.line,
-                    head=next_row + spk.head,
-                    head_end=next_row + spk.head_end,
-                    score=spk.score,
-                )
-            )
-        if res_w.folded_spans:
-            new_folds.setdefault(w.abs_path, []).extend([list(sp) for sp in res_w.folded_spans])
-        step_tag = "outline" if w.kind == "source" else "docs"
-        if step_tag not in steps:
-            steps.append(step_tag)
-        pieces.append(prefix)
-        pieces.append(res_w.shaped_text)
-        next_row += res_w.shaped_text.count("\n")
-        pos = w.at + w.length
-        changed = True
-
-    if not changed:
-        return (None, [], {}, [], recovery)
-    pieces.append(output[pos:])
-    all_peaks.sort(key=lambda p: -p.score)
-    return ("".join(pieces), steps, new_folds, all_peaks, recovery)
-
-
 # ── Step 3: Markdown Section Folding (omp docs.ts + Fovea calibrated probs) ─────────────────
 
 def fold_markdown_doc(
@@ -2630,6 +2251,8 @@ def shape_window_calibrated(
     named_lines: set[int] | None = None,
     source_peaks: Sequence[SourcePeak] | None = None,
     preview_chars: int | None = None,
+    calibrated: bool = False,
+    rank_scores: np.ndarray | None = None,
 ) -> OmpShapeOutput:
     """Calibrated Fovea window shaper with full `omp` safety guarantees."""
     n = len(lines)
@@ -2716,9 +2339,12 @@ def shape_window_calibrated(
     u_differs: list[bool] = uniform["differs"] if uniform else [False] * n  # type: ignore[assignment]
     u_edges: list[bool] = uniform["edges"] if uniform else [False] * n  # type: ignore[assignment]
 
-    # 5. `intentLines` rare-word boost (+30 rare, +15 common edge), named body (+20),
-    #    structural headers (+10 on outline/doc secondary windowing); never boost orphan fold markers or table headers!
-    rare_asked, edge_asked = _intent_boost_mask(lines, intent, table=table)
+    # 5. Priority scoring:
+    #    - Calibrated neural backends (`calibrated=True`, e.g. Fovea v1.0 with Split CRC): ZERO out lexical
+    #      +30/+15 `rare_asked`/`edge_asked` overrides so calibrated neural probabilities govern ranking cleanly;
+    #      preserve ONLY pure structural/protocol invariants (`u_differs`, `seen_keep`, `is_named_body`, `is_struct_hdr`, `u_edges`).
+    #    - Legacy / uncalibrated backends (`calibrated=False`, e.g. BM25): preserve full lexical boost.
+    rare_asked, edge_asked = ([False] * n, [False] * n) if calibrated else _intent_boost_mask(lines, intent, table=table)
     is_post_fold = any(s in ("outline", "docs") for s in prior_steps)
     named_set = named_lines or set()
 
@@ -2732,9 +2358,12 @@ def shape_window_calibrated(
         and (not (is_post_fold and MARKER_RE.match(lines[i])))
     ]
     priority = [-1.0] * n
+    use_rank = rank_scores is not None and len(rank_scores) == n
     for i in scorable_idx:
         eff_len = max(len(lines[i].strip()), 20)
-        base_p = float(probs[i]) / ((eff_len + 1) ** 0.05)
+        # Keep Tier 2 ordering unsaturated via `tanh(rank_score / 12)` in (0, 1) when raw log-odds are provided
+        raw_s = (0.5 + 0.5 * float(np.tanh(float(rank_scores[i]) / 12.0))) if use_rank else float(probs[i])
+        base_p = raw_s / ((eff_len + 1) ** 0.05)
         is_named_body = spans[i][0] == spans[i][1] and (spans[i][0] in named_set)
         is_struct_hdr = is_post_fold and (
             MD_HEADING_RE.match(lines[i])
@@ -2743,16 +2372,26 @@ def shape_window_calibrated(
                 and (DECL_KEYWORD_RE.search(lines[i]) or (indent_width(lines[i]) <= 2 and BLOCK_NAME_RE.search(lines[i])))
             )
         )
-        if rare_asked[i] or u_differs[i] or seen_keep[i]:
-            priority[i] = 30.0 + base_p
-        elif is_named_body:
-            priority[i] = 20.0 + base_p
-        elif edge_asked[i]:
-            priority[i] = 15.0 + base_p
-        elif is_struct_hdr or u_edges[i] or (not is_post_fold and MARKER_RE.match(lines[i]) and len(lines[i]) < 200):
-            priority[i] = 10.0 + base_p
+        if calibrated:
+            if u_differs[i] or seen_keep[i]:
+                priority[i] = 30.0 + base_p
+            elif is_named_body:
+                priority[i] = 20.0 + base_p
+            elif is_struct_hdr or u_edges[i] or (not is_post_fold and MARKER_RE.match(lines[i]) and len(lines[i]) < 200):
+                priority[i] = 10.0 + base_p
+            else:
+                priority[i] = base_p
         else:
-            priority[i] = base_p
+            if rare_asked[i] or u_differs[i] or seen_keep[i]:
+                priority[i] = 30.0 + base_p
+            elif is_named_body:
+                priority[i] = 20.0 + base_p
+            elif edge_asked[i]:
+                priority[i] = 15.0 + base_p
+            elif is_struct_hdr or u_edges[i] or (not is_post_fold and MARKER_RE.match(lines[i]) and len(lines[i]) < 200):
+                priority[i] = 10.0 + base_p
+            else:
+                priority[i] = base_p
 
     kept = [False] * n
     why_tag = ["r" if seen_skip[i] else "b" for i in range(n)]

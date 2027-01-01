@@ -19,9 +19,11 @@ Stage 2 (`--grade`, runs locally or anywhere with OpenAI-compatible API / OpenCo
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import threading
 import time
 import urllib.request
 from collections import defaultdict
@@ -38,6 +40,15 @@ TARGET_QUOTAS = {
     "Single-Document QA": 10,
     "Multi-Document QA": 10,
     "Long-dialogue History Understanding": 7,
+}
+
+TARGET_QUOTAS_120 = {
+    "Code Repository Understanding": 8,
+    "Long Structured Data Understanding": 5,
+    "Long In-context Learning": 18,
+    "Long-dialogue History Understanding": 20,
+    "Multi-Document QA": 35,
+    "Single-Document QA": 34,
 }
 
 MCQ_TEMPLATE = """\
@@ -57,22 +68,32 @@ Choices:
 Format your response strictly as follows: "The correct answer is (insert answer here)" where the answer is one of A, B, C, or D."""
 
 
-def select_stratified_40(min_chars: int = 40_000, max_chars: int = 310_000, *, scale: int = 1) -> list[dict[str, Any]]:
+def select_stratified_40(
+    min_chars: int = 40_000,
+    max_chars: int = 310_000,
+    *,
+    scale: int = 1,
+    preset: str = "40",
+) -> list[dict[str, Any]]:
     from datasets import load_dataset
 
-    ds = load_dataset("THUDM/LongBench-v2", split="train")
+    try:
+        ds = load_dataset("zai-org/LongBench-v2", split="train")
+    except Exception:
+        ds = load_dataset("THUDM/LongBench-v2", split="train")
+    quotas = TARGET_QUOTAS_120 if str(preset) == "120" else TARGET_QUOTAS
     by_dom: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in ds:
         dom = str(row.get("domain") or "")
-        if dom not in TARGET_QUOTAS:
+        if dom not in quotas:
             continue
         ctx = str(row.get("context") or "")
         if min_chars <= len(ctx) <= max_chars:
             by_dom[dom].append(dict(row))
 
     selected: list[dict[str, Any]] = []
-    for dom, base_quota in TARGET_QUOTAS.items():
-        quota = max(1, int(base_quota * max(1, scale)))
+    for dom, base_quota in quotas.items():
+        quota = base_quota if str(preset) == "120" else max(1, int(base_quota * max(1, scale)))
         pool = sorted(by_dom[dom], key=lambda r: (len(r["context"]), str(r.get("_id", ""))))
         if len(pool) <= quota:
             picked = pool
@@ -134,19 +155,21 @@ def run_compile(
     window_tokens: int = 12288,
     *,
     scale: int = 1,
+    preset: str = "40",
     global_rerank: bool = False,
 ) -> None:
     import torch
     from transformers import AutoTokenizer, LlamaModel
+    from fovea.bundle import is_fovea_bundle_v1
     from fovea.nf4_engine import load_fovea_engine
     from fovea.prompt import build_sandwich_windows
-    from fovea.runtime import forward_llama_with_heads, load_heads_checkpoint
+    from fovea.runtime import discover_exit_dirs, forward_llama_with_heads, load_heads_checkpoint, resolve_exit_name
     from scripts.eval_ruler_stress import _eval_expectile_policy
 
-    items = select_stratified_40(scale=scale)
-    print(f"Selected {len(items)} stratified LongBench-v2 samples (40K–310K chars, scale={scale})", flush=True)
+    items = select_stratified_40(scale=scale, preset=preset)
+    print(f"Selected {len(items)} stratified LongBench-v2 samples (40K–310K chars, preset={preset}, scale={scale})", flush=True)
 
-    use_packed = (export_dir / "model_nf4_packed.safetensors").is_file()
+    use_packed = (export_dir / "model_nf4_packed.safetensors").is_file() or is_fovea_bundle_v1(export_dir)
     engine = None
     model = None
     tok = None
@@ -154,16 +177,22 @@ def run_compile(
     policy: dict[str, Any] = {}
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     eps = 1e-5
+    use_packed = use_packed or (export_dir / "fovea_manifest.json").is_file()
     if use_packed:
-        engine = load_fovea_engine(export_dir, exit_layer=exit_layer)
-        policy = engine.policy_by_exit.get(exit_layer, engine.policy)
+        engine = load_fovea_engine(export_dir) if exit_layer == "auto" else load_fovea_engine(export_dir, exit_layer=exit_layer)
+        exit_layer = getattr(engine, "exit_layer", getattr(engine, "default_exit", exit_layer))
+        policy = getattr(engine, "policy_by_exit", {}).get(exit_layer, getattr(engine, "policy", {}))
     else:
         tok = AutoTokenizer.from_pretrained(export_dir, use_fast=True)
         model = LlamaModel.from_pretrained(export_dir, dtype=torch.bfloat16, attn_implementation="sdpa").to(device).eval()
         eps = float(getattr(model.config, "rms_norm_eps", 1e-5))
-        sub = "heads_l16" if exit_layer == "L16" else "heads_l22"
-        heads = load_heads_checkpoint(export_dir / sub, device=device)
-        cfg_j = json.loads((export_dir / sub / "spotlight_config.json").read_text(encoding="utf-8"))
+        exit_dirs = discover_exit_dirs(export_dir)
+        assert exit_dirs, f"No heads_l* exit dirs found under {export_dir}"
+        by_tag = {tag: p for _, tag, p in exit_dirs}
+        req_tag = resolve_exit_name(exit_layer, [tag for _, tag, _ in exit_dirs])
+        head_dir = by_tag[req_tag]
+        heads = load_heads_checkpoint(head_dir, device=device)
+        cfg_j = json.loads((head_dir / "spotlight_config.json").read_text(encoding="utf-8"))
         policy = (cfg_j.get("meta") or {}).get("policy", {})
 
     out_jsonl.parent.mkdir(parents=True, exist_ok=True)
@@ -175,22 +204,30 @@ def run_compile(
             if len(lines) < 30:
                 # Split giant single-line prose/JSON docs into ~300-char sentence chunks
                 lines = [ctx[i : i + 300] for i in range(0, len(ctx), 300)]
-            q = f"{it['question']} Choices: (A) {it['choice_A']} (B) {it['choice_B']} (C) {it['choice_C']} (D) {it['choice_D']}"
+            # M-M3: Fair blind query — NEVER leak MCQ answer choices into Fovea/BM25 context pruning!
+            q = str(it["question"]).strip()
 
             # BM25 scores
             bm_sc = bm25_score_lines(q, lines)
 
-            # Fovea-3B scores across non-truncated sliding windows (v0.2 & v0.3 pooling_mode compatible)
+            # Fovea scores across non-truncated sliding windows (strictly blind: neutral source, no domain bypass)
             if engine is not None:
+                target_kf = min(0.95, 64_000.0 / float(max(len(ctx), 1)))
                 res = engine.score_document(
-                    q, lines, source=it["domain"], max_tokens=window_tokens, exit_layer=exit_layer, global_rerank=global_rerank
+                    q,
+                    lines,
+                    source="document",
+                    max_tokens=window_tokens,
+                    keep_frac=target_kf,
+                    exit_layer=exit_layer,
+                    global_rerank=global_rerank,
                 )
                 merged = res.line_logits
                 doc_abs = float(res.abstain_prob)
                 doc_safe = float(res.safe_fold_prob)
                 n_wins = max(1, int(round(res.input_tokens / max(window_tokens, 1))))
             else:
-                wins = build_sandwich_windows(q, lines, tok, source=it["domain"], max_tokens=window_tokens)
+                wins = build_sandwich_windows(q, lines, tok, source="document", max_tokens=window_tokens)
                 n_wins = len(wins)
                 merged = np.full(len(lines), -1e9, dtype=np.float32)
                 abs_ps, safe_ps = [], []
@@ -203,8 +240,13 @@ def run_compile(
                     safe_ps.append(float(ho.safe_fold_prob.item()))
                 doc_abs = min(abs_ps) if abs_ps else 0.0
                 doc_safe = min(safe_ps) if safe_ps else 0.0
-            is_dialogue = "dialogue" in it["domain"].lower()
-            safe_fold = (not is_dialogue) and _eval_expectile_policy(policy, merged, doc_abs, doc_safe)
+            if engine is not None and getattr(engine, "_is_v1_bundle", False):
+                safe_fold = res.mode == "SAFE_FOLD"
+            elif engine is not None and res.conformal_threshold is not None and res.line_probs is not None:
+                c_req = sum(len(lines[i]) + 1 for i in range(len(lines)) if float(res.line_probs[i]) >= float(res.conformal_threshold))
+                safe_fold = c_req <= 64_000
+            else:
+                safe_fold = _eval_expectile_policy(policy, merged, doc_abs, doc_safe)
 
             fovea_4k = compile_by_scores(lines, merged, budget_chars=16_000, ctx_pad=1)
             fovea_16k = compile_by_scores(lines, merged, budget_chars=64_000, ctx_pad=2)
@@ -272,30 +314,37 @@ def _call_llm(base_url: str, api_key: str, model: str, prompt: str) -> str:
 
 def _call_pi(model: str, prompt: str) -> str:
     import subprocess
-    proc = subprocess.run(
-        [
-            "pi", "-p", "--mode", "json",
-            "--model", model,
-            "--thinking", "low",
-            "--no-tools", "--no-extensions", "--no-skills",
-            "--no-prompt-templates", "--no-context-files", "--no-mcp", "--no-session",
-        ],
-        input=prompt,
-        capture_output=True,
-        text=True,
-        timeout=240,
-    )
-    last = ""
-    for ln in proc.stdout.splitlines():
+    for attempt in range(2):
         try:
-            o = json.loads(ln)
-        except Exception:
-            continue
-        if o.get("type") == "turn_end":
-            for c in ((o.get("message") or {}).get("content") or []):
-                if isinstance(c, dict) and c.get("type") == "text" and c.get("text"):
-                    last = c["text"]
-    return last
+            proc = subprocess.run(
+                [
+                    "pi", "-p", "--mode", "json",
+                    "--model", model,
+                    "--thinking", "low",
+                    "--no-tools", "--no-extensions", "--no-skills",
+                    "--no-prompt-templates", "--no-context-files", "--no-mcp",
+                ],
+                input=prompt,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            last = ""
+            for ln in proc.stdout.splitlines():
+                try:
+                    o = json.loads(ln)
+                except Exception:
+                    continue
+                if o.get("type") == "turn_end":
+                    for c in ((o.get("message") or {}).get("content") or []):
+                        if isinstance(c, dict) and c.get("type") == "text" and c.get("text"):
+                            last = c["text"]
+            if last:
+                return last
+        except subprocess.TimeoutExpired:
+            if attempt == 1:
+                return ""
+    return ""
 
 
 def run_grade(
@@ -314,22 +363,45 @@ def run_grade(
     with compiled_jsonl.open("r", encoding="utf-8") as f:
         rows = [json.loads(ln) for ln in f if ln.strip()]
     results: dict[str, list[dict[str, Any]]] = {}
+    cache_path = report_out.with_suffix(".cache.json")
+    ctx_cache: dict[str, str] = {}
+    if cache_path.is_file():
+        try:
+            ctx_cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            ctx_cache = {}
+    cache_lock = threading.Lock()
+    n_api_calls = 0
+    n_cache_hits = 0
 
     for m in methods:
         t0 = time.perf_counter()
 
         def _grade_one(r: dict[str, Any]) -> dict[str, Any]:
+            nonlocal n_api_calls, n_cache_hits
             ctx = r["contexts"][m]
-            prompt = MCQ_TEMPLATE.format(
-                context=ctx,
-                question=r["question"],
-                choice_a=r["choice_A"],
-                choice_b=r["choice_B"],
-                choice_c=r["choice_C"],
-                choice_d=r["choice_D"],
-            )
-            ans_txt = _call_pi(model, prompt) if backend == "pi" else _call_llm(base_url, api_key, model, prompt)
-            pred = _extract_choice(ans_txt)
+            ckey = f"{r['_id']}:{hashlib.md5(ctx.encode('utf-8')).hexdigest()}"
+            with cache_lock:
+                cached_pred = ctx_cache.get(ckey)
+            if cached_pred is not None and cached_pred != "?":
+                with cache_lock:
+                    n_cache_hits += 1
+                pred = cached_pred
+            else:
+                prompt = MCQ_TEMPLATE.format(
+                    context=ctx,
+                    question=r["question"],
+                    choice_a=r["choice_A"],
+                    choice_b=r["choice_B"],
+                    choice_c=r["choice_C"],
+                    choice_d=r["choice_D"],
+                )
+                ans_txt = _call_pi(model, prompt) if backend == "pi" else _call_llm(base_url, api_key, model, prompt)
+                pred = _extract_choice(ans_txt)
+                with cache_lock:
+                    if pred != "?":
+                        ctx_cache[ckey] = pred
+                    n_api_calls += 1
             return {
                 "_id": r["_id"],
                 "domain": r["domain"],
@@ -344,13 +416,15 @@ def run_grade(
         with ThreadPoolExecutor(max_workers=workers) as ex:
             lst = list(ex.map(_grade_one, rows))
         results[m] = lst
+        cache_path.write_text(json.dumps(ctx_cache, ensure_ascii=False), encoding="utf-8")
         ok_cnt = sum(1 for x in lst if x["ok"])
         miss_cnt = sum(1 for x in lst if x["pred"] == "?")
         raw_sum = sum(x["raw_chars"] for x in lst)
         comp_sum = sum(x["comp_chars"] for x in lst)
         print(
-            f"METHOD {m:10s}: {ok_cnt:2d}/{len(rows)} ({ok_cnt/len(rows)*100:5.1f}%) | "
-            f"compression={raw_sum/max(comp_sum,1):.2f}x | parse_miss={miss_cnt} | elapsed={time.perf_counter()-t0:.0f}s",
+            f"METHOD {m:14s}: {ok_cnt:3d}/{len(rows)} ({ok_cnt/len(rows)*100:5.1f}%) | "
+            f"compression={raw_sum/max(comp_sum,1):.2f}x | parse_miss={miss_cnt} | "
+            f"api_calls={n_api_calls} cache_hits={n_cache_hits} | elapsed={time.perf_counter()-t0:.0f}s",
             flush=True,
         )
 
@@ -376,9 +450,10 @@ def main() -> None:
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--grade", action="store_true")
     ap.add_argument("--export-dir", type=Path, default=None)
-    ap.add_argument("--exit-layer", default="L22", choices=["L16", "L22"])
+    ap.add_argument("--exit-layer", default="auto")
     ap.add_argument("--window-tokens", type=int, default=12288)
     ap.add_argument("--scale", type=int, default=1, help="Multiplier on stratified quotas (1=n40, 3=n120)")
+    ap.add_argument("--preset", default="40", choices=["40", "120"], help="40=legacy 5-domain n=40; 120=all-6-domain stratified n=120")
     ap.add_argument("--global-rerank", action="store_true", help="Enable L16->L22 two-stage global rerank for packed NF4")
     ap.add_argument("--compiled-jsonl", type=Path, default=Path("artifacts/longbench_v2_compiled.jsonl"))
     ap.add_argument("--report-out", type=Path, default=Path("artifacts/longbench_v2_report.json"))
@@ -398,6 +473,7 @@ def main() -> None:
             exit_layer=args.exit_layer,
             window_tokens=args.window_tokens,
             scale=args.scale,
+            preset=args.preset,
             global_rerank=args.global_rerank,
         )
     if args.grade:

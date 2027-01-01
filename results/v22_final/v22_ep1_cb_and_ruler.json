@@ -1,0 +1,23 @@
+{
+  "ruler_16k": {
+    "NIAH_MK3": {
+      "exact": 1.0,
+      "recall": 1.0
+    },
+    "NIAH_MV": {
+      "exact": 1.0,
+      "recall": 1.0
+    },
+    "VT_4hop": {
+      "exact": 0.0,
+      "recall": 0.4583
+    }
+  },
+  "contextbench_verified_40": {
+    "n_gold_files": 72,
+    "oracle_line_auc": 0.763,
+    "oracle_r15": 0.5292,
+    "oracle_r20": 0.5823,
+    "oracle_r25": 0.6253
+  }
+}

@@ -39,7 +39,12 @@ from fovea.heads import HeadConfig, SpotlightHeads, SpotlightLoss, cross_window_
 from fovea.metrics import abstain_auroc, compute_ece, recall_at_frac, roc_auc_score
 from fovea.prompt import build_sandwich_windows
 from fovea.qk_probe import LlamaQKProbeCapture, aggregate_multilayer_probe_attn
-from fovea.runtime import load_heads_checkpoint, save_heads_checkpoint
+from fovea.runtime import (
+    configure_bidirectional_layers,
+    discover_exit_dirs,
+    load_heads_checkpoint,
+    save_heads_checkpoint,
+)
 
 
 def load_nanbeige_as_native_llama(
@@ -70,26 +75,65 @@ def load_nanbeige_as_native_llama(
         print("Liger-Kernel enabled for LlamaModel (fused RMSNorm + RoPE + SwiGLU, lossless BF16)", flush=True)
 
     cfg = AutoConfig.from_pretrained(base_model, trust_remote_code=True)
-    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-    llama_cfg = LlamaConfig(
+    dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
+
+    # Native Llama backbones (e.g. openbmb/MiniCPM5-1B): load directly via `LlamaModel.from_pretrained`
+    # so `rotary_emb.inv_freq` stays bit-exact FP32 (never BF16-truncated!).
+    if getattr(cfg, "model_type", "") == "llama":
+        if qlora:
+            return LlamaModel.from_pretrained(
+                base_model,
+                attn_implementation=attn_implementation,
+                quantization_config=BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=dtype,
+                ),
+                device_map="auto",
+            )
+        model = LlamaModel.from_pretrained(
+            base_model,
+            dtype=dtype,
+            attn_implementation=attn_implementation,
+            low_cpu_mem_usage=True,
+        )
+        if hasattr(model, "rotary_emb") and hasattr(model.rotary_emb, "inv_freq"):
+            if model.rotary_emb.inv_freq.dtype != torch.float32:
+                model.rotary_emb.inv_freq = model.rotary_emb.inv_freq.to(torch.float32)
+        return model
+
+    rp = getattr(cfg, "rope_parameters", None) or {}
+    rope_theta = float(rp.get("rope_theta") or getattr(cfg, "rope_theta", None) or 5000000.0)
+    head_dim = int(getattr(cfg, "head_dim", None) or (int(cfg.hidden_size) // int(cfg.num_attention_heads)))
+    llama_kwargs: dict[str, Any] = dict(
         vocab_size=int(cfg.vocab_size),
         hidden_size=int(cfg.hidden_size),
         intermediate_size=int(cfg.intermediate_size),
         num_hidden_layers=int(cfg.num_hidden_layers),
         num_attention_heads=int(cfg.num_attention_heads),
         num_key_value_heads=int(cfg.num_key_value_heads),
-        head_dim=int(getattr(cfg, "head_dim", int(cfg.hidden_size) // int(cfg.num_attention_heads))),
+        head_dim=head_dim,
         hidden_act=str(cfg.hidden_act),
         max_position_embeddings=int(cfg.max_position_embeddings),
         rms_norm_eps=float(cfg.rms_norm_eps),
-        rope_theta=float(cfg.rope_theta),
+        rope_theta=rope_theta,
         attention_bias=bool(getattr(cfg, "attention_bias", False)),
         mlp_bias=False,
         tie_word_embeddings=False,
     )
+    for tok_attr in ("bos_token_id", "eos_token_id", "pad_token_id"):
+        tv = getattr(cfg, tok_attr, None)
+        if tv is not None:
+            llama_kwargs[tok_attr] = tv
+    rs = getattr(cfg, "rope_scaling", None)
+    if rs is not None:
+        llama_kwargs["rope_scaling"] = rs
+    llama_cfg = LlamaConfig(**llama_kwargs)
     llama_cfg._attn_implementation = attn_implementation
 
-    snap_dir = Path(snapshot_download(base_model, allow_patterns=["*.safetensors", "*.json"]))
+    base_p = Path(str(base_model))
+    snap_dir = base_p if base_p.is_dir() else Path(snapshot_download(base_model, allow_patterns=["*.safetensors", "*.json"]))
     state: dict[str, torch.Tensor] = {}
     for sf in sorted(snap_dir.glob("*.safetensors")):
         shard = st_load(str(sf), device="cpu")
@@ -99,11 +143,23 @@ def load_nanbeige_as_native_llama(
             nk = k[len("model."):] if k.startswith("model.") else k
             state[nk] = v
 
+    def _cast_params_keep_fp32_rope(m: LlamaModel) -> LlamaModel:
+        inv_freq_fp32 = (
+            m.rotary_emb.inv_freq.detach().to(torch.float32).clone()
+            if (hasattr(m, "rotary_emb") and hasattr(m.rotary_emb, "inv_freq"))
+            else None
+        )
+        m.to(dtype=dtype)
+        if inv_freq_fp32 is not None:
+            m.rotary_emb.inv_freq = inv_freq_fp32
+        return m
+
     if qlora:
-        # Save clean temp LlamaModel or load directly via LlamaModel
-        tmp_dir = Path("/tmp/nanbeige_llama_loop1")
+        # Save clean temp LlamaModel keyed by model slug so 3B and Lite-1B never collide
+        slug = "".join(c if c.isalnum() else "_" for c in str(base_model))[-48:]
+        tmp_dir = Path(f"/tmp/fovea_llama_{slug}")
         if not (tmp_dir / "config.json").is_file():
-            m_cpu = LlamaModel(llama_cfg).to(dtype=dtype)
+            m_cpu = _cast_params_keep_fp32_rope(LlamaModel(llama_cfg))
             missing, unexpected = m_cpu.load_state_dict(state, strict=True)
             assert not missing and not unexpected, f"Weight map mismatch: {missing} / {unexpected}"
             tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -121,7 +177,7 @@ def load_nanbeige_as_native_llama(
             device_map="auto",
         )
 
-    model = LlamaModel(llama_cfg).to(dtype=dtype)
+    model = _cast_params_keep_fp32_rope(LlamaModel(llama_cfg))
     missing, unexpected = model.load_state_dict(state, strict=True)
     assert not missing and not unexpected, f"Weight map mismatch: {missing} / {unexpected}"
     del state
@@ -275,9 +331,37 @@ class FoveaDualExitModel(nn.Module):
         )
         self._qk_capture = LlamaQKProbeCapture(backbone, all_attn_layers) if all_attn_layers else None
 
-    def _run_backbone_taps(self, input_ids: torch.Tensor) -> tuple[dict[int, torch.Tensor], torch.Tensor]:
-        """Run one causal pass returning `({layer_1b: [B,T,H]}, h22_batch [B,T,H])`."""
-        with _sdpa_context(self.sdpa_backend, input_ids.device):
+        # Optional v0.6 Track 1: top-K bidirectional attention unmasking (`bidir_from_layer`, e.g. 17 -> L17..L22)
+        # Uses exact boolean `[B, 1, 1, max_l]` key-valid mask via pre-hook ONLY when right-padding is present (`B>1`),
+        # keeping zero-overhead native Flash/cuDNN SDPA `is_causal=False` for unpadded single windows!
+        self.bidir_from_layer = max(
+            int(getattr(heads_l16.cfg, "bidir_from_layer", 0) or 0),
+            int(getattr(heads_l22.cfg, "bidir_from_layer", 0) or 0),
+        )
+        self._bidir_pad_mask: torch.Tensor | None = None
+        self._bidir_hooks: list[Any] = []
+        bidir_layers = configure_bidirectional_layers(backbone, self.bidir_from_layer)
+        for lay in bidir_layers:
+            attn_mod = getattr(lay, "self_attn", None)
+            if attn_mod is None:
+                continue
+
+            def _inject_bidir_mask(_mod: Any, args: tuple[Any, ...], kwargs: dict[str, Any]):
+                if self._bidir_pad_mask is not None:
+                    kwargs = dict(kwargs)
+                    kwargs["attention_mask"] = self._bidir_pad_mask
+                    return args, kwargs
+                return None
+
+            self._bidir_hooks.append(attn_mod.register_forward_pre_hook(_inject_bidir_mask, with_kwargs=True))
+
+    def _run_backbone_taps(
+        self, input_ids: torch.Tensor, *, bidir_pad_mask: torch.Tensor | None = None
+    ) -> tuple[dict[int, torch.Tensor], torch.Tensor]:
+        """Run one pass returning `({layer_1b: [B,T,H]}, h22_batch [B,T,H])` (supports top-K bidirectional unmasking)."""
+        eff_backend = "auto" if (bidir_pad_mask is not None and self.sdpa_backend == "flash") else self.sdpa_backend
+        self._bidir_pad_mask = bidir_pad_mask
+        with _sdpa_context(eff_backend, input_ids.device):
             if self._qk_capture is not None:
                 self._qk_capture.begin()
             if self._l16_hook is not None and self._tap_hooks:
@@ -287,6 +371,7 @@ class FoveaDualExitModel(nn.Module):
                 try:
                     out = self.backbone(input_ids=input_ids, use_cache=False, output_hidden_states=False)
                 finally:
+                    self._bidir_pad_mask = None
                     for li in self._tap_layers:
                         self._tap_active[li] = False
                     if self._qk_capture is not None:
@@ -302,6 +387,7 @@ class FoveaDualExitModel(nn.Module):
             try:
                 out = self.backbone(input_ids=input_ids, use_cache=False, output_hidden_states=True)
             finally:
+                self._bidir_pad_mask = None
                 if self._qk_capture is not None:
                     self._qk_capture.end()
             taps = {li: out.hidden_states[li] for li in self._tap_layers if li < len(out.hidden_states)}
@@ -324,6 +410,7 @@ class FoveaDualExitModel(nn.Module):
         line_rel_toks: list[list[int]] | None,
         doc_start: int,
         dec_pos: int,
+        line_struct_feats: list[list[float]] | None = None,
     ):
         hs16 = _unit_rms_norm(taps[self.l16_index][batch_idx, :seq_len], self.rms_norm_eps)
         hs22 = h22_batch[batch_idx, :seq_len].float()
@@ -361,11 +448,18 @@ class FoveaDualExitModel(nn.Module):
             if self.heads_l22.cfg.attn_dim > 0 and getattr(self.heads_l22.cfg, "attn_layers", None):
                 a22 = aggregate_multilayer_probe_attn(qk_map, list(self.heads_l22.cfg.attn_layers), tok_idx, line_ids, n_lines)
 
+        sf_t: torch.Tensor | None = None
+        if (
+            line_struct_feats is not None
+            and (getattr(self.heads_l16.cfg, "struct_feat_dim", 0) > 0 or getattr(self.heads_l22.cfg, "struct_feat_dim", 0) > 0)
+        ):
+            sf_t = torch.tensor(line_struct_feats, dtype=torch.float32, device=hs16.device)
+
         o16 = self.heads_l16.forward_from_sequence(
-            hs16, line_end_pos, rel, doc_start, dec_pos, a16, precomputed_idx=shared_idx, aux_h_lines=aux16
+            hs16, line_end_pos, rel, doc_start, dec_pos, a16, precomputed_idx=shared_idx, aux_h_lines=aux16, struct_feats=sf_t
         )
         o22 = self.heads_l22.forward_from_sequence(
-            hs22, line_end_pos, rel, doc_start, dec_pos, a22, precomputed_idx=shared_idx, aux_h_lines=aux22
+            hs22, line_end_pos, rel, doc_start, dec_pos, a22, precomputed_idx=shared_idx, aux_h_lines=aux22, struct_feats=sf_t
         )
         return o16, o22
 
@@ -377,11 +471,12 @@ class FoveaDualExitModel(nn.Module):
         *,
         line_rel_toks: list[list[int]] | None = None,
         doc_start: int = 0,
+        line_struct_feats: list[list[float]] | None = None,
     ):
         taps, h22_batch = self._run_backbone_taps(input_ids)
         try:
             return self._score_item_from_taps(
-                taps, h22_batch, 0, int(input_ids.shape[1]), line_end_pos, line_rel_toks, doc_start, dec_pos
+                taps, h22_batch, 0, int(input_ids.shape[1]), line_end_pos, line_rel_toks, doc_start, dec_pos, line_struct_feats
             )
         finally:
             if self._qk_capture is not None:
@@ -395,16 +490,23 @@ class FoveaDualExitModel(nn.Module):
         pad_token_id: int = 0,
         pad_align: int = 64,
     ) -> list[tuple[Any, Any]]:
-        """Lossless right-padded causal micro-batch forward (keeps Flash/SDPA `is_causal=True` active)."""
+        """Lossless right-padded micro-batch forward (strict pad-mask isolation when bidirectional unmasking is active)."""
         bsz = len(windows)
         if bsz == 0:
             return []
-        if bsz == 1 and (device.type != "cuda" or pad_align <= 1 or len(windows[0].input_ids) % pad_align == 0):
+        if bsz == 1 and (
+            self.bidir_from_layer > 0
+            or device.type != "cuda"
+            or pad_align <= 1
+            or len(windows[0].input_ids) % pad_align == 0
+        ):
             w = windows[0]
             ids = torch.tensor([w.input_ids], dtype=torch.long, device=device)
             return [
                 self.forward_window(
-                    ids, w.line_end_pos, w.dec_pos, line_rel_toks=w.line_rel_toks, doc_start=w.doc_start
+                    ids, w.line_end_pos, w.dec_pos,
+                    line_rel_toks=w.line_rel_toks, doc_start=w.doc_start,
+                    line_struct_feats=getattr(w, "line_struct_feats", None),
                 )
             ]
 
@@ -419,7 +521,13 @@ class FoveaDualExitModel(nn.Module):
             ids = ids_cpu.pin_memory().to(device, non_blocking=True)
         else:
             ids = ids_cpu.to(device)
-        taps, h22_batch = self._run_backbone_taps(ids)
+
+        bidir_pad_mask: torch.Tensor | None = None
+        if self.bidir_from_layer > 0 and any(l < max_l for l in lens):
+            lens_t = torch.tensor(lens, dtype=torch.long, device=device)
+            # [B, 1, 1, max_l] bool: True = valid key token, False = masked right-padding token
+            bidir_pad_mask = (torch.arange(max_l, device=device).unsqueeze(0) < lens_t.unsqueeze(1)).unsqueeze(1).unsqueeze(2)
+        taps, h22_batch = self._run_backbone_taps(ids, bidir_pad_mask=bidir_pad_mask)
 
         results: list[tuple[Any, Any]] = []
         try:
@@ -434,6 +542,7 @@ class FoveaDualExitModel(nn.Module):
                         getattr(w, "line_rel_toks", None),
                         w.doc_start,
                         w.dec_pos,
+                        getattr(w, "line_struct_feats", None),
                     )
                 )
         finally:
@@ -520,6 +629,40 @@ def _extract_policy_features(logits: np.ndarray, abstain_prob: float, safe_prob:
     return [top1, top5, med, top1 - med, top1 - p90, std, pos_frac, abstain_prob, safe_prob, math.log1p(n)]
 
 
+def compute_kd_loss(
+    student_out: Any,
+    teacher_line_logits: torch.Tensor,
+    teacher_abstain_prob: float | None = None,
+    teacher_budget_risk: list[float] | None = None,
+    *,
+    temp: float = 1.5,
+) -> torch.Tensor:
+    """Soft-logit + abstain + budget-risk knowledge distillation loss (e.g. Fovea-3B -> Fovea-Lite-1B)."""
+    s_lg = student_out.line_logits.float()
+    t_lg = teacher_line_logits.to(device=s_lg.device, dtype=torch.float32)
+    n = min(int(s_lg.shape[0]), int(t_lg.shape[0]))
+    if n <= 0:
+        return s_lg.sum() * 0.0
+    s_lg = s_lg[:n]
+    t_lg = t_lg[:n]
+    inv_t = 1.0 / max(0.5, float(temp))
+    soft_p = torch.sigmoid(t_lg * inv_t)
+    loss_line = (
+        F.binary_cross_entropy_with_logits(s_lg * inv_t, soft_p) * (float(temp) ** 2)
+        + 0.25 * F.smooth_l1_loss(s_lg, t_lg)
+    )
+    loss = loss_line
+    if teacher_abstain_prob is not None:
+        t_abs = torch.tensor(float(np.clip(teacher_abstain_prob, 1e-4, 1.0 - 1e-4)), device=s_lg.device, dtype=torch.float32)
+        loss = loss + 0.25 * F.binary_cross_entropy_with_logits(student_out.abstain_logit.float().reshape(()), t_abs)
+    if teacher_budget_risk and student_out.budget_risk_logits is not None:
+        nb = min(len(teacher_budget_risk), int(student_out.budget_risk_logits.shape[0]))
+        if nb > 0:
+            t_br = torch.tensor(teacher_budget_risk[:nb], device=s_lg.device, dtype=torch.float32).clamp(1e-4, 1.0 - 1e-4)
+            loss = loss + 0.25 * F.binary_cross_entropy_with_logits(student_out.budget_risk_logits[:nb].float(), t_br)
+    return loss
+
+
 @dataclass
 class _PreparedTrainItem:
     step_i: int
@@ -528,15 +671,52 @@ class _PreparedTrainItem:
     is_neg_w: bool
     paired_neg_w: Any | None
     tok_lens: list[int]
+    local_grades: list[float] | None = None
+    paired_pos2_w: Any | None = None
+    paired_pos2_gold: list[int] | None = None
+    paired_pos2_tok_lens: list[int] | None = None
+    paired_pos2_grades: list[float] | None = None
+    sample_id: str = ""
 
     @property
     def max_tok_len(self) -> int:
-        l1 = len(self.window.input_ids)
-        return max(l1, len(self.paired_neg_w.input_ids)) if self.paired_neg_w is not None else l1
+        lens = [len(self.window.input_ids)]
+        if self.paired_neg_w is not None:
+            lens.append(len(self.paired_neg_w.input_ids))
+        if self.paired_pos2_w is not None:
+            lens.append(len(self.paired_pos2_w.input_ids))
+        return max(lens)
 
     @property
     def n_windows(self) -> int:
-        return 2 if (self.paired_neg_w is not None and self.local_gold) else 1
+        cnt = 1
+        if self.paired_neg_w is not None and self.local_gold:
+            cnt += 1
+        if self.paired_pos2_w is not None and self.paired_pos2_gold:
+            cnt += 1
+        return cnt
+
+
+def _build_local_grades(s: SpotlightSample, w: Any) -> list[float] | None:
+    meta = s.meta or {}
+    l4 = meta.get("level4_lines")
+    l3 = meta.get("level3_lines")
+    st = meta.get("struct_lines")
+    if l4 is None and l3 is None and st is None:
+        return None
+    l4_set = set(l4 or ())
+    l3_set = set(l3 or ())
+    st_set = set(st or ())
+    grades = [0.0] * (w.line_end - w.line_start)
+    for gi in range(w.line_start, w.line_end):
+        li = gi - w.line_start
+        if gi in l4_set:
+            grades[li] = 1.0
+        elif gi in l3_set:
+            grades[li] = 0.70
+        elif gi in st_set:
+            grades[li] = 0.35
+    return grades
 
 
 def _prepare_train_item(
@@ -548,6 +728,9 @@ def _prepare_train_item(
     max_tokens: int,
     cross_window: bool,
     win_cache: dict[tuple[str, bool], list[Any]] | None = None,
+    *,
+    graded_utility: bool = False,
+    multi_pos_window: bool = False,
 ) -> _PreparedTrainItem:
     local_rng = random.Random(choice_seed)
     ck = (s.sample_id, inc_top)
@@ -563,8 +746,12 @@ def _prepare_train_item(
     pos_wins = [w for w in wins if any(w.line_start <= g < w.line_end for g in gold_set)] if not s.is_negative else []
     neg_wins = [w for w in wins if not any(w.line_start <= g < w.line_end for g in gold_set)]
 
+    paired_pos2_w = None
     if not s.is_negative and len(wins) > 1 and pos_wins:
-        w = local_rng.choice(pos_wins)
+        if multi_pos_window and len(pos_wins) >= 2:
+            w, paired_pos2_w = local_rng.sample(pos_wins, 2)
+        else:
+            w = local_rng.choice(pos_wins)
         paired_neg_w = local_rng.choice(neg_wins) if (cross_window and neg_wins) else None
     else:
         w = wins[0]
@@ -573,6 +760,19 @@ def _prepare_train_item(
     local_gold = [g - w.line_start for g in gold_set if w.line_start <= g < w.line_end]
     is_neg_w = bool(s.is_negative or not local_gold)
     tok_lens = [max(1, len(r)) for r in w.line_rel_toks]
+    local_grades = _build_local_grades(s, w) if (graded_utility and not is_neg_w) else None
+
+    p2_gold: list[int] | None = None
+    p2_toks: list[int] | None = None
+    p2_grades: list[float] | None = None
+    if paired_pos2_w is not None:
+        p2_gold = [g - paired_pos2_w.line_start for g in gold_set if paired_pos2_w.line_start <= g < paired_pos2_w.line_end]
+        if p2_gold:
+            p2_toks = [max(1, len(r)) for r in paired_pos2_w.line_rel_toks]
+            p2_grades = _build_local_grades(s, paired_pos2_w) if graded_utility else None
+        else:
+            paired_pos2_w = None
+
     return _PreparedTrainItem(
         step_i=step_i,
         window=w,
@@ -580,6 +780,12 @@ def _prepare_train_item(
         is_neg_w=is_neg_w,
         paired_neg_w=paired_neg_w if local_gold else None,
         tok_lens=tok_lens,
+        local_grades=local_grades,
+        paired_pos2_w=paired_pos2_w,
+        paired_pos2_gold=p2_gold,
+        paired_pos2_tok_lens=p2_toks,
+        paired_pos2_grades=p2_grades,
+        sample_id=str(s.sample_id),
     )
 
 
@@ -699,7 +905,12 @@ def evaluate_samples(
         for si, w in flat_jobs:
             ids = torch.tensor([w.input_ids], dtype=torch.long, device=device)
             o16, o22 = model.forward_window(
-                ids, w.line_end_pos, w.dec_pos, line_rel_toks=w.line_rel_toks, doc_start=w.doc_start
+                ids,
+                w.line_end_pos,
+                w.dec_pos,
+                line_rel_toks=w.line_rel_toks,
+                doc_start=w.doc_start,
+                line_struct_feats=w.line_struct_feats,
             )
             for tag, o, h_mod in (("L16", o16, model.heads_l16), ("L22", o22, model.heads_l22)):
                 merged_list[si][tag][w.line_start : w.line_end] = np.maximum(
@@ -854,6 +1065,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Stage 3.3 Fovea-3B Matryoshka Dual-Exit LoRA training")
     ap.add_argument("--base-model", default="Nanbeige/Nanbeige4.3-3B")
     ap.add_argument("--data-dir", type=Path, required=True)
+    ap.add_argument("--train-file", default="train.jsonl", help="Training JSONL filename inside --data-dir (or absolute path)")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--qlora", action="store_true", help="4-bit NF4 QLoRA (use on <=24GB GPU like L4/T4)")
     ap.add_argument("--grad-ckpt", action="store_true", help="Enable gradient checkpointing (not needed on 48GB+/96GB GPUs)")
@@ -874,6 +1086,16 @@ def main() -> None:
     ap.add_argument("--smooth-weight", type=float, default=0.05, help="Adjacent same-label smoothness weight")
     ap.add_argument("--boundary-weight", type=float, default=0.0, help="Optional span-boundary cliff margin weight")
     ap.add_argument("--cross-window", action="store_true", help="Sample pos+neg windows from multi-window docs with Cross-Window Margin Loss")
+    ap.add_argument("--multi-pos-window", action="store_true", help="v0.6 Exp C: sample 2 distinct positive windows (+ neg window) with cross-positive scale alignment")
+    ap.add_argument("--graded-utility", action="store_true", help="v0.6 Exp B1: use 3-tier graded utility targets (L4=1.0, L3=0.70, struct=0.35) from sample.meta")
+    ap.add_argument("--direct-delta-u-escalate", action="store_true", help="v0.6 Exp D: supervise L16 escalate_deep_prob directly on strict 20%%-budget Delta-U = U(L22)-U(L16)")
+    ap.add_argument("--doc-threshold", action="store_true", help="v0.6 Exp T1: enable per-document dynamic logit threshold head (tau_doc) trained with Soft-F1")
+    ap.add_argument("--tau-weight", type=float, default=1.0, help="Soft-F1 loss weight for tau_doc head (detached line_logits)")
+    ap.add_argument("--f1-line-weight", type=float, default=0.15, help="Gentle Soft-F1 sharpening weight on line_logits around detached tau_doc")
+    ap.add_argument("--bidir-from-layer", type=int, default=0, help="v0.6 Track 1: 1-based layer to switch Causal->Bidirectional (0=off, 17=L17..L22 full bidir)")
+    ap.add_argument("--struct-feats", action="store_true", help="v0.6 Track 2: inject 6 deterministic 0-ms line structural features into SpotlightHeads")
+    ap.add_argument("--listwise-weight", type=float, default=0.0, help="v0.6 Track 2: ListNet KL divergence ranking calibration weight (e.g. 0.30)")
+    ap.add_argument("--distant-neg-weight", type=float, default=0.0, help="v0.6 Track 2: extra ranking weight on distant hard negatives (dist>=5 lines, e.g. 0.50)")
     ap.add_argument("--xwin-weight", type=float, default=0.5, help="Weight of cross-window margin loss")
     ap.add_argument("--budget-risk", action="store_true", help="Enable 4-bin Token-Budget miss risk head (10%%/20%%/30%%/50%%)")
     ap.add_argument("--multi-layer", action="store_true", help="Enable L12+L16+L22 pure hidden-state residual fusion")
@@ -890,6 +1112,10 @@ def main() -> None:
     ap.add_argument("--save-every-steps", type=int, default=0, help="Save rolling step_*_lora + atomic latest_resume.pt every N optimizer steps (0=off)")
     ap.add_argument("--keep-last-ckpts", type=int, default=3, help="Max rolling step_*_lora checkpoints to retain (0=keep all)")
     ap.add_argument("--resume-from", type=Path, default=None, help="Resume interrupted run from latest_resume.pt (or run dir containing it)")
+    ap.add_argument("--fast-exit-layer", type=int, default=16, help="1-based intermediate Matryoshka fast-exit layer (default: 16)")
+    ap.add_argument("--kd-targets", type=Path, default=None, help="Optional teacher soft-logit JSONL (scripts/generate_kd_targets.py) for Lite KD")
+    ap.add_argument("--kd-weight", type=float, default=0.5, help="Weight of teacher soft-logit KD loss when --kd-targets is set")
+    ap.add_argument("--kd-temp", type=float, default=1.5, help="Soft-logit distillation temperature (>0.5)")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
@@ -940,12 +1166,21 @@ def main() -> None:
                 print("Gradient checkpointing enabled (non-reentrant, safe for dual-window 8K training)", flush=True)
 
     hsz = int(backbone.config.hidden_size)
+    num_layers = int(backbone.config.num_hidden_layers)
+    fast_idx = min(max(1, int(args.fast_exit_layer)), max(1, num_layers - 1))
+    fast_tag = f"L{fast_idx}"
+    deep_tag = f"L{num_layers}"
+    fast_sub = f"heads_l{fast_idx}"
+    deep_sub = f"heads_l{num_layers}"
     init_ckpt_dir = Path(resume_state["step_ckpt"]) if resume_state is not None else args.init_from_lora
     if init_ckpt_dir is not None:
-        print(f"Warm-starting LoRA + L16/L22 heads from {init_ckpt_dir} ...", flush=True)
+        print(f"Warm-starting LoRA + {fast_tag}/{deep_tag} heads from {init_ckpt_dir} ...", flush=True)
         backbone = PeftModel.from_pretrained(backbone, init_ckpt_dir / "lora_adapter", is_trainable=True)
-        heads_l16 = load_heads_checkpoint(init_ckpt_dir / "heads_l16", device=device).train()
-        heads_l22 = load_heads_checkpoint(init_ckpt_dir / "heads_l22", device=device).train()
+        found_exits = discover_exit_dirs(init_ckpt_dir)
+        f_dir = found_exits[0][2] if found_exits else (init_ckpt_dir / fast_sub)
+        d_dir = found_exits[-1][2] if len(found_exits) >= 2 else (init_ckpt_dir / deep_sub)
+        heads_l16 = load_heads_checkpoint(f_dir, device=device).train()
+        heads_l22 = load_heads_checkpoint(d_dir, device=device).train()
         # Reset post-hoc temperatures to 1.0 during fine-tuning; refit cleanly after validation
         for hm in (heads_l16, heads_l22):
             hm.cfg.abstain_temp = 1.0
@@ -962,24 +1197,31 @@ def main() -> None:
         num_bb = 4 if args.budget_risk else 0
         num_kv = int(backbone.config.num_key_value_heads)
         aux_l16 = [12] if args.multi_layer else []
-        aux_l22 = [12, 16] if args.multi_layer else []
-        attn_l16 = [12, 16] if args.qk_probe else []
-        attn_l22 = [12, 16, 19, 22] if args.qk_probe else []
+        aux_l22 = [12, fast_idx] if args.multi_layer else []
+        attn_l16 = [12, fast_idx] if args.qk_probe else []
+        attn_l22 = [12, fast_idx, max(fast_idx + 1, num_layers - 3), num_layers] if args.qk_probe else []
         adim_l16 = 2 * num_kv * len(attn_l16)
         adim_l22 = 2 * num_kv * len(attn_l22)
         adrop = args.attn_branch_dropout if args.qk_probe else 0.0
+        sf_dim = 6 if args.struct_feats else 0
         heads_l16 = SpotlightHeads(
             HeadConfig(
                 hidden_size=hsz, attn_dim=adim_l16, d_model=256, num_heads=4, num_layers=2,
-                layer_tag="L16", pooling_mode=args.pooling_mode, num_budget_bins=num_bb,
+                layer_tag=fast_tag, pooling_mode=args.pooling_mode, num_budget_bins=num_bb,
                 aux_layers=aux_l16, attn_layers=attn_l16, attn_branch_dropout=adrop,
+                use_doc_threshold=args.doc_threshold,
+                bidir_from_layer=args.bidir_from_layer if (0 < args.bidir_from_layer <= fast_idx) else 0,
+                struct_feat_dim=sf_dim,
             )
         ).to(device)
         heads_l22 = SpotlightHeads(
             HeadConfig(
                 hidden_size=hsz, attn_dim=adim_l22, d_model=256, num_heads=4, num_layers=2,
-                layer_tag="L22", pooling_mode=args.pooling_mode, num_budget_bins=num_bb,
+                layer_tag=deep_tag, pooling_mode=args.pooling_mode, num_budget_bins=num_bb,
                 aux_layers=aux_l22, attn_layers=attn_l22, attn_branch_dropout=adrop,
+                use_doc_threshold=args.doc_threshold,
+                bidir_from_layer=args.bidir_from_layer,
+                struct_feat_dim=sf_dim,
             )
         ).to(device)
     if use_grad_ckpt and not args.qlora and hasattr(backbone, "enable_input_require_grads"):
@@ -991,10 +1233,24 @@ def main() -> None:
         heads_l16,
         heads_l22,
         rms_norm_eps=float(getattr(backbone.config, "rms_norm_eps", 1e-5)),
+        l16_index=fast_idx,
         sdpa_backend=args.sdpa_backend,
     )
 
-    train_s = load_jsonl(args.data_dir / "train.jsonl")
+    kd_map: dict[str, dict[str, Any]] = {}
+    if args.kd_targets is not None:
+        if not args.kd_targets.is_file():
+            raise FileNotFoundError(f"--kd-targets file not found: {args.kd_targets}")
+        for ln in args.kd_targets.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            obj = json.loads(ln)
+            kd_map[str(obj["sample_id"])] = obj
+        print(f"Loaded {len(kd_map)} teacher KD targets from {args.kd_targets} (weight={args.kd_weight}, temp={args.kd_temp})", flush=True)
+
+    tf_p = Path(args.train_file)
+    train_path = tf_p if tf_p.is_file() else (args.data_dir / args.train_file)
+    train_s = load_jsonl(train_path)
     if args.max_train_samples > 0 and len(train_s) > args.max_train_samples:
         rng_sub = random.Random(args.seed)
         rng_sub.shuffle(train_s)
@@ -1005,7 +1261,9 @@ def main() -> None:
     print(
         f"Dataset loaded: train={len(train_s)}, val={len(val_s)}, val_ood={len(val_ood_s)} | "
         f"pooling={args.pooling_mode} pos_w_cap={args.pos_weight_cap} cross_win={args.cross_window} "
-        f"budget_risk={args.budget_risk} multi_layer={args.multi_layer} qk_probe={args.qk_probe}",
+        f"multi_pos={args.multi_pos_window} graded={args.graded_utility} delta_u={args.direct_delta_u_escalate} "
+        f"bidir_from={args.bidir_from_layer} struct={args.struct_feats} listwise={args.listwise_weight} "
+        f"dist_neg={args.distant_neg_weight} doc_thr={args.doc_threshold} budget_risk={args.budget_risk}",
         flush=True,
     )
 
@@ -1015,6 +1273,10 @@ def main() -> None:
         pos_weight_cap=args.pos_weight_cap,
         smooth_weight=args.smooth_weight,
         boundary_weight=args.boundary_weight,
+        tau_weight=args.tau_weight,
+        f1_line_weight=args.f1_line_weight,
+        listwise_weight=args.listwise_weight,
+        distant_neg_weight=args.distant_neg_weight,
     )
     opt_groups = [
         {"params": [p for p in model.backbone.parameters() if p.requires_grad], "lr": args.lr_lora, "weight_decay": 0.01},
@@ -1063,25 +1325,98 @@ def main() -> None:
                 eval_history = []
     t0 = time.perf_counter()
 
-    def _compute_item_loss(it: _PreparedTrainItem, o16: Any, o22: Any, neg_out: tuple[Any, Any] | None, ep_i: int) -> torch.Tensor:
+    def _strict_tok20_recall(lg_t: torch.Tensor, g_indices: list[int], tlens: list[int]) -> float:
+        if not g_indices:
+            return 1.0
+        n_l = int(lg_t.shape[0])
+        tl = tlens if len(tlens) == n_l else [1] * n_l
+        tot = max(1, sum(tl))
+        lim = max(1, int(math.ceil(tot * 0.20)))
+        order = torch.argsort(lg_t.detach(), descending=True).tolist()
+        gset = set(g_indices)
+        acc = 0
+        hit = 0
+        for idx_i in order:
+            if acc + tl[idx_i] > lim:
+                continue
+            acc += tl[idx_i]
+            if idx_i in gset:
+                hit += 1
+            if acc >= lim:
+                break
+        return hit / len(gset)
+
+    def _compute_item_loss(
+        it: _PreparedTrainItem,
+        o16: Any,
+        o22: Any,
+        neg_out: tuple[Any, Any] | None,
+        pos2_out: tuple[Any, Any] | None,
+        ep_i: int,
+    ) -> torch.Tensor:
         w = it.window
         gmask = torch.zeros(w.line_end - w.line_start, device=device, dtype=torch.float32)
         if it.local_gold:
             gmask[it.local_gold] = 1.0
+        grades_t = torch.tensor(it.local_grades, device=device, dtype=torch.float32) if it.local_grades is not None else None
         train_risk = (init_ckpt_dir is not None) or ep_i >= 2 or it.step_i > len(train_s) // 2
-        l16, _ = loss_fn(o16, gmask, it.is_neg_w, train_risk=train_risk, line_tok_lens=it.tok_lens, return_info=False)
-        l22, _ = loss_fn(o22, gmask, it.is_neg_w, train_risk=train_risk, line_tok_lens=it.tok_lens, return_info=False)
+        esc_override_16: float | None = None
+        if args.direct_delta_u_escalate and train_risk and (not it.is_neg_w) and it.local_gold:
+            u16 = _strict_tok20_recall(o16.line_logits, it.local_gold, it.tok_lens)
+            u22 = _strict_tok20_recall(o22.line_logits, it.local_gold, it.tok_lens)
+            esc_override_16 = 1.0 if (u22 - u16) >= 0.05 else 0.0
+        l16, _ = loss_fn(
+            o16, gmask, it.is_neg_w, train_risk=train_risk, line_tok_lens=it.tok_lens,
+            line_grades=grades_t, escalate_target_override=esc_override_16, return_info=False,
+        )
+        l22, _ = loss_fn(
+            o22, gmask, it.is_neg_w, train_risk=train_risk, line_tok_lens=it.tok_lens,
+            line_grades=grades_t, return_info=False,
+        )
         reg = args.logit_reg * (o16.line_logits.pow(2).mean() + o22.line_logits.pow(2).mean())
         loss = 0.45 * l16 + 0.55 * l22 + reg
-        if neg_out is not None and it.paired_neg_w is not None and it.local_gold:
+
+        # Optional teacher soft-logit Knowledge Distillation (Fovea-3B -> Fovea-Lite-1B)
+        if kd_map and args.kd_weight > 0.0 and it.sample_id in kd_map:
+            kd_rec = kd_map[it.sample_id]
+            t_all = kd_rec.get("line_logits") or []
+            if len(t_all) >= w.line_end:
+                t_slice = torch.tensor(t_all[w.line_start : w.line_end], device=device, dtype=torch.float32)
+                t_abs = kd_rec.get("abstain_prob")
+                t_br = kd_rec.get("budget_risk_probs")
+                kd_deep = compute_kd_loss(o22, t_slice, t_abs, t_br, temp=args.kd_temp)
+                kd_fast = compute_kd_loss(o16, t_slice, t_abs, t_br, temp=args.kd_temp)
+                loss = loss + args.kd_weight * (0.35 * kd_fast + 0.65 * kd_deep)
+
+        # Optional 2nd positive window (v0.6 Exp C: multi-positive-window joint ranking & scale alignment)
+        all_gold_o16 = [o16.line_logits[torch.tensor(it.local_gold, dtype=torch.long, device=device)]] if it.local_gold else []
+        all_gold_o22 = [o22.line_logits[torch.tensor(it.local_gold, dtype=torch.long, device=device)]] if it.local_gold else []
+        if pos2_out is not None and it.paired_pos2_w is not None and it.paired_pos2_gold:
+            o16_p2, o22_p2 = pos2_out
+            w2 = it.paired_pos2_w
+            gmask2 = torch.zeros(w2.line_end - w2.line_start, device=device, dtype=torch.float32)
+            gmask2[it.paired_pos2_gold] = 1.0
+            gr2_t = torch.tensor(it.paired_pos2_grades, device=device, dtype=torch.float32) if it.paired_pos2_grades is not None else None
+            lp2_16, _ = loss_fn(o16_p2, gmask2, False, train_risk=False, line_tok_lens=it.paired_pos2_tok_lens, line_grades=gr2_t, return_info=False)
+            lp2_22, _ = loss_fn(o22_p2, gmask2, False, train_risk=False, line_tok_lens=it.paired_pos2_tok_lens, line_grades=gr2_t, return_info=False)
+            g2_idx_t = torch.tensor(it.paired_pos2_gold, dtype=torch.long, device=device)
+            p2_g16 = o16_p2.line_logits[g2_idx_t]
+            p2_g22 = o22_p2.line_logits[g2_idx_t]
+            all_gold_o16.append(p2_g16)
+            all_gold_o22.append(p2_g22)
+            # Align peak gold logit scales across scattered positive windows (hinge margin 1.0 so neither window drowns out the other)
+            align16 = F.relu(torch.abs(all_gold_o16[0].max() - p2_g16.max()) - 1.0)
+            align22 = F.relu(torch.abs(all_gold_o22[0].max() - p2_g22.max()) - 1.0)
+            loss = loss + 0.5 * (0.45 * lp2_16 + 0.55 * lp2_22) + 0.25 * (0.45 * align16 + 0.55 * align22)
+
+        if neg_out is not None and it.paired_neg_w is not None and all_gold_o16:
             o16_n, o22_n = neg_out
             nw = it.paired_neg_w
             gmask_n = torch.zeros(nw.line_end - nw.line_start, device=device, dtype=torch.float32)
             ln16, _ = loss_fn(o16_n, gmask_n, True, train_risk=False, return_info=False)
             ln22, _ = loss_fn(o22_n, gmask_n, True, train_risk=False, return_info=False)
-            gold_idx_t = torch.tensor(it.local_gold, dtype=torch.long, device=device)
-            xw16 = cross_window_margin_loss(o16.line_logits[gold_idx_t], o16_n.line_logits)
-            xw22 = cross_window_margin_loss(o22.line_logits[gold_idx_t], o22_n.line_logits)
+            xw16 = cross_window_margin_loss(torch.cat(all_gold_o16, dim=0), o16_n.line_logits)
+            xw22 = cross_window_margin_loss(torch.cat(all_gold_o22, dim=0), o22_n.line_logits)
             loss = loss + args.xwin_weight * (0.45 * (ln16 * 0.5 + xw16) + 0.55 * (ln22 * 0.5 + xw22))
         return loss
 
@@ -1100,8 +1435,8 @@ def main() -> None:
         if policies is not None:
             m16["policy"] = policies["L16"]
             m22["policy"] = policies["L22"]
-        save_heads_checkpoint(model.heads_l16, dst_dir / "heads_l16", extra_meta=m16)
-        save_heads_checkpoint(model.heads_l22, dst_dir / "heads_l22", extra_meta=m22)
+        save_heads_checkpoint(model.heads_l16, dst_dir / fast_sub, extra_meta=m16)
+        save_heads_checkpoint(model.heads_l22, dst_dir / deep_sub, extra_meta=m22)
         tokenizer.save_pretrained(dst_dir)
 
     def _save_step_and_resume(ep_i: int, next_gi: int, n_ok_i: int, next_log_i: int, run_loss_val: float, ep_rng_st: Any) -> None:
@@ -1272,7 +1607,10 @@ def main() -> None:
 
         def _prep_group(grp: list[tuple[int, SpotlightSample, bool, int]]) -> list[_PreparedTrainItem]:
             return [
-                _prepare_train_item(si, s, inc_t, cseed, tokenizer, args.max_tokens, args.cross_window, train_win_cache)
+                _prepare_train_item(
+                    si, s, inc_t, cseed, tokenizer, args.max_tokens, args.cross_window, train_win_cache,
+                    graded_utility=args.graded_utility, multi_pos_window=args.multi_pos_window,
+                )
                 for si, s, inc_t, cseed in grp
             ]
 
@@ -1300,6 +1638,7 @@ def main() -> None:
                     mb_wins: list[Any] = []
                     pos_slots: list[int] = []
                     neg_slots: list[int | None] = []
+                    pos2_slots: list[int | None] = []
                     for it in mb:
                         pos_slots.append(len(mb_wins))
                         mb_wins.append(it.window)
@@ -1308,13 +1647,19 @@ def main() -> None:
                             mb_wins.append(it.paired_neg_w)
                         else:
                             neg_slots.append(None)
+                        if it.paired_pos2_w is not None and it.paired_pos2_gold:
+                            pos2_slots.append(len(mb_wins))
+                            mb_wins.append(it.paired_pos2_w)
+                        else:
+                            pos2_slots.append(None)
 
                     outs = model.forward_windows_batch(mb_wins, device, pad_token_id=pad_id)
                     mb_losses: list[torch.Tensor] = []
-                    for it, ps, ns in zip(mb, pos_slots, neg_slots):
+                    for it, ps, ns, p2s in zip(mb, pos_slots, neg_slots, pos2_slots):
                         o16, o22 = outs[ps]
                         neg_o = outs[ns] if ns is not None else None
-                        loss_i = _compute_item_loss(it, o16, o22, neg_o, ep)
+                        pos2_o = outs[p2s] if p2s is not None else None
+                        loss_i = _compute_item_loss(it, o16, o22, neg_o, pos2_o, ep)
                         mb_losses.append(loss_i)
                         run_loss_t += loss_i.detach()
                         n_ok += 1
@@ -1360,8 +1705,8 @@ def main() -> None:
         try:
             model.backbone.load_adapter(str(best_dir / "lora_adapter"), adapter_name="best_eval")
             model.backbone.set_adapter("best_eval")
-            model.heads_l16 = load_heads_checkpoint(best_dir / "heads_l16", device=device).eval()
-            model.heads_l22 = load_heads_checkpoint(best_dir / "heads_l22", device=device).eval()
+            model.heads_l16 = load_heads_checkpoint(best_dir / fast_sub, device=device).eval()
+            model.heads_l22 = load_heads_checkpoint(best_dir / deep_sub, device=device).eval()
             print(f"Reloaded winning checkpoint {best_dir} for zero-leakage heldout_31 eval.", flush=True)
         except Exception as e:
             print(f"WARN: could not reload {best_dir} for heldout_31 eval ({e}); evaluating final weights.", flush=True)

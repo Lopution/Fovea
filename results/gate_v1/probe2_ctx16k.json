@@ -1,0 +1,105 @@
+{
+  "runs": {
+    "doc16k_win8k": {
+      "peak_vram_mb": 2068.5,
+      "families": {
+        "NIAH_MK3": {
+          "4k_exact": 1.0,
+          "4k_recall": 1.0,
+          "mean_ms": 1043.9
+        },
+        "NIAH_MV": {
+          "4k_exact": 1.0,
+          "4k_recall": 1.0,
+          "mean_ms": 1009.1
+        },
+        "VT_4hop": {
+          "4k_exact": 0.1667,
+          "4k_recall": 0.625,
+          "mean_ms": 1052.2
+        }
+      }
+    },
+    "doc16k_win16k": {
+      "peak_vram_mb": 2475.3,
+      "families": {
+        "NIAH_MK3": {
+          "4k_exact": 1.0,
+          "4k_recall": 1.0,
+          "mean_ms": 1238.9
+        },
+        "NIAH_MV": {
+          "4k_exact": 1.0,
+          "4k_recall": 1.0,
+          "mean_ms": 1192.2
+        },
+        "VT_4hop": {
+          "4k_exact": 0.1667,
+          "4k_recall": 0.7083,
+          "mean_ms": 1160.2
+        }
+      }
+    },
+    "doc32k_win8k": {
+      "peak_vram_mb": 2069.8,
+      "families": {
+        "NIAH_MK3": {
+          "4k_exact": 1.0,
+          "4k_recall": 1.0,
+          "mean_ms": 2091.5
+        },
+        "NIAH_MV": {
+          "4k_exact": 1.0,
+          "4k_recall": 1.0,
+          "mean_ms": 2039.4
+        },
+        "VT_4hop": {
+          "4k_exact": 0.1667,
+          "4k_recall": 0.6667,
+          "mean_ms": 2017.2
+        }
+      }
+    },
+    "doc32k_win16k": {
+      "peak_vram_mb": 2485.7,
+      "families": {
+        "NIAH_MK3": {
+          "4k_exact": 1.0,
+          "4k_recall": 1.0,
+          "mean_ms": 2600.3
+        },
+        "NIAH_MV": {
+          "4k_exact": 1.0,
+          "4k_recall": 1.0,
+          "mean_ms": 2510.8
+        },
+        "VT_4hop": {
+          "4k_exact": 0.0,
+          "4k_recall": 0.4583,
+          "mean_ms": 2467.9
+        }
+      }
+    },
+    "doc32k_win32k": {
+      "peak_vram_mb": 3297.4,
+      "families": {
+        "NIAH_MK3": {
+          "4k_exact": 1.0,
+          "4k_recall": 1.0,
+          "mean_ms": 3470.0
+        },
+        "NIAH_MV": {
+          "4k_exact": 1.0,
+          "4k_recall": 1.0,
+          "mean_ms": 3389.4
+        },
+        "VT_4hop": {
+          "4k_exact": 0.0,
+          "4k_recall": 0.6667,
+          "mean_ms": 3350.7
+        }
+      }
+    }
+  },
+  "elapsed_s": 184.9
+}

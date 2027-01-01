@@ -216,6 +216,28 @@ def _extract_idents(text: str) -> set[str]:
     return out
 
 
+def _normalize_repo_id(task_id: str, repo_hint: str = "") -> str:
+    """Canonicalize SWE repository identity (`owner__repo` lowercase) for strict RepoOOD isolation."""
+    for raw in (repo_hint, task_id):
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        # Strip docker/registry prefix when `owner__repo` already follows `/` (e.g. `ibragim-badertdinov/roedoejet__g2p`)
+        if "/" in s and "__" in s:
+            s = s.rsplit("/", 1)[-1]
+        elif "/" in s:
+            parts = [p for p in s.strip("/").split("/") if p]
+            if len(parts) >= 2:
+                return f"{parts[-2]}__{parts[-1]}".lower()
+        if "__" in s:
+            owner, rest = s.split("__", 1)
+            # Strip SWE-smith `.commit.mutation`, SWE-bench `-1234`, `_pr123`, or `:tag`
+            repo = re.split(r"(?:\.[0-9a-f]{6,}|-\d+(?:$|\.)|_pr\d+|:)", rest, maxsplit=1)[0]
+            if owner and repo:
+                return f"{owner}__{repo}".lower()
+    return str(task_id or "unknown").split(":")[0].lower()
+
+
 def mine_utility_samples_from_trajectory(
     *,
     task_id: str,
@@ -224,10 +246,13 @@ def mine_utility_samples_from_trajectory(
     domain_tag: str,
     held_grams: set[str],
     max_per_task: int = 2,
+    repo_id: str = "",
+    max_struct_expand: int = 32,
 ) -> list[SpotlightSample]:
     """Deterministically mine causal Agent Utility samples from a single verified passing trajectory."""
     if not messages or len(messages) < 4:
         return []
+    repo_norm = _normalize_repo_id(task_id, repo_id)
 
     # 1. Extract initial task goal (strictly from initial user prompt — zero future info)
     task_goal = ""
@@ -370,9 +395,9 @@ def mine_utility_samples_from_trajectory(
                         fn_end = fwd
                         break
                 span_len = fn_end - fn_start
-                if span_len <= 48 and (span_len <= int(len(lines) * 0.40) or span_len <= 20):
+                if max_struct_expand > 0 and span_len <= max_struct_expand and (span_len <= int(len(lines) * 0.40) or span_len <= min(20, max_struct_expand)):
                     for k in range(fn_start, fn_end):
-                        if lines[k].strip():
+                        if _norm_code_line(lines[k]):
                             struct_idx.add(k)
 
         gold_set = level4_idx | level3_idx | struct_idx
@@ -386,6 +411,9 @@ def mine_utility_samples_from_trajectory(
                 continue
             if not level4_idx and len(level3_idx) < 2:
                 continue
+            l4_only = sorted(level4_idx)
+            l3_only = sorted(level3_idx - level4_idx)
+            st_only = sorted(struct_idx - level4_idx - level3_idx)
             s = SpotlightSample(
                 sample_id=f"v6u_{domain_tag}_{hashlib.md5(f'{task_id}_{i}'.encode()).hexdigest()[:10]}",
                 domain=f"utility_{domain_tag}",
@@ -395,6 +423,13 @@ def mine_utility_samples_from_trajectory(
                 gold_lines=gold_sorted,
                 is_negative=False,
                 difficulty="hard" if level4_idx else "medium",
+                meta={
+                    "repo": repo_norm,
+                    "task_id": task_id,
+                    "level4_lines": l4_only,
+                    "level3_lines": l3_only,
+                    "struct_lines": st_only,
+                },
             )
             if _passes_clean_check(s, held_grams):
                 # Prefer turns with Level-4 verified patch matches!
@@ -416,6 +451,7 @@ def mine_utility_samples_from_trajectory(
                     gold_lines=[],
                     is_negative=True,
                     difficulty="hard",
+                    meta={"repo": repo_norm, "task_id": task_id},
                 )
                 if _passes_clean_check(s_neg, held_grams):
                     neg_cands.append(s_neg)
@@ -441,6 +477,7 @@ def stream_swe_rebench_v21(
     test_inst_ids: set[str],
     test_out_hashes: set[str],
     max_scan_rows: int = 12_000,
+    max_struct_expand: int = 32,
 ) -> tuple[list[SpotlightSample], dict[str, list[SpotlightSample]]]:
     """Stream 2026-12-28 SWE-rebench v2.1 verified passing trajectories."""
     from datasets import load_dataset
@@ -473,6 +510,8 @@ def stream_swe_rebench_v21(
             domain_tag="rebench_v21",
             held_grams=held_grams,
             max_per_task=2,
+            repo_id=str(row.get("repo") or ""),
+            max_struct_expand=max_struct_expand,
         )
         # Filter exact Squeez output fingerprint overlap
         clean = [
@@ -492,6 +531,7 @@ def stream_swe_smith_tool(
     test_inst_ids: set[str],
     test_out_hashes: set[str],
     max_scan_rows: int = 8_000,
+    max_struct_expand: int = 32,
 ) -> tuple[list[SpotlightSample], dict[str, list[SpotlightSample]]]:
     """Stream MIT SWE-smith resolved tool trajectories."""
     from datasets import load_dataset
@@ -524,6 +564,8 @@ def stream_swe_smith_tool(
             domain_tag="swesmith",
             held_grams=held_grams,
             max_per_task=2,
+            repo_id=str(row.get("repo") or ""),
+            max_struct_expand=max_struct_expand,
         )
         clean = [
             s for s in mined
@@ -543,6 +585,8 @@ def main() -> None:
     ap.add_argument("--n-rebench", type=int, default=2600, help="Target utility samples from SWE-rebench v2.1")
     ap.add_argument("--n-swesmith", type=int, default=1900, help="Target utility samples from SWE-smith tool")
     ap.add_argument("--n-xwin-utility", type=int, default=260, help="Extra cross-window bundles built from v6 utility samples")
+    ap.add_argument("--max-struct-expand", type=int, default=32, help="Max enclosing function body expansion lines (0=disable struct expansion)")
+    ap.add_argument("--max-gold-lines", type=int, default=0, help="Optional cap on total gold_lines per mined utility sample (e.g. 24 or 32; 0=no extra cap)")
     ap.add_argument("--heldout-fixture", type=Path, default=Path("/content/fovea/data/v3/heldout_31_eval.jsonl"))
     ap.add_argument("--max-scan-rebench", type=int, default=12000)
     ap.add_argument("--max-scan-swesmith", type=int, default=12000)
@@ -565,6 +609,7 @@ def main() -> None:
         test_inst_ids=test_inst_ids,
         test_out_hashes=test_out_hashes,
         max_scan_rows=args.max_scan_rebench,
+        max_struct_expand=args.max_struct_expand,
     )
     print(f"  SWE-rebench v2.1 mined: {len(rb_all)} samples across {len(rb_tasks)} distinct tasks ({time.perf_counter()-t0:.1f}s)", flush=True)
 
@@ -579,15 +624,45 @@ def main() -> None:
             test_inst_ids=test_inst_ids,
             test_out_hashes=test_out_hashes,
             max_scan_rows=args.max_scan_swesmith,
+            max_struct_expand=args.max_struct_expand,
         )
         print(f"  SWE-smith mined: {len(sw_all)} samples across {len(sw_tasks)} distinct tasks ({time.perf_counter()-t1:.1f}s)", flush=True)
 
-    # Strict repo/task-disjoint split: 90% train, 10% val_utility_ood
-    all_task_groups = list(rb_tasks.values()) + list(sw_tasks.values())
-    rng.shuffle(all_task_groups)
-    n_ood_tasks = max(1, int(len(all_task_groups) * 0.10)) if len(all_task_groups) >= 5 else 0
-    util_ood = [s for grp in all_task_groups[:n_ood_tasks] for s in grp]
-    util_train = [s for grp in all_task_groups[n_ood_tasks:] for s in grp]
+    # Optional tight-span cap before splitting
+    merged_tasks: dict[str, list[SpotlightSample]] = {}
+    for tid, grp in list(rb_tasks.items()) + list(sw_tasks.items()):
+        if args.max_gold_lines > 0:
+            grp = [s for s in grp if s.is_negative or (1 <= len(s.gold_lines) <= args.max_gold_lines)]
+        if grp:
+            merged_tasks[tid] = grp
+
+    # Strict owner/repo-level isolation FIRST: zero repository overlap between train and val_utility_repo_ood!
+    by_repo: dict[str, list[tuple[str, list[SpotlightSample]]]] = defaultdict(list)
+    for tid, grp in merged_tasks.items():
+        rk = str((grp[0].meta or {}).get("repo") or _normalize_repo_id(tid))
+        by_repo[rk].append((tid, grp))
+
+    repo_keys = sorted(by_repo.keys())
+    rng.shuffle(repo_keys)
+    n_ood_repos = max(1, int(round(len(repo_keys) * 0.12))) if len(repo_keys) >= 6 else 0
+    repo_ood_keys = set(repo_keys[:n_ood_repos])
+    train_repo_keys = repo_keys[n_ood_repos:]
+
+    util_repo_ood: list[SpotlightSample] = [
+        s for rk in repo_ood_keys for _, grp in by_repo[rk] for s in grp
+    ]
+    rem_tasks: list[tuple[str, list[SpotlightSample]]] = [
+        item for rk in train_repo_keys for item in by_repo[rk]
+    ]
+    rng.shuffle(rem_tasks)
+    n_task_ood = max(1, int(round(len(rem_tasks) * 0.05))) if len(rem_tasks) >= 10 else 0
+    util_task_ood: list[SpotlightSample] = [s for _, grp in rem_tasks[:n_task_ood] for s in grp]
+    util_train: list[SpotlightSample] = [s for _, grp in rem_tasks[n_task_ood:] for s in grp]
+
+    train_repos_actual = {str((s.meta or {}).get("repo", "")) for s in util_train}
+    repo_ood_actual = {str((s.meta or {}).get("repo", "")) for s in util_repo_ood}
+    assert not (train_repos_actual & repo_ood_actual), "RepoOOD isolation violated!"
+    util_ood = util_repo_ood  # Primary Utility_OOD is strictly repo-disjoint!
 
     # Cap utility negatives to <= 12%
     pos_u = [s for s in util_train if not s.is_negative]
@@ -620,17 +695,33 @@ def main() -> None:
     save_jsonl(train_all, args.out_dir / "train.jsonl")
     save_jsonl(val_all, args.out_dir / "val.jsonl")
     save_jsonl(ood_all, args.out_dir / "val_ood.jsonl")
-    save_jsonl(util_ood, args.out_dir / "val_utility_ood.jsonl")
+    save_jsonl(util_repo_ood, args.out_dir / "val_utility_ood.jsonl")
+    save_jsonl(util_repo_ood, args.out_dir / "val_utility_repo_ood.jsonl")
+    save_jsonl(util_task_ood, args.out_dir / "val_utility_task_ood.jsonl")
+
+    manifest = {
+        "n_train_repos": len(train_repos_actual),
+        "n_repo_ood_repos": len(repo_ood_actual),
+        "repo_overlap_count": len(train_repos_actual & repo_ood_actual),
+        "repo_ood_repos": sorted(repo_ood_actual),
+        "task_ood_count": len(util_task_ood),
+    }
+    (args.out_dir / "repo_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     stats = {
         "total_train": len(train_all),
         "total_val": len(val_all),
         "total_val_ood": len(ood_all),
         "utility_train_added": len(util_train),
-        "utility_ood_added": len(util_ood),
+        "utility_repo_ood_added": len(util_repo_ood),
+        "utility_task_ood_added": len(util_task_ood),
+        "train_unique_utility_repos": len(train_repos_actual),
+        "ood_unique_utility_repos": len(repo_ood_actual),
         "utility_pos_count": len(pos_u),
         "utility_neg_count": len(neg_u[:max_neg]),
         "utility_hard_patch_count": sum(1 for s in pos_u if s.difficulty == "hard"),
+        "max_struct_expand": args.max_struct_expand,
+        "max_gold_lines": args.max_gold_lines,
         "domain_counts_train": dict(Counter(s.domain for s in train_all).most_common(25)),
         "elapsed_s": round(time.perf_counter() - t0, 1),
     }

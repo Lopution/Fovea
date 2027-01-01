@@ -1,0 +1,64 @@
+{
+  "squeez_618_ep2_int8": {
+    "auc": 0.9427,
+    "abs_auroc": 0.951,
+    "tok_r10": 0.749,
+    "tok_r20": 0.8623,
+    "tok_r30": 0.9107,
+    "tok_r50": 0.9606,
+    "p50_ms": 60.8,
+    "p95_ms": 211.8,
+    "static_vram_mb": 682.5,
+    "modes": {
+      "FOCUS_MAP": 601,
+      "SAFE_FOLD": 17
+    },
+    "curve": {
+      "p50": {
+        "f1": 0.4204,
+        "full_ret": 0.709,
+        "neg_empty": 0.6667,
+        "comp": 0.8105
+      },
+      "p60": {
+        "f1": 0.4997,
+        "full_ret": 0.5079,
+        "neg_empty": 0.6667,
+        "comp": 0.8978
+      },
+      "p65": {
+        "f1": 0.5019,
+        "full_ret": 0.4303,
+        "neg_empty": 0.6667,
+        "comp": 0.92
+      },
+      "p70": {
+        "f1": 0.4999,
+        "full_ret": 0.3739,
+        "neg_empty": 0.7255,
+        "comp": 0.9339
+      },
+      "p75": {
+        "f1": 0.4807,
+        "full_ret": 0.3192,
+        "neg_empty": 0.8431,
+        "comp": 0.949
+      },
+      "p80": {
+        "f1": 0.4557,
+        "full_ret": 0.2646,
+        "neg_empty": 0.8431,
+        "comp": 0.9613
+      }
+    }
+  },
+  "contextbench_40_ep2_int8": {
+    "oracle_auc": 0.7801,
+    "oracle_r15": 0.5421,
+    "oracle_r20": 0.5987,
+    "oracle_r25": 0.6468,
+    "e2e_file_recall_top8": 0.2771,
+    "e2e_line_recall_20pct": 0.1526,
+    "p50_ms_per_file": 74.4
+  }
+}

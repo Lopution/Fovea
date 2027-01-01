@@ -1,0 +1,40 @@
+{
+  "model_id": "ayanami-kitasan/code-pruner",
+  "hardware": "NVIDIA L4 (24 GB)",
+  "squeez_618": {
+    "n": 618,
+    "line_roc_auc": 0.8924,
+    "abstain_auroc": 0.9373,
+    "p50_ms": 1277.7,
+    "native_default_p50": {
+      "span_f1": 0.4324,
+      "neg_empty_recall": 0.647
+    },
+    "best_swept": {
+      "name": "SWE-Pruner p>=0.50 doc>=0.30",
+      "span_p": 0.5031,
+      "span_r": 0.5821,
+      "span_f1": 0.4455,
+      "neg_empty_recall": 0.863
+    }
+  },
+  "repo_ood": {
+    "n_pos": 278,
+    "all_auc": 0.6845,
+    "all_r15": 0.3255,
+    "all_r25": 0.4584,
+    "clean_l4_auc": 0.7344,
+    "clean_l4_r15": 0.4396,
+    "clean_l4_r25": 0.5671,
+    "p50_ms": 1252.1
+  },
+  "heldout_31": {
+    "n": 31,
+    "n_pos": 29,
+    "auc": 0.8303,
+    "r15": 0.6386,
+    "r25": 0.7232,
+    "abs_auroc": 1.0,
+    "p50_ms": 1256.8
+  }
+}

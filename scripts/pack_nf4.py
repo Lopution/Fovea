@@ -36,10 +36,21 @@ def _quantize_nf4_to_dict(w_fp16: torch.Tensor, prefix: str, out: dict[str, torc
     del p
 
 
-def _detect_massive_down_layers(src_dir: Path, threshold: float = 120.0, *, scan_loop2: bool = False) -> list[int]:
-    """Run one 1024-tok forward pass (and optional Loop-2 pass) to detect massive SwiGLU -> down_proj activations."""
+def _detect_massive_down_layers(
+    src_dir: Path,
+    threshold: float = 120.0,
+    *,
+    scan_loop2: bool = False,
+    bidir_from_layer: int = 0,
+) -> list[int]:
+    """Run one 1024-tok forward pass (respecting bidir_from_layer) to detect massive SwiGLU -> down_proj activations."""
+    from fovea.runtime import configure_bidirectional_layers
+
     tok = AutoTokenizer.from_pretrained(src_dir)
     m = LlamaModel.from_pretrained(src_dir, dtype=torch.bfloat16, attn_implementation="sdpa").cuda().eval()
+    if bidir_from_layer > 0:
+        configure_bidirectional_layers(m, bidir_from_layer)
+        print(f"  scanning down_proj with bidir_from_layer={bidir_from_layer}", flush=True)
     peaks: dict[int, float] = {}
     hooks = []
 
@@ -81,8 +92,19 @@ def main() -> None:
     cfg = json.loads((args.src_dir / "config.json").read_text(encoding="utf-8"))
     num_layers = int(cfg["num_hidden_layers"])
 
+    bidir_from_layer = 0
+    from fovea.runtime import discover_exit_dirs
+
+    exit_dirs = discover_exit_dirs(args.src_dir)
+    if exit_dirs:
+        deep_cfg_p = exit_dirs[-1][2] / "spotlight_config.json"
+        if deep_cfg_p.is_file():
+            bidir_from_layer = int(json.loads(deep_cfg_p.read_text(encoding="utf-8")).get("bidir_from_layer", 0) or 0)
+
     print("1/3 Scanning down_proj massive-activation layers...", flush=True)
-    fp16_down_layers = _detect_massive_down_layers(args.src_dir, scan_loop2=args.scan_loop2)
+    fp16_down_layers = _detect_massive_down_layers(
+        args.src_dir, scan_loop2=args.scan_loop2, bidir_from_layer=bidir_from_layer,
+    )
 
     # Support either single `model.safetensors` or sharded `model.safetensors.index.json`
     idx_file = args.src_dir / "model.safetensors.index.json"
@@ -101,7 +123,7 @@ def main() -> None:
 
     packed: dict[str, torch.Tensor] = {}
 
-    print("2/3 Packing embed_tokens -> per-row INT8 + 22L all-fused NF4 (dq=1)...")
+    print(f"2/3 Packing embed_tokens -> per-row INT8 + {num_layers}L all-fused NF4 (dq=1)...")
     emb_f32 = get_t("embed_tokens.weight").float()
     scale = (emb_f32.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-8)
     packed["embed.weight_int8"] = torch.round(emb_f32 / scale).clamp(-127, 127).to(torch.int8).contiguous()
@@ -149,12 +171,12 @@ def main() -> None:
         src_f = args.src_dir / fname
         if src_f.exists():
             shutil.copy2(src_f, args.dst_dir / fname)
-    for sub in ("heads_l16", "heads_l22"):
-        if (args.src_dir / sub).is_dir():
-            dst_sub = args.dst_dir / sub
-            if dst_sub.exists():
-                shutil.rmtree(dst_sub)
-            shutil.copytree(args.src_dir / sub, dst_sub)
+    head_subdirs = sorted({p.name for p in args.src_dir.iterdir() if p.is_dir() and p.name.startswith("heads_l")})
+    for sub in head_subdirs:
+        dst_sub = args.dst_dir / sub
+        if dst_sub.exists():
+            shutil.rmtree(dst_sub)
+        shutil.copytree(args.src_dir / sub, dst_sub)
 
     rope_theta = float(
         (cfg.get("rope_parameters") or {}).get("rope_theta", cfg.get("rope_theta", 120000000.0))
@@ -167,7 +189,10 @@ def main() -> None:
         "embed_quant": "per_row_int8",
         "unfused_qkv_layers": [],
         "fp16_down_layers": fp16_down_layers,
+        "bidir_from_layer": bidir_from_layer,
         "num_layers": num_layers,
+        "fast_exit_layer": int(exit_dirs[0][0]) if exit_dirs else 16,
+        "deep_exit_layer": int(exit_dirs[-1][0]) if exit_dirs else num_layers,
         "num_loops": 1,
         "skip_loop_final_norm": False,
         "hidden_size": int(cfg["hidden_size"]),

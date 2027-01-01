@@ -1,0 +1,256 @@
+{
+  "model_id": "fovea-lite-1b-soup-v21ep2-v22s1000-h21-bnb-int8",
+  "gpu": "NVIDIA GeForce RTX 2080 Ti",
+  "static_vram_mb": 662.6,
+  "calibration": {
+    "bundle_dir": "/root/.gemini/antigravity/brain/853dee7e-ed7b-4cfd-ab42-e6591448c4b3/scratch/soup_work/soup_cross_h21_int8",
+    "val_calib_docs": 632,
+    "val_calib_windows": 1153,
+    "exists_temp": 1.14,
+    "exists_bias": -0.64,
+    "expectile_tau": 0.82,
+    "at_keep_frac_25": {
+      "safe_fold_rate_on_loc_pos": 0.297,
+      "safe_fold_cond_recall": 0.994,
+      "unclosed_or_conflict_safe_fold_leak": 0.0,
+      "no_match_recall_on_neg": 0.2403,
+      "no_match_false_positives": 0
+    }
+  },
+  "peak_vram_mb": 1174.8,
+  "squeez_618": {
+    "n": 618,
+    "auc": 0.9482,
+    "abs_auroc": 0.9632,
+    "tok_r10": 0.7637,
+    "tok_r20": 0.8705,
+    "tok_r30": 0.9207,
+    "tok_r50": 0.963,
+    "span_f1_0": 0.446,
+    "full_ret_0": 0.6966,
+    "neg_empty_0": 0.7843,
+    "comp_0": 0.8224,
+    "p50_ms": 243.3,
+    "p95_ms": 871.1,
+    "modes": {
+      "FOCUS_MAP": 589,
+      "SAFE_FOLD": 29
+    },
+    "curve": {
+      "p50": {
+        "f1": 0.446,
+        "full_ret": 0.6966,
+        "neg_empty": 0.7843,
+        "comp": 0.8224
+      },
+      "p60": {
+        "f1": 0.519,
+        "full_ret": 0.5203,
+        "neg_empty": 0.7843,
+        "comp": 0.9006
+      },
+      "p65": {
+        "f1": 0.5287,
+        "full_ret": 0.455,
+        "neg_empty": 0.8235,
+        "comp": 0.9205
+      },
+      "p70": {
+        "f1": 0.5169,
+        "full_ret": 0.3898,
+        "neg_empty": 0.8627,
+        "comp": 0.9366
+      },
+      "p75": {
+        "f1": 0.4963,
+        "full_ret": 0.3245,
+        "neg_empty": 0.8824,
+        "comp": 0.953
+      }
+    },
+    "by_tool": {
+      "build_output": {
+        "n": 8,
+        "auc": 0.9439,
+        "tok_r20": 0.7477,
+        "f1": 0.4627
+      },
+      "cargo_build": {
+        "n": 9,
+        "auc": 0.9476,
+        "tok_r20": 0.8557,
+        "f1": 0.5497
+      },
+      "curl": {
+        "n": 28,
+        "auc": 0.9576,
+        "tok_r20": 0.846,
+        "f1": 0.5915
+      },
+      "docker_build": {
+        "n": 12,
+        "auc": 0.9755,
+        "tok_r20": 0.925,
+        "f1": 0.6289
+      },
+      "docker_logs": {
+        "n": 18,
+        "auc": 0.9373,
+        "tok_r20": 0.8672,
+        "f1": 0.6451
+      },
+      "eslint": {
+        "n": 5,
+        "auc": 0.9976,
+        "tok_r20": 1.0,
+        "f1": 0.453
+      },
+      "git_blame": {
+        "n": 10,
+        "auc": 0.947,
+        "tok_r20": 0.8823,
+        "f1": 0.4231
+      },
+      "git_diff": {
+        "n": 4,
+        "auc": 0.5988,
+        "tok_r20": 0.1082,
+        "f1": 0.1667
+      },
+      "git_log": {
+        "n": 47,
+        "auc": 0.9418,
+        "tok_r20": 0.879,
+        "f1": 0.3332
+      },
+      "go_build": {
+        "n": 9,
+        "auc": 0.9293,
+        "tok_r20": 0.8022,
+        "f1": 0.3365
+      },
+      "grep": {
+        "n": 74,
+        "auc": 0.9545,
+        "tok_r20": 0.8241,
+        "f1": 0.3502
+      },
+      "kubectl": {
+        "n": 11,
+        "auc": 0.9702,
+        "tok_r20": 0.9939,
+        "f1": 0.3848
+      },
+      "lint_output": {
+        "n": 1,
+        "auc": 0.875,
+        "tok_r20": 0.0,
+        "f1": 0.8571
+      },
+      "ls": {
+        "n": 22,
+        "auc": 0.8697,
+        "tok_r20": 0.7351,
+        "f1": 0.2828
+      },
+      "make_cmake": {
+        "n": 11,
+        "auc": 0.9351,
+        "tok_r20": 0.818,
+        "f1": 0.617
+      },
+      "mvn_gradle": {
+        "n": 8,
+        "auc": 0.9626,
+        "tok_r20": 0.8229,
+        "f1": 0.7138
+      },
+      "mypy_pyright": {
+        "n": 8,
+        "auc": 0.9537,
+        "tok_r20": 0.9501,
+        "f1": 0.418
+      },
+      "npm_build": {
+        "n": 22,
+        "auc": 0.9598,
+        "tok_r20": 0.8604,
+        "f1": 0.5716
+      },
+      "npm_install": {
+        "n": 19,
+        "auc": 0.9394,
+        "tok_r20": 0.869,
+        "f1": 0.6814
+      },
+      "pip_install": {
+        "n": 28,
+        "auc": 0.9695,
+        "tok_r20": 0.8901,
+        "f1": 0.547
+      },
+      "read_file": {
+        "n": 211,
+        "auc": 0.9451,
+        "tok_r20": 0.8927,
+        "f1": 0.4373
+      },
+      "terraform": {
+        "n": 7,
+        "auc": 0.9851,
+        "tok_r20": 1.0,
+        "f1": 0.4293
+      },
+      "test_output": {
+        "n": 4,
+        "auc": 0.9956,
+        "tok_r20": 0.8125,
+        "f1": 0.5931
+      },
+      "tsc": {
+        "n": 21,
+        "auc": 0.9968,
+        "tok_r20": 1.0,
+        "f1": 0.3637
+      },
+      "type_check": {
+        "n": 21,
+        "auc": 0.9977,
+        "tok_r20": 1.0,
+        "f1": 0.2946
+      }
+    }
+  },
+  "ruler_16k": {
+    "NIAH_MK3": {
+      "exact": 1.0,
+      "recall": 1.0,
+      "mean_ms": 1057.8
+    },
+    "NIAH_MV": {
+      "exact": 1.0,
+      "recall": 1.0,
+      "mean_ms": 999.6
+    },
+    "VT_4hop": {
+      "exact": 0.1667,
+      "recall": 0.375,
+      "mean_ms": 842.0
+    }
+  },
+  "contextbench_verified_40": {
+    "n_inst": 40,
+    "n_gold_files": 72,
+    "oracle_line_auc": 0.7825,
+    "oracle_r15": 0.5577,
+    "oracle_r20": 0.6053,
+    "oracle_r25": 0.6467,
+    "p50_ms_per_file": 306.9
+  },
+  "lb120_compile": {
+    "n": 120,
+    "auto_folded": 18,
+    "elapsed_s": 450.1,
+    "out_jsonl": "/root/fovea/results/v22_final/lb120_soup_cross_h21_int8_w8192.jsonl"
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "model_id": "ayanami-kitasan/code-pruner",
+  "task_ood": {
+    "n": 108,
+    "auc": 0.7076,
+    "r15": 0.3319,
+    "r25": 0.464,
+    "abs_auroc": 0.8131,
+    "p50_ms": 345.9
+  },
+  "ruler_16k": {
+    "families": {
+      "NIAH_MK3": {
+        "4k_exact": 0.6667,
+        "4k_recall": 0.6667,
+        "mean_ms": 2418.6
+      },
+      "NIAH_MV": {
+        "4k_exact": 1.0,
+        "4k_recall": 1.0,
+        "mean_ms": 2397.0
+      },
+      "VT_4hop": {
+        "4k_exact": 0.0,
+        "4k_recall": 0.1667,
+        "mean_ms": 2375.3
+      }
+    }
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "ep2_export_calib": {
+    "bundle_dir": "/tmp/v21_ep2_eval/hf_bf16_export",
+    "val_calib_docs": 599,
+    "val_calib_windows": 1118,
+    "exists_temp": 1.22,
+    "exists_bias": -1.0,
+    "expectile_tau": 0.82,
+    "at_keep_frac_25": {
+      "safe_fold_rate_on_loc_pos": 0.2946,
+      "safe_fold_cond_recall": 0.9935,
+      "unclosed_or_conflict_safe_fold_leak": 0.0,
+      "no_match_recall_on_neg": 0.281,
+      "no_match_false_positives": 0
+    }
+  },
+  "squeez_618": {
+    "auc": 0.9427,
+    "abs_auroc": 0.951,
+    "tok_r20": 0.8623,
+    "span_f1_0": 0.4204,
+    "span_f1_p65": 0.5019,
+    "full_ret_0": 0.709,
+    "neg_empty_0": 0.6667,
+    "p50_ms": 62.3
+  },
+  "contextbench_40": {
+    "oracle_auc": 0.7801,
+    "oracle_r20": 0.5987
+  },
+  "ruler_16k": {
+    "NIAH_MK3": {
+      "exact": 1.0,
+      "recall": 1.0
+    },
+    "NIAH_MV": {
+      "exact": 1.0,
+      "recall": 1.0
+    },
+    "VT_4hop": {
+      "exact": 0.6667,
+      "recall": 0.9167
+    }
+  }
+}

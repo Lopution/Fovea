@@ -507,7 +507,7 @@ def test_p0_boundary_invariants_rerank_budget_risk_and_megaline() -> None:
                 [10.0 if "GOLD" in s else 1.0 if "TOP" in s else -1.0 for s in lines],
                 dtype=np.float32,
             )
-            return scores, 0.01, 0.95, 0.0, 30 * len(lines), [0.15, 0.1, 0.05, 0.01]
+            return scores, 0.01, 0.95, 0.0, 30 * len(lines), [0.15, 0.1, 0.05, 0.01], 2.5
 
     # Single-window doc (100 lines * 30 = 3000 <= 8192) -> only L16 ran, must honestly report L16 & rerank_applied=False
     eng_small = _FixedScores()
@@ -569,4 +569,546 @@ def test_p0_boundary_invariants_rerank_budget_risk_and_megaline() -> None:
     assert full_map is not None and len(full_chunks) == 50
     assert sum(len(c) for c in full_chunks) == len(mega)
     assert "KEY" in "".join(full_chunks)
+    assert unscanned_long_line_spans([mega], max_line_chars=1200, max_chunks_per_line=16) != {}
     assert unscanned_long_line_spans([mega], max_line_chars=1200, max_chunks_per_line=0) == {}
+
+
+def test_v06_graded_utility_loss_strict_risk_and_delta_u_override() -> None:
+    """Verify v0.6 Exp B1 (3-tier graded utility loss) and Exp D (direct Delta-U escalate override)."""
+    from fovea.heads import SpotlightLoss, SpotlightOutput
+
+    loss_fn = SpotlightLoss(pos_weight_cap=2.5, pos_weight_mult=1.0, smooth_weight=0.05)
+    gold = torch.tensor([0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+    # Line 1 = L4 core (1.0), Line 2 = L3 dep (0.70), Line 3 = structural (0.35)
+    grades = torch.tensor([0.0, 1.0, 0.70, 0.35, 0.0, 0.0, 0.0, 0.0])
+
+    # Good ordering (core > dep > struct > neg) must have lower loss than inverted (struct > core)
+    lg_good = torch.tensor([-2.0, 3.0, 1.8, 0.2, -2.0, -2.0, -2.0, -2.0], requires_grad=True)
+    lg_inv = torch.tensor([-2.0, 0.2, 1.8, 3.0, -2.0, -2.0, -2.0, -2.0], requires_grad=True)
+    o_good = SpotlightOutput(line_logits=lg_good, abstain_logit=torch.tensor(-3.0), risk_logits=torch.tensor([1.0, -1.0]), budget_risk_logits=torch.zeros(4))
+    o_inv = SpotlightOutput(line_logits=lg_inv, abstain_logit=torch.tensor(-3.0), risk_logits=torch.tensor([1.0, -1.0]), budget_risk_logits=torch.zeros(4))
+    l_good, _ = loss_fn(o_good, gold, False, train_risk=True, line_tok_lens=[10]*8, line_grades=grades, escalate_target_override=0.0)
+    l_inv, _ = loss_fn(o_inv, gold, False, train_risk=True, line_tok_lens=[10]*8, line_grades=grades, escalate_target_override=0.0)
+    assert float(l_inv.item()) > float(l_good.item()) + 0.5
+    l_inv.backward()
+    assert lg_inv.grad is not None and torch.isfinite(lg_inv.grad).all()
+    # Core line (idx 1) pushed UP (negative grad); over-scored structural line (idx 3) pushed DOWN (positive grad)
+    assert float(lg_inv.grad[1].item()) < 0.0
+    assert float(lg_inv.grad[3].item()) > 0.0
+
+    # Verify escalate_target_override=1.0 pushes risk_logits[1] upward
+    rk = torch.tensor([1.0, -2.0], requires_grad=True)
+    o_esc = SpotlightOutput(line_logits=lg_good.detach(), abstain_logit=torch.tensor(-3.0), risk_logits=rk, budget_risk_logits=torch.zeros(4))
+    l_esc, _ = loss_fn(o_esc, gold, False, train_risk=True, line_tok_lens=[10]*8, escalate_target_override=1.0)
+    l_esc.backward()
+    assert float(rk.grad[1].item()) < 0.0
+
+
+def test_v06_doc_threshold_head_rerank_guard_and_short_docs() -> None:
+    """Verify v0.6 Exp T1 (tau_doc decoupled Soft-F1 head), rerank header+collapse guard, and 3-11L short docs."""
+    from data_factory.build_dataset_v4_hf import _passes_clean_check
+    from data_factory.schema import SpotlightSample
+    from fovea.heads import HeadConfig, SpotlightHeads, SpotlightLoss
+    from fovea.nf4_engine import _FoveaBaseEngine
+
+    # 1. tau_doc head forward + decoupled gradient isolation (f1_line_weight=0 -> zero grad into line_head!)
+    torch.manual_seed(0)
+    cfg = HeadConfig(hidden_size=32, attn_dim=0, d_model=16, num_heads=2, num_layers=1, dropout=0.0, use_doc_threshold=True)
+    heads = SpotlightHeads(cfg).train()
+    h_line = torch.randn(12, 32)
+    h_dec = torch.randn(32)
+    out = heads(h_line, h_dec)
+    assert out.doc_threshold is not None and out.doc_threshold.ndim == 0
+    # Step-0 init prior: delta_below_peak ≈ 2.0
+    delta0 = float((out.line_logits.max() - out.doc_threshold).item())
+    assert 1.8 <= delta0 <= 2.2, f"unexpected initial delta_below_peak={delta0}"
+
+    gold = torch.zeros(12)
+    gold[[2, 3, 4]] = 1.0
+    loss_tau_only = SpotlightLoss(
+        bce_weight=0.0, rank_weight=0.0, smooth_weight=0.0, abstain_weight=0.0,
+        risk_weight=0.0, budget_risk_weight=0.0, tau_weight=1.0, f1_line_weight=0.0,
+    )
+    lt, info = loss_tau_only(out, gold, False, train_risk=False, return_info=True)
+    lt.backward()
+    assert "tau" in info and 0.0 <= info["tau"] <= 1.0
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in heads.tau_head.parameters())
+    assert all(p.grad is None or p.grad.abs().sum().item() == 0 for p in heads.line_head.parameters())
+
+    # 2. Global rerank header preservation + confidence-collapse fallback guard
+    class _CollapsingRerank(_FoveaBaseEngine):
+        def __init__(self) -> None:
+            self.device = "cpu"
+            self.exit_layer = "L22"
+            self._resident_on_gpu = True
+            self.heads_by_exit = {"L16": True, "L22": True}
+            self.policy_by_exit = {}
+            self.policy = {}
+            self.packed_seen: list[str] = []
+
+        def _score_single_pass(self, query, lines, *, source="", max_tokens=8192, exit_layer=None, full_line_scan=False):
+            if exit_layer == "L16":
+                sc = np.array([5.0 if "TARGET" in s else -2.0 for s in lines], dtype=np.float32)
+                return sc, 0.02, 0.9, 0.0, 40 * len(lines), [0.1, 0.05, 0.02, 0.01], 3.0
+            self.packed_seen = list(lines)
+            # Simulate severe context-loss collapse (-1.0 vs coarse +5.0 -> >2.5 drop -> must fall back to L16!)
+            sc = np.full(len(lines), -1.0, dtype=np.float32)
+            return sc, 0.02, 0.5, 0.0, 40 * len(lines), [0.5, 0.4, 0.3, 0.2], -2.0
+
+    doc = [f"filler line {i}" for i in range(400)]
+    doc[195] = "NEEDLES (keep these lines):"
+    doc[200] = "TARGET important line"
+    eng = _CollapsingRerank()
+    res = eng.score_document("find target", doc, max_tokens=8192, exit_layer="L22", global_rerank=True)
+    assert any("NEEDLES (keep these lines):" in s for s in eng.packed_seen), "Header line was NOT preserved in rerank pack!"
+    assert res.rerank_applied is False and res.exit_layer == "L16", "Collapse guard did not fall back honestly to L16!"
+    assert float(res.line_logits[200]) == 5.0 and res.doc_threshold == 3.0
+
+    # 3. Short 4-line grep sample passes `_passes_clean_check` + canonical `_normalize_repo_id`
+    from data_factory.build_dataset_v6_utility import _normalize_repo_id
+
+    assert _normalize_repo_id("pydantic__pydantic.acb0f10f.func_pm_ctrl_invert_if__djx6ips7") == "pydantic__pydantic"
+    assert _normalize_repo_id("t1", "ibragim-badertdinov/roedoejet__g2p") == "roedoejet__g2p"
+    assert _normalize_repo_id("astropy__astropy-14182") == "astropy__astropy"
+    assert _normalize_repo_id("t2", "django/django") == "django__django"
+
+    short_grep = SpotlightSample(
+        sample_id="sq_grep_short",
+        domain="squeez_grep",
+        query="Find the definition of foo_bar",
+        source="grep foo_bar",
+        lines=["a.py:1: foo_bar()", "b.py:9: def foo_bar(x):", "c.py:3: # foo_bar", "d.py:4: pass"],
+        gold_lines=[1],
+        is_negative=False,
+    )
+    assert _passes_clean_check(short_grep, set()) is True
+
+
+def test_v06_track1_bidir_and_track2_struct_listwise_distant_neg() -> None:
+    """Verify Track 1 (bidirectional unmasking changes early-line states from late tokens) & Track 2 (struct feats + ListNet + distant-neg focus)."""
+    from transformers import LlamaConfig, LlamaModel
+    from fovea.heads import HeadConfig, SpotlightHeads, SpotlightLoss, SpotlightOutput
+    from fovea.prompt import extract_line_struct_features
+    from fovea.runtime import configure_bidirectional_layers
+
+    # 1. Deterministic 0-ms line structural features
+    sample_lines = [
+        "10: def compute_tax(x):",
+        "11:     if x < 0:",
+        "12:         return 0",
+        "13: ",
+        "14: class Invoice:",
+    ]
+    sf = extract_line_struct_features(sample_lines)
+    assert len(sf) == 5 and len(sf[0]) == 6
+    assert sf[0][2] == 1.0 and sf[4][2] == 1.0  # headers detected (`def`, `class`)
+    assert sf[3][1] == 1.0  # blank numbered line detected
+    assert sf[2][0] > sf[1][0] > sf[0][0]  # indentation increases monotonically (8 > 4 > 0 spaces)
+
+    # 2. Bidirectional top-K unmasking genuinely lets early token 0 see late token 15 (whereas causal cannot!)
+    torch.manual_seed(7)
+    cfg = LlamaConfig(
+        vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=4,
+        num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=64,
+    )
+    cfg._attn_implementation = "sdpa"
+    m = LlamaModel(cfg).eval()
+    ids_a = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]])
+    ids_b = ids_a.clone()
+    ids_b[0, -1] = 42  # mutate ONLY the last token!
+    with torch.no_grad():
+        configure_bidirectional_layers(m, 0)  # all causal -> token 0 MUST be identical!
+        ha_c = m(input_ids=ids_a, use_cache=False).last_hidden_state[0, 0]
+        hb_c = m(input_ids=ids_b, use_cache=False).last_hidden_state[0, 0]
+        assert float((ha_c - hb_c).abs().max().item()) < 1e-6
+
+        configure_bidirectional_layers(m, 3)  # layers 3..4 bidirectional -> token 0 MUST reflect mutated last token!
+        ha_bi = m(input_ids=ids_a, use_cache=False).last_hidden_state[0, 0]
+        hb_bi = m(input_ids=ids_b, use_cache=False).last_hidden_state[0, 0]
+        assert float((ha_bi - hb_bi).abs().max().item()) > 1e-3
+
+    # 3. Distant hard-negative focus (dist >= 5) + ListNet KL pushes distant FP down harder than adjacent FP
+    loss_fn = SpotlightLoss(
+        bce_weight=0.0, rank_weight=1.0, smooth_weight=0.0, abstain_weight=0.0,
+        risk_weight=0.0, budget_risk_weight=0.0, tau_weight=0.0, f1_line_weight=0.0,
+        listwise_weight=0.30, distant_neg_weight=1.0,
+    )
+    gold = torch.zeros(20)
+    gold[2] = 1.0
+    # Equal false-positive logit (+2.0) at adjacent idx=3 (dist=1) vs distant idx=15 (dist=13 >= 5)
+    lg = torch.full((20,), -3.0)
+    lg[2] = 1.0
+    lg[3] = 2.0
+    lg[15] = 2.0
+    lg = lg.requires_grad_(True)
+    out = SpotlightOutput(line_logits=lg, abstain_logit=torch.tensor(-3.0), risk_logits=torch.zeros(2))
+    loss, _ = loss_fn(out, gold, False, train_risk=False, return_info=False)
+    loss.backward()
+    assert lg.grad is not None and torch.isfinite(lg.grad).all()
+    assert float(lg.grad[15].item()) > float(lg.grad[3].item()) > 0.0, "Distant FP must receive stronger downward push!"
+
+
+def test_posthoc_doc_threshold_calibrator() -> None:
+    """Post-hoc Soft-F_beta calibrator adapts to cross-doc logit scale drift and obeys safety floor."""
+    from fovea.runtime import extract_doc_threshold_features, predict_doc_threshold
+    from scripts.calibrate_doc_threshold import fit_doc_threshold_calibrator
+
+    rng = np.random.RandomState(7)
+    logits_list: list[np.ndarray] = []
+    gold_sets: list[set[int]] = []
+    ab_probs: list[float] = []
+    # Half short low-scale docs (gold ~0.0, neg ~-2.5), half long high-scale docs (gold ~+5.0, hard-neg ~+2.5, bg ~-2.0)
+    for i in range(40):
+        if i % 2 == 0:
+            lg = rng.normal(-2.5, 0.3, size=10)
+            lg[3:5] = rng.normal(0.2, 0.2, size=2)
+            logits_list.append(lg)
+            gold_sets.append({3, 4})
+        else:
+            lg = rng.normal(-2.0, 0.4, size=120)
+            lg[10:25] = rng.normal(2.2, 0.2, size=15)  # hard distant distractors
+            lg[80:90] = rng.normal(5.2, 0.2, size=10)  # true gold
+            logits_list.append(lg)
+            gold_sets.append(set(range(80, 90)))
+        ab_probs.append(0.02)
+
+    assert extract_doc_threshold_features(logits_list[0], 0.02).shape == (14,)
+    cal = fit_doc_threshold_calibrator(logits_list, gold_sets, ab_probs, beta_f=1.0, epochs=80)
+    assert cal["type"] == "soft_fbeta_mlp_v1"
+
+    # Must set a lower tau for low-scale short docs and a higher tau for high-scale long docs!
+    tau_short = predict_doc_threshold(cal, logits_list[0], 0.02)
+    tau_long = predict_doc_threshold(cal, logits_list[1], 0.02)
+    assert tau_short < 0.2 and tau_long > 2.4, f"Expected adaptive thresholds, got short={tau_short:.2f}, long={tau_long:.2f}"
+
+    # Safety floor: very negative doc must NOT drag tau below floor (-1.5)
+    tau_low = predict_doc_threshold(cal, np.array([-4.0, -5.0, -6.0]), 0.45)
+    assert tau_low >= -1.5 - 1e-6
+
+
+def test_v8_frontier_builders() -> None:
+    """Data Upgrades 1A (distant>=20), 1B (Hop-1 NEG / Hop-2 POS), and 4 (non-Python CI) invariants."""
+    import random
+    from data_factory.build_dataset_v8_frontier import (
+        build_hard_distant_distractors,
+        build_longtail_engineering_samples,
+        build_multihop_frontier_chains,
+    )
+    from data_factory.schema import SpotlightSample
+
+    rng = random.Random(123)
+    # Build tiny synthetic train pool meeting clean checks (>=20 code samples)
+    pool: list[SpotlightSample] = []
+    for k in range(24):
+        code_lines = [f"def helper_{k}_{i}(arg_{i}): return arg_{i} + {i}" for i in range(40)]
+        pool.append(
+            SpotlightSample(
+                sample_id=f"u_{k}",
+                domain="squeez_read_file" if k % 2 == 0 else "commit_code_loc",
+                difficulty="hard",
+                source=f"src/mod_{k}.rs" if k % 2 else f"src/mod_{k}.py",
+                query=f"Locate the exact validation logic for helper_{k}_15 in module {k}",
+                lines=code_lines,
+                gold_lines=[15, 16, 17],
+                is_negative=False,
+                meta={"lang": "rust" if k % 2 else "python", "level4_lines": [16], "level3_lines": [15, 17]},
+            )
+        )
+    # Multi-section Hotpot-like samples for Hop-1 -> Hop-2 frontier chain
+    for k in range(10):
+        doc = [f"Section sentence {k}_{i}: factual background content number {i}." for i in range(60)]
+        pool.append(
+            SpotlightSample(
+                sample_id=f"mh_{k}",
+                domain="hotpot_multihop",
+                difficulty="hard",
+                source="wiki",
+                query=f"Which organization founded the successor to entity {k}?",
+                lines=doc,
+                gold_lines=[5, 6, 42, 43],
+                is_negative=False,
+                meta={},
+            )
+        )
+
+    # 1A: Hard distant distractors must guarantee trap_min_dist >= 20 and preserve shifted level4_lines
+    hd = build_hard_distant_distractors(rng, pool, n_samples=10, held_grams=set())
+    assert len(hd) >= 6
+    for s in hd:
+        assert s.domain.startswith("hard_distant_")
+        assert (s.meta or {}).get("trap_min_dist", 0) >= 20
+        l4 = (s.meta or {}).get("level4_lines") or []
+        assert l4 and set(l4).issubset(set(s.gold_lines))
+        assert any("DEPRECATED" in ln or "LEGACY" in ln or "NOTE (" in ln for ln in s.lines)
+
+    # 1B: Multi-hop frontier chains use build_hop_query, exclude seen Hop-1 anchor from gold, include negatives
+    mh = build_multihop_frontier_chains(rng, pool, n_samples=10, held_grams=set())
+    assert len(mh) >= 6
+    assert any(s.is_negative for s in mh) and any(not s.is_negative for s in mh)
+    for s in mh:
+        assert "Already retrieved" in s.query or "next" in s.query.lower() or "hop" in s.query.lower()
+        if not s.is_negative:
+            # Original sample had 4 gold lines across 2 clusters -> Hop-2 keeps strictly one cluster (2 lines)!
+            assert len(s.gold_lines) == 2
+
+    # 4: Non-Python long-tail engineering CI outputs exclude Python-only code and include negatives
+    lt = build_longtail_engineering_samples(rng, pool, n_samples=8, held_grams=set())
+    assert len(lt) >= 5
+    assert all(s.domain == "longtail_eng_ci" for s in lt)
+    assert any("=== CI STAGE 1:" in ln for ln in lt[0].lines)
+
+
+def test_l8_hybrid_retriever_head_and_index() -> None:
+    """Track 4: Frozen-backbone L8 Hybrid Dense + Neural-IDF side-head (<2 MB FP16) & exact index search."""
+    import tempfile
+    from fovea.retriever import (
+        HybridL8RetrieverHead,
+        HybridRepoIndex,
+        RetrieverConfig,
+        load_retriever_checkpoint,
+        save_retriever_checkpoint,
+    )
+
+    # 1. Verify production 2560-d param budget is strictly <2.0 MB in FP16
+    prod_head = HybridL8RetrieverHead(RetrieverConfig(hidden_size=2560, embed_dim=256, layer_idx=8))
+    fp16_mb = sum(p.numel() for p in prod_head.parameters()) * 2 / 1e6
+    assert fp16_mb < 2.0, f"Expected <2.0 MB FP16 side-head, got {fp16_mb:.2f} MB"
+
+    # 2. Verify differentiable forward/backward, checkpoint roundtrip, and HybridRepoIndex ranking
+    torch.manual_seed(0)
+    head = HybridL8RetrieverHead(RetrieverConfig(hidden_size=32, embed_dim=16, layer_idx=2))
+    hq = torch.randn(2, 6, 32)
+    hd = torch.randn(3, 10, 32)
+    q_ids = torch.tensor([[10, 42, 42, 7, 0, 0], [11, 99, 5, 6, 0, 0]])
+    q_m = torch.tensor([[1, 1, 1, 1, 0, 0], [1, 1, 1, 1, 0, 0]])
+    d_ids = torch.tensor([
+        [1, 2, 42, 7, 8, 9, 10, 12, 0, 0],
+        [3, 4, 99, 5, 6, 13, 14, 15, 16, 17],
+        [20, 21, 22, 23, 24, 25, 26, 27, 28, 29],
+    ])
+    d_m = torch.tensor([[1, 1, 1, 1, 1, 1, 1, 1, 0, 0], [1] * 10, [1] * 10])
+
+    qd, qs = head.encode(hq, q_m, is_query=True)
+    dd, ds = head.encode(hd, d_m, is_query=False)
+    logits = head.compute_hybrid_logits(qd, dd, q_ids, qs, d_ids, ds)
+    assert logits.shape == (2, 3) and torch.isfinite(logits).all()
+    loss = torch.nn.functional.cross_entropy(logits, torch.tensor([0, 1]))
+    loss.backward()
+    assert head.shared_proj.weight.grad is not None and torch.isfinite(head.shared_proj.weight.grad).all()
+
+    with tempfile.TemporaryDirectory() as td:
+        save_retriever_checkpoint(head, td, extra_meta={"test": True})
+        loaded = load_retriever_checkpoint(td, device="cpu")
+        qd2, qs2 = loaded.encode(hq, q_m, is_query=True)
+        assert float((qd - qd2).abs().max().item()) < 1e-6
+
+    # Build HybridRepoIndex and verify exact lexical symbol boost wins when dense vectors tie!
+    idx = HybridRepoIndex(sparse_alpha=0.50)
+    tie_dense = np.ones((2, 16), dtype=np.float32)
+    idx.add_batch(["wrong.py", "exact_symbol.py"], tie_dense, [{1: 1.0}, {42: 2.0, 7: 1.5}])
+    hits = idx.search(np.ones(16, dtype=np.float32), {42: 2.0, 7: 1.0}, top_k=2)
+    assert hits[0][0] == "exact_symbol.py" and hits[1][1] < hits[0][1]
+
+    # Regression for 0.0 * -inf = NaN bug in right-padded forward_frozen_l8
+    from transformers import LlamaConfig, LlamaModel
+    from scripts.train_l8_retriever import forward_frozen_l8
+
+    lcfg = LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2)
+    lcfg._attn_implementation = "sdpa"
+    lbb = LlamaModel(lcfg).eval()
+    h_l8 = forward_frozen_l8(lbb, torch.tensor([[1, 2, 3, 4, 0, 0], [5, 6, 0, 0, 0, 0]]), torch.tensor([[1, 1, 1, 1, 0, 0], [1, 1, 0, 0, 0, 0]]), layer_idx=4)
+    assert h_l8.shape == (2, 6, 32) and torch.isfinite(h_l8).all()
+
+
+def test_pluggable_line_scorer_backends_and_server_decoupling() -> None:
+    """Verify server & shaper decouple cleanly from Fovea via LineScorer (BM25 + custom plugin + fail-loud)."""
+    import asyncio
+    from fovea.backends import BM25LineScorer, LineScorer, list_backends, load_scorer_backend, register_backend
+    from fovea.omp_shaper import shape_window_calibrated
+    from fovea.server import health, state
+
+    assert "fovea" in list_backends() and "bm25" in list_backends() and "swe-pruner" in list_backends()
+    bm25 = load_scorer_backend("bm25")
+    assert isinstance(bm25, LineScorer)
+    assert bm25.backend_name == "bm25" and bm25.available_exits == ["BM25"]
+    assert bm25.ensure_resident_on_gpu() == 0.0 and bm25.offload_resident_to_cpu() == 0.0
+
+    # Positive match ranks the target line strictly above unrelated lines and feeds the shaper cleanly
+    lines = [f"telemetry_line_{i:03d}: status=OK counter={i}" for i in range(60)]
+    lines[37] = "AuthenticationError: Token refresh window expired after 15m"
+    res = bm25.score_document("find AuthenticationError token refresh", lines, source="pytest.log")
+    assert res.mode == "FOCUS_MAP" and res.abstain_prob < 0.2
+    assert int(np.argmax(res.line_logits)) == 37
+    probs = 1.0 / (1.0 + np.exp(-res.line_logits))
+    shaped = shape_window_calibrated(lines, probs, budget_chars=900, intent="AuthenticationError token refresh")
+    assert "AuthenticationError" in shaped.shaped_text
+
+    # Unrelated query triggers clean ABSTAIN on BM25 backend
+    neg = bm25.score_document("completely_unrelated_xyzzy_symbol", lines)
+    assert neg.mode == "ABSTAIN" and neg.abstain_prob >= 0.85 and float(np.max(neg.line_logits)) < -2.0
+
+    # Custom plugin registration + module:callable dynamic spec
+    register_backend("test_custom_bm25", lambda **_: BM25LineScorer())
+    assert isinstance(load_scorer_backend("test_custom_bm25"), BM25LineScorer)
+    assert isinstance(load_scorer_backend("fovea.backends:_build_bm25_backend"), BM25LineScorer)
+
+    # Unknown backend fails loudly
+    try:
+        load_scorer_backend("nonexistent_backend_xyz")
+        raise AssertionError("Expected ValueError for unknown backend")
+    except ValueError:
+        pass
+
+    # Server `/health` reflects active pluggable backend with zero Fovea engine dependency
+    prev_engine, prev_backend = state.engine, state.backend
+    try:
+        state.engine = bm25
+        state.backend = "bm25"
+        h = asyncio.run(health())
+        assert h["status"] == "ok" and h["backend"] == "bm25" and h["available_exits"] == ["BM25"]
+    finally:
+        state.engine, state.backend = prev_engine, prev_backend
+
+
+def test_minicpm5_24l_dynamic_exits_and_kd_loss() -> None:
+    """Verify 24L MiniCPM5-1B geometry (head_dim!=H/n_heads, bos_token_id=0, L16/L24 dynamic exits) & KD loss."""
+    import tempfile
+    from pathlib import Path
+    from transformers import LlamaConfig, LlamaModel
+    from fovea.runtime import (
+        discover_exit_dirs,
+        forward_llama_with_heads,
+        resolve_exit_name,
+        save_heads_checkpoint,
+    )
+    from scripts.train_lora import compute_kd_loss
+
+    class _ZeroBosTok:
+        bos_token_id = 0
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [5 + (i % 50) for i in range(max(1, len(text) // 4))]
+
+    # Exact MiniCPM5-1B ratios scaled down: 24L, num_heads*head_dim (64) != hidden_size (48), bos_token_id=0
+    cfg = LlamaConfig(
+        vocab_size=64,
+        hidden_size=48,
+        intermediate_size=96,
+        num_hidden_layers=24,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=512,
+        rms_norm_eps=1e-6,
+        rope_theta=5000000.0,
+    )
+    cfg._attn_implementation = "sdpa"
+    torch.manual_seed(17)
+    bb = LlamaModel(cfg).eval()
+    h16 = SpotlightHeads(HeadConfig(hidden_size=48, attn_dim=0, d_model=32, num_heads=2, num_layers=1, layer_tag="L16", pooling_mode="multi", num_budget_bins=4, bidir_from_layer=0)).eval()
+    h24 = SpotlightHeads(HeadConfig(hidden_size=48, attn_dim=0, d_model=32, num_heads=2, num_layers=1, layer_tag="L24", pooling_mode="multi", num_budget_bins=4, bidir_from_layer=17)).eval()
+
+    tok = _ZeroBosTok()
+    lines_a = ["line_0", "line_1", "line_2", "line_3_tail_AAA"]
+    lines_b = ["line_0", "line_1", "line_2", "line_3_tail_DIFFERENT_LONG_TOKEN_XYZ"]
+    wa = build_sandwich_windows("find bug", lines_a, tok)[0]
+    wb = build_sandwich_windows("find bug", lines_b, tok)[0]
+    assert wa.input_ids[0] == 0, "bos_token_id=0 must be preserved (never dropped as falsy!)"
+
+    # L16 stays causal (early line 0 invariant to tail change), L24 (bidir>=17) attends bidirectionally!
+    o16_a = forward_llama_with_heads(bb, h16, wa, "cpu", 1e-6)
+    o16_b = forward_llama_with_heads(bb, h16, wb, "cpu", 1e-6)
+    o24_a = forward_llama_with_heads(bb, h24, wa, "cpu", 1e-6)
+    o24_b = forward_llama_with_heads(bb, h24, wb, "cpu", 1e-6)
+    assert o16_a.line_logits.shape == (4,) and o24_a.line_logits.shape == (4,)
+    assert abs(float(o24_a.line_logits[0].item()) - float(o24_b.line_logits[0].item())) > 1e-4
+
+    # Dynamic exit discovery & legacy L22 -> L24 resolution
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        save_heads_checkpoint(h16, root / "heads_l16")
+        save_heads_checkpoint(h24, root / "heads_l24")
+        found = discover_exit_dirs(root)
+        assert [x[1] for x in found] == ["L16", "L24"]
+        avail = [x[1] for x in found]
+        assert resolve_exit_name("DEEP", avail) == "L24"
+        assert resolve_exit_name("L22", avail) == "L24"
+        assert resolve_exit_name("FAST", avail) == "L16"
+        assert resolve_exit_name("AUTO", avail) == "AUTO"
+
+    # Soft-logit KD loss backprop sanity
+    h24_train = h24.train()
+    dummy_h = torch.randn(4, 48)
+    dummy_d = torch.randn(48)
+    sout = h24_train(dummy_h, dummy_d)
+    kd_loss = compute_kd_loss(sout, torch.tensor([-2.0, 3.0, -1.5, 2.5]), 0.12, [0.4, 0.2, 0.1, 0.02], temp=1.5)
+    assert torch.isfinite(kd_loss) and float(kd_loss.item()) > 0.0
+    kd_loss.backward()
+    assert any(p.grad is not None and torch.isfinite(p.grad).all() and float(p.grad.abs().sum()) > 0 for p in h24_train.parameters())
+
+
+def test_phase_b_split_crc_routing_calibrated_shaper_and_no_server_disk_read() -> None:
+    """Verify v1.0 Phase B invariants: Split CRC routing, calibrated lexical override zeroing, and removal of disk-reading bash shaper."""
+    import fovea.omp_shaper as omp
+    from fovea.server import resolve_shape_risk_mode
+
+    # 1. Server-side local-disk file-reading helpers removed from pure-text shaper
+    assert not hasattr(omp, "find_bash_windows")
+    assert not hasattr(omp, "outline_and_fold_bash")
+
+    # 2. Split CRC 3-way risk routing (NO_MATCH / SAFE_FOLD / WIDEN)
+    m_nm, b_nm = resolve_shape_risk_mode(
+        abstain_prob=0.92, safe_fold_prob=0.0, max_logit=-3.0, budget_chars=3000,
+        text_len=20000, is_explicit_file_read=False, intent_hits=0,
+        conformal_threshold=0.08, required_chars=200, exists_prob=0.08,
+    )
+    assert m_nm == "no_match" and b_nm == 1400
+
+    m_sf, b_sf = resolve_shape_risk_mode(
+        abstain_prob=0.05, safe_fold_prob=0.0, max_logit=2.5, budget_chars=3000,
+        text_len=20000, is_explicit_file_read=False, intent_hits=1,
+        conformal_threshold=0.08, required_chars=1800, exists_prob=0.95,
+    )
+    assert m_sf == "safe_fold" and b_sf == 3000
+
+    m_w, b_w = resolve_shape_risk_mode(
+        abstain_prob=0.05, safe_fold_prob=0.0, max_logit=2.5, budget_chars=3000,
+        text_len=20000, is_explicit_file_read=False, intent_hits=1,
+        conformal_threshold=0.08, required_chars=5400, exists_prob=0.95,
+    )
+    assert m_w == "uncertain" and b_w == 5400
+
+    # Low existence confidence or invalid/infeasible CRC (<= 0.0) MUST route to uncertain (NEVER safe_fold!)
+    m_low_ex, b_low_ex = resolve_shape_risk_mode(
+        abstain_prob=0.72, safe_fold_prob=0.0, max_logit=-0.5, budget_chars=3000,
+        text_len=20000, is_explicit_file_read=True, intent_hits=1,
+        conformal_threshold=0.08, required_chars=120, exists_prob=0.28,
+    )
+    assert m_low_ex == "uncertain" and b_low_ex > 3000
+
+    m_infeas, b_infeas = resolve_shape_risk_mode(
+        abstain_prob=0.05, safe_fold_prob=0.0, max_logit=2.5, budget_chars=3000,
+        text_len=20000, is_explicit_file_read=False, intent_hits=1,
+        conformal_threshold=0.0, required_chars=120, exists_prob=0.95,
+    )
+    assert m_infeas == "uncertain" and b_infeas > 3000
+
+    # 3. Calibrated mode zeroes +30 lexical override so high-probability neural lines beat low-prob lexical decoy
+    lines = [f"fn_step_{i}(arg_{i*7}, val={i*13}): return compute_metric_{i%9}(state_{i})" for i in range(80)]
+    lines[20] = "decoy comment mentioning XylophoneRareToken casually without root cause"
+    lines[55] = "ACTUAL_NEURAL_ROOT_CAUSE: connection pool deadlock in worker_loop()"
+    probs = np.full(len(lines), 0.01, dtype=np.float64)
+    probs[55] = 0.96
+    probs[56] = 0.92
+    probs[57] = 0.89
+    probs[20] = 0.02
+    out_cal = omp.shape_window_calibrated(
+        lines, probs, budget_chars=360, intent="investigate XylophoneRareToken", is_read=True, calibrated=True, head=1, tail=1, ctx=0
+    )
+    out_leg = omp.shape_window_calibrated(
+        lines, probs, budget_chars=360, intent="investigate XylophoneRareToken", is_read=True, calibrated=False, head=1, tail=1, ctx=0
+    )
+    assert "ACTUAL_NEURAL_ROOT_CAUSE" in out_cal.shaped_text
+    assert "XylophoneRareToken" not in out_cal.shaped_text
+    assert "XylophoneRareToken" in out_leg.shaped_text
+

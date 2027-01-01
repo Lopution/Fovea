@@ -1,0 +1,126 @@
+{
+  "gpu": "NVIDIA GeForce RTX 2080 Ti",
+  "squeez_618": {
+    "fovea_v22_ep1_int8": {
+      "model": "Fovea-Lite-1B v2.2 Ep1 INT8",
+      "n": 618,
+      "auc": 0.9495,
+      "abs_auroc": 0.9508,
+      "tok_r10": 0.7693,
+      "tok_r20": 0.8751,
+      "tok_r30": 0.9247,
+      "tok_r50": 0.9648,
+      "span_f1_default": 0.4095,
+      "full_ret_default": 0.7549,
+      "neg_empty_default": 0.7451,
+      "comp_default": 0.7466,
+      "p50_ms_2080ti": 267.7,
+      "p95_ms_2080ti": 971.2,
+      "elapsed_s": 212.3,
+      "key_tools": {
+        "build_output": {
+          "n": 8,
+          "auc": 0.9256,
+          "tok_r20": 0.7212,
+          "f1": 0.3795
+        },
+        "cargo_build": {
+          "n": 9,
+          "auc": 0.9574,
+          "tok_r20": 0.9076,
+          "f1": 0.5295
+        },
+        "docker_build": {
+          "n": 12,
+          "auc": 0.9802,
+          "tok_r20": 0.9871,
+          "f1": 0.6242
+        },
+        "git_diff": {
+          "n": 4,
+          "auc": 0.6589,
+          "tok_r20": 0.1202,
+          "f1": 0.6139
+        },
+        "git_log": {
+          "n": 47,
+          "auc": 0.9715,
+          "tok_r20": 0.9004,
+          "f1": 0.2366
+        },
+        "go_build": {
+          "n": 9,
+          "auc": 0.9576,
+          "tok_r20": 0.9714,
+          "f1": 0.3554
+        },
+        "grep": {
+          "n": 74,
+          "auc": 0.9639,
+          "tok_r20": 0.8453,
+          "f1": 0.2988
+        },
+        "read_file": {
+          "n": 211,
+          "auc": 0.9378,
+          "tok_r20": 0.8923,
+          "f1": 0.4692
+        },
+        "tsc": {
+          "n": 21,
+          "auc": 0.9945,
+          "tok_r20": 1.0,
+          "f1": 0.2668
+        }
+      },
+      "curve": {
+        "p50": {
+          "f1": 0.4095,
+          "full_ret": 0.7549,
+          "neg_empty": 0.7451
+        },
+        "p60": {
+          "f1": 0.4781,
+          "full_ret": 0.575,
+          "neg_empty": 0.7451
+        },
+        "p65": {
+          "f1": 0.4929,
+          "full_ret": 0.5009,
+          "neg_empty": 0.7647
+        },
+        "p70": {
+          "f1": 0.5104,
+          "full_ret": 0.4462,
+          "neg_empty": 0.8039
+        },
+        "p75": {
+          "f1": 0.5014,
+          "full_ret": 0.3739,
+          "neg_empty": 0.8627
+        }
+      },
+      "static_vram_mb": 691.0,
+      "peak_vram_mb": 1203.8
+    }
+  },
+  "ruler_16k": {
+    "fovea_v22_ep1_int8": {
+      "NIAH_MK3": {
+        "exact": 1.0,
+        "recall": 1.0,
+        "mean_ms_2080ti": 974.2
+      },
+      "NIAH_MV": {
+        "exact": 1.0,
+        "recall": 1.0,
+        "mean_ms_2080ti": 924.7
+      },
+      "VT_4hop": {
+        "exact": 0.0,
+        "recall": 0.4167,
+        "mean_ms_2080ti": 860.4
+      }
+    }
+  }
+}

@@ -27,7 +27,14 @@ from transformers import AutoTokenizer, LlamaModel
 from fovea.metrics import bm25_score_lines
 from fovea.nf4_engine import FoveaNF4Engine
 from fovea.prompt import build_sandwich_windows
-from fovea.runtime import build_hop_query, forward_llama_with_heads, load_heads_checkpoint, select_hop_anchors
+from fovea.runtime import (
+    build_hop_query,
+    discover_exit_dirs,
+    forward_llama_with_heads,
+    load_heads_checkpoint,
+    resolve_exit_name,
+    select_hop_anchors,
+)
 
 HAYSTACK_SENTENCES = [
     "Distributed consensus protocols balance tail latency against strict linearizability during network partitions.",
@@ -45,13 +52,20 @@ HAYSTACK_SENTENCES = [
 ]
 
 
-def _make_haystack_lines(rng: random.Random, approx_tokens: int) -> list[str]:
-    # ~18 tokens per line -> approx_tokens // 18 lines
-    n_lines = max(400, approx_tokens // 18)
-    return [
-        f"[p{i:04d}] {rng.choice(HAYSTACK_SENTENCES)} {rng.choice(HAYSTACK_SENTENCES)}"
-        for i in range(n_lines)
-    ]
+def _make_haystack_lines(rng: random.Random, approx_tokens: int, *, tokenizer: Any | None = None) -> list[str]:
+    """Generate haystack lines matching `approx_tokens` (~4 chars/tok when tokenizer is omitted)."""
+    lines: list[str] = []
+    tok_acc = 0.0
+    i = 0
+    while tok_acc < float(approx_tokens) or len(lines) < 64:
+        ln = f"[p{i:04d}] {rng.choice(HAYSTACK_SENTENCES)}"
+        lines.append(ln)
+        if tokenizer is not None:
+            tok_acc += float(len(tokenizer.encode(ln + "\n", add_special_tokens=False)))
+        else:
+            tok_acc += (len(ln) + 1) / 4.0
+        i += 1
+    return lines
 
 
 def build_ruler_suite(seed: int = 2026, lengths: tuple[int, ...] = (32768, 65536), n_per_cell: int = 6) -> list[dict[str, Any]]:
@@ -281,9 +295,13 @@ def main() -> None:
         tok = AutoTokenizer.from_pretrained(args.export_dir, use_fast=True)
         model = LlamaModel.from_pretrained(args.export_dir, dtype=torch.bfloat16, attn_implementation="sdpa").to(device).eval()
         eps = float(getattr(model.config, "rms_norm_eps", 1e-5))
-        sub = "heads_l16" if args.exit_layer == "L16" else "heads_l22"
-        heads = load_heads_checkpoint(args.export_dir / sub, device=device)
-        cfg_j = json.loads((args.export_dir / sub / "spotlight_config.json").read_text(encoding="utf-8"))
+        exit_dirs = discover_exit_dirs(args.export_dir)
+        assert exit_dirs, f"No heads_l* exit dirs found under {args.export_dir}"
+        by_tag = {tag: p for _, tag, p in exit_dirs}
+        req_tag = resolve_exit_name(args.exit_layer, [tag for _, tag, _ in exit_dirs])
+        head_dir = by_tag[req_tag]
+        heads = load_heads_checkpoint(head_dir, device=device)
+        cfg_j = json.loads((head_dir / "spotlight_config.json").read_text(encoding="utf-8"))
         policy = (cfg_j.get("meta") or {}).get("policy", {})
 
         def _bf16_single_pass(q_str: str, lines_in: list[str]) -> tuple[np.ndarray, float, float]:

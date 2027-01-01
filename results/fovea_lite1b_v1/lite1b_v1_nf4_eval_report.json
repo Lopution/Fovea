@@ -1,0 +1,163 @@
+{
+  "model": "/content/exports/Fovea-Lite-1B-v1.0-NF4",
+  "model_id": "fovea-lite-1b-v1.0-nf4",
+  "kernel": "triton_w4a8_int_mm",
+  "static_vram_mb": 340.9,
+  "crc_lambda": 0.0028,
+  "squeez_618": {
+    "n": 618,
+    "auc": 0.973,
+    "abs_auroc": 0.9898,
+    "p50_ms": 94.5,
+    "tok_rec": {
+      "10%": 0.8031,
+      "20%": 0.9029,
+      "30%": 0.948,
+      "50%": 0.9773
+    },
+    "p50_zero": {
+      "span_p": 0.7485,
+      "span_r": 0.7639,
+      "span_f1": 0.7124,
+      "exact": 0.322,
+      "fuzzy_f1": 0.7159,
+      "neg_empty_recall": 0.9804,
+      "pos_full_retention": 0.5379,
+      "compression": 0.9415
+    },
+    "crf_map": {
+      "span_p": 0.7528,
+      "span_r": 0.7617,
+      "span_f1": 0.7138,
+      "exact": 0.3382,
+      "fuzzy_f1": 0.7195,
+      "neg_empty_recall": 0.9804,
+      "pos_full_retention": 0.5503,
+      "compression": 0.9409
+    },
+    "relpeak": {
+      "span_p": 0.8156,
+      "span_r": 0.7124,
+      "span_f1": 0.7164,
+      "exact": 0.2848,
+      "fuzzy_f1": 0.731,
+      "neg_empty_recall": 0.9804,
+      "pos_full_retention": 0.328,
+      "compression": 0.9483
+    },
+    "crc_b25_safe_fold": 0.7178,
+    "crc_b25_cond_tok_r": 0.9721
+  },
+  "repo_ood": {
+    "n": 278,
+    "auc": 0.7709,
+    "r15": 0.4449,
+    "r25": 0.5757,
+    "p50_f1": 0.3743,
+    "abs_auroc": 0.5,
+    "crc_b25_safe_fold": 0.0072,
+    "crc_b25_cond_tok_r": 1.0,
+    "clean_l4": {
+      "n": 251,
+      "auc": 0.8521,
+      "r15": 0.6249,
+      "r25": 0.7422
+    }
+  },
+  "task_ood": {
+    "n": 108,
+    "auc": 0.7979,
+    "r15": 0.482,
+    "r25": 0.6066,
+    "p50_f1": 0.4007,
+    "abs_auroc": 0.8505,
+    "crc_b25_safe_fold": 0.0,
+    "crc_b25_cond_tok_r": 1.0
+  },
+  "heldout_31": {
+    "abstain_auroc": 1.0,
+    "summary": {
+      "chinese": {
+        "n": 3,
+        "auc": 0.9974,
+        "r15": 1.0,
+        "r25": 1.0
+      },
+      "compact": {
+        "n": 2,
+        "auc": 1.0,
+        "r15": 1.0,
+        "r25": 1.0
+      },
+      "diff": {
+        "n": 2,
+        "auc": 1.0,
+        "r15": 1.0,
+        "r25": 1.0
+      },
+      "hard": {
+        "n": 9,
+        "auc": 0.5711,
+        "r15": 0.3287,
+        "r25": 0.4264
+      },
+      "jfind": {
+        "n": 2,
+        "auc": 0.9986,
+        "r15": 1.0,
+        "r25": 1.0
+      },
+      "multilang": {
+        "n": 5,
+        "auc": 0.9673,
+        "r15": 0.9,
+        "r25": 0.9333
+      },
+      "std": {
+        "n": 6,
+        "auc": 1.0,
+        "r15": 1.0,
+        "r25": 1.0
+      },
+      "OVERALL": {
+        "n": 29,
+        "auc": 0.8609,
+        "r15": 0.7744,
+        "r25": 0.8105
+      }
+    },
+    "neg_rows": [
+      {
+        "id": "neg_clean_logs_no_tls_error",
+        "abstain_prob": 0.973,
+        "max_logit": -5.967
+      },
+      {
+        "id": "neg_clean_python_no_sql",
+        "abstain_prob": 0.958,
+        "max_logit": -5.765
+      }
+    ]
+  },
+  "ruler_16k": {
+    "peak_vram_mb": 563.5,
+    "families": {
+      "NIAH_MK3": {
+        "4k_exact": 1.0,
+        "4k_recall": 1.0,
+        "mean_ms": 1186.9
+      },
+      "NIAH_MV": {
+        "4k_exact": 1.0,
+        "4k_recall": 1.0,
+        "mean_ms": 1167.3
+      },
+      "VT_4hop": {
+        "4k_exact": 1.0,
+        "4k_recall": 1.0,
+        "mean_ms": 1108.7
+      }
+    }
+  },
+  "elapsed_s": 126.1
+}

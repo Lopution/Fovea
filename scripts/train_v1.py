@@ -1,0 +1,1473 @@
+#!/usr/bin/env python3
+"""Fovea Clean Pure-Causal Zero-CRF Trainer, GradCache Cross-Window Optimizer & PTQ W8A8/NF4 Exporter.
+
+Key invariants (enforced programmatically at Step 0):
+  - 100% pure-causal standard GQA backbone by default (`--bidir-from-layer 0`)
+  - Zero 2-State CRF, zero global `pos_w` bias: `PerSampleBalancedFocal (gamma=2.0)` + 4-dim cognitive BCE
+  - 100% train/inference alignment: `expand_long_lines()` enabled during training & evaluation
+  - Exact 10-line GradCache `cross_window_margin`: NEVER silently dropped when `2 * win_len > micro_batch_tokens`
+  - Step-0 trainability & non-zero gradient assertion across both LoRA backbone and FP32 head
+  - Zero-QAT pure PTQ `int8_w8a8` (`MiniCPM5-1B ≈ 690 MB`) and `nf4_packed` (`3B`) export with strict parity gates
+"""
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import math
+import multiprocessing as mp
+import os
+import random
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+from transformers import AutoTokenizer, LlamaModel
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from data_factory.schema import SpotlightSample, load_jsonl
+from fovea.bundle import (
+    MANIFEST_FILENAME,
+    load_policy_from_bundle,
+    load_v1_head_from_bundle,
+    pack_hf_model_to_bundle_bnb_int8,
+    pack_hf_model_to_bundle_v1,
+    pack_hf_model_to_bundle_w8a8,
+    save_v1_heads_safetensors,
+    write_bundle_sha256sums,
+)
+from fovea.metrics import abstain_auroc, recall_at_frac, roc_auc_score
+from fovea.nf4_engine import load_fovea_engine
+from fovea.prompt import build_sandwich_windows, expand_long_lines
+from fovea.runtime import configure_bidirectional_layers
+from fovea.v1 import (
+    AuxLayerCapture,
+    FoveaV1Head,
+    FoveaV1HeadConfig,
+    FoveaV1Loss,
+    FoveaV1Output,
+    bounded_xwin_penalty_np,
+    extract_universal_layout_feats,
+    fit_exists_temperature,
+)
+from scripts.train_lora import load_nanbeige_as_native_llama
+
+
+class FoveaV1TrainModel(nn.Module):
+    """Pure-causal (or optional late-bidir) single-exit LlamaModel + zero-CRF FoveaV1Head."""
+
+    def __init__(self, backbone: nn.Module, head: FoveaV1Head, bidir_from_layer: int = 0) -> None:
+        super().__init__()
+        self.backbone = backbone
+        self.head = head
+        self.bidir_from_layer = int(bidir_from_layer)
+        self._bidir_pad_mask: torch.Tensor | None = None
+        self._bidir_hooks: list[Any] = []
+        self._aux_capture: AuxLayerCapture | None = (
+            AuxLayerCapture(backbone, head.cfg.aux_layers) if head.cfg.aux_layers else None
+        )
+        if self.bidir_from_layer > 0:
+            for lay in configure_bidirectional_layers(backbone, self.bidir_from_layer):
+                def _inject(_mod: Any, args: tuple[Any, ...], kwargs: dict[str, Any]):
+                    if self._bidir_pad_mask is not None:
+                        kwargs = dict(kwargs)
+                        kwargs["attention_mask"] = self._bidir_pad_mask
+                        return args, kwargs
+                    return None
+
+                self._bidir_hooks.append(lay.register_forward_pre_hook(_inject, with_kwargs=True))
+
+    def forward_windows_batch(
+        self,
+        windows: list[Any],
+        layout_list: list[np.ndarray],
+        device: torch.device,
+        *,
+        pad_token_id: int = 0,
+        pad_align: int = 64,
+    ) -> list[FoveaV1Output]:
+        bsz = len(windows)
+        if bsz == 0:
+            return []
+        lens = [len(w.input_ids) for w in windows]
+        max_l = max(lens)
+        if bsz > 1 and device.type == "cuda" and pad_align > 1:
+            max_l = ((max_l + pad_align - 1) // pad_align) * pad_align
+
+        if bsz == 1:
+            ids = torch.tensor([windows[0].input_ids], dtype=torch.long, device=device)
+            bidir_pad_mask = None
+        else:
+            ids_cpu = torch.full((bsz, max_l), int(pad_token_id), dtype=torch.long)
+            for b, w in enumerate(windows):
+                ids_cpu[b, : lens[b]] = torch.tensor(w.input_ids, dtype=torch.long)
+            ids = ids_cpu.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else ids_cpu.to(device)
+            bidir_pad_mask = None
+            if self.bidir_from_layer > 0 and any(l < max_l for l in lens):
+                lens_t = torch.tensor(lens, dtype=torch.long, device=device)
+                bidir_pad_mask = (torch.arange(max_l, device=device).unsqueeze(0) < lens_t.unsqueeze(1)).unsqueeze(1).unsqueeze(2)
+
+        self._bidir_pad_mask = bidir_pad_mask
+        use_bf16_ac = device.type == "cuda" and torch.cuda.is_bf16_supported()
+        aux_batches = None
+        if self._aux_capture is not None:
+            self._aux_capture.begin()
+        try:
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16_ac):
+                hs_batch = self.backbone(input_ids=ids, use_cache=False, output_hidden_states=False).last_hidden_state
+            if self._aux_capture is not None:
+                aux_batches = self._aux_capture.end()
+        finally:
+            self._bidir_pad_mask = None
+            if self._aux_capture is not None:
+                self._aux_capture.active = False
+                self._aux_capture.captured.clear()
+
+        outs: list[FoveaV1Output] = []
+        for b, (w, lf) in enumerate(zip(windows, layout_list)):
+            hs_seq = hs_batch[b, : lens[b]]
+            aux_seq = [ab[b, : lens[b]] for ab in aux_batches] if aux_batches else None
+            lf_t = torch.from_numpy(lf).to(device) if self.head.cfg.struct_dim > 0 else None
+            outs.append(
+                self.head.forward_from_sequence(
+                    hs_seq,
+                    w.line_end_pos,
+                    w.line_rel_toks,
+                    w.doc_start,
+                    w.dec_pos,
+                    layout_feats=lf_t,
+                    aux_hs_seq=aux_seq,
+                    query_start=w.query_start,
+                    query_end=w.query_end,
+                    window_idx=w.window_idx,
+                    total_windows=w.total_windows,
+                    doc_n_lines=w.doc_n_lines,
+                    line_start=w.line_start,
+                )
+            )
+        return outs
+
+
+def _expand_sample_aligned(
+    s: SpotlightSample,
+    *,
+    max_line_chars: int = 1200,
+    max_chunks_per_line: int = 16,
+) -> tuple[list[str], set[int], list[int] | None]:
+    """Expand oversized lines identically to inference so train & inference see 100% identical tokens."""
+    work_lines, line_map = expand_long_lines(
+        s.lines, max_line_chars=max_line_chars, max_chunks_per_line=max_chunks_per_line
+    )
+    orig_gold = {int(g) for g in s.gold_lines if 0 <= int(g) < len(s.lines)}
+    if line_map is None:
+        return work_lines, orig_gold, None
+    exp_gold = {vi for vi, oi in enumerate(line_map) if oi in orig_gold}
+    return work_lines, exp_gold, line_map
+
+
+def _extract_cognitive_targets(s: SpotlightSample) -> tuple[float | None, float | None]:
+    """Read optional `(is_closed, conflict_or_override)` targets from `s.meta['cognitive']`."""
+    meta = s.meta or {}
+    cog = meta.get("cognitive") or {}
+    is_closed = float(cog["is_closed"]) if "is_closed" in cog and cog["is_closed"] is not None else None
+    if "conflict_or_override" in cog and cog["conflict_or_override"] is not None:
+        cf = float(cog["conflict_or_override"])
+    elif ("override_risk" in cog and cog["override_risk"] is not None) or ("has_conflict" in cog and cog["has_conflict"] is not None):
+        cf = float(max(float(cog.get("override_risk") or 0.0), float(cog.get("has_conflict") or 0.0)))
+    else:
+        cf = None
+    return is_closed, cf
+
+
+def _sample_has_line_labels(s: SpotlightSample) -> bool:
+    meta = s.meta or {}
+    if "has_line_labels" in meta and meta["has_line_labels"] is not None:
+        return bool(meta["has_line_labels"])
+    return True
+
+
+_PRETOK_TOKENIZER: Any = None
+_PRETOK_MAX_TOKENS: int = 8192
+_PRETOK_INCLUDE_BM25: bool = False
+
+
+def _init_pretok_worker(base_model: str, max_tokens: int, include_bm25: bool = False) -> None:
+    global _PRETOK_TOKENIZER, _PRETOK_MAX_TOKENS, _PRETOK_INCLUDE_BM25
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    _PRETOK_TOKENIZER = AutoTokenizer.from_pretrained(base_model, use_fast=True, trust_remote_code=True)
+    _PRETOK_MAX_TOKENS = int(max_tokens)
+    _PRETOK_INCLUDE_BM25 = bool(include_bm25)
+
+
+def _pretok_train_one(
+    s: SpotlightSample,
+) -> tuple[list[tuple[Any, np.ndarray, np.ndarray, bool, tuple[float | None, float | None], bool]], list[int], list[int]] | None:
+    if not s.lines:
+        return None
+    work_lines, gs, _ = _expand_sample_aligned(s)
+    hist = str((s.meta or {}).get("history") or "")
+    wins = build_sandwich_windows(s.query, work_lines, _PRETOK_TOKENIZER, source=s.source, history=hist, max_tokens=_PRETOK_MAX_TOKENS)
+    if not wins:
+        return None
+    all_lf = extract_universal_layout_feats(work_lines, query=s.query, include_bm25=_PRETOK_INCLUDE_BM25)
+    cog_t = _extract_cognitive_targets(s)
+    has_ll = _sample_has_line_labels(s)
+    is_unclosed_doc = (not s.is_negative) and (cog_t[0] is not None) and (cog_t[0] < 0.5)
+    is_doc_only = (not s.is_negative) and (not has_ll)
+    entries = []
+    pos_idx: list[int] = []
+    neg_idx: list[int] = []
+    for wi, w in enumerate(wins):
+        n_w = w.line_end - w.line_start
+        y_w = np.zeros(n_w, dtype=np.float32)
+        has_gold = False
+        for g in gs:
+            if w.line_start <= g < w.line_end:
+                y_w[g - w.line_start] = 1.0
+                has_gold = True
+        is_neg_w = bool(s.is_negative or ((not is_unclosed_doc) and (not is_doc_only) and y_w.sum() < 0.5))
+        # M-M4: Negative windows inside a positive multi-window doc NEVER inherit `conflict_or_override=1.0`!
+        w_cog = (cog_t[0], 0.0 if cog_t[1] is not None else None) if (is_neg_w and not s.is_negative) else cog_t
+        lf = all_lf[w.line_start : w.line_end].copy()
+        entries.append((w, lf, y_w, is_neg_w, w_cog, has_ll))
+        if has_gold:
+            pos_idx.append(wi)
+        else:
+            neg_idx.append(wi)
+    return (entries, pos_idx, neg_idx)
+
+
+def _pretok_val_one(
+    s: SpotlightSample,
+) -> tuple[SpotlightSample, list[Any], list[np.ndarray], list[int] | None, set[int]] | None:
+    if not s.lines:
+        return None
+    work_lines, exp_gold, line_map = _expand_sample_aligned(s)
+    hist = str((s.meta or {}).get("history") or "")
+    wins = build_sandwich_windows(s.query, work_lines, _PRETOK_TOKENIZER, source=s.source, history=hist, max_tokens=_PRETOK_MAX_TOKENS)
+    if not wins:
+        return None
+    all_lf = extract_universal_layout_feats(work_lines, query=s.query, include_bm25=_PRETOK_INCLUDE_BM25)
+    lfs = [all_lf[w.line_start : w.line_end].copy() for w in wins]
+    return (s, wins, lfs, line_map, exp_gold)
+
+
+def _prep_sample_windows(
+    samples: list[SpotlightSample],
+    tokenizer: Any,
+    max_tokens: int,
+    *,
+    include_bm25: bool = False,
+) -> list[tuple[SpotlightSample, list[Any], list[np.ndarray], list[int] | None, set[int]]]:
+    prepped = []
+    for s in samples:
+        if not s.lines:
+            continue
+        work_lines, exp_gold, line_map = _expand_sample_aligned(s)
+        hist = str((s.meta or {}).get("history") or "")
+        wins = build_sandwich_windows(s.query, work_lines, tokenizer, source=s.source, history=hist, max_tokens=max_tokens)
+        if not wins:
+            continue
+        all_lf = extract_universal_layout_feats(work_lines, query=s.query, include_bm25=include_bm25)
+        lfs = [all_lf[w.line_start : w.line_end] for w in wins]
+        prepped.append((s, wins, lfs, line_map, exp_gold))
+    return prepped
+
+
+def _pretokenize_datasets(
+    train_samples: list[SpotlightSample],
+    val_samples: list[SpotlightSample],
+    base_model: str,
+    max_tokens: int,
+    workers: int,
+    *,
+    include_bm25: bool = False,
+) -> tuple[list[Any], list[tuple[SpotlightSample, list[Any], list[np.ndarray], list[int] | None, set[int]]]]:
+    """Pre-tokenize train & val ONCE before GPU training (100% lossless, preserves per-epoch window sampling)."""
+    t0 = time.perf_counter()
+    ctx = mp.get_context("spawn")
+    with ctx.Pool(processes=workers, initializer=_init_pretok_worker, initargs=(base_model, max_tokens, include_bm25)) as pool:
+        tr_raw = pool.map(_pretok_train_one, train_samples, chunksize=32)
+        va_raw = pool.map(_pretok_val_one, val_samples, chunksize=16)
+    tr_prepped = [x for x in tr_raw if x is not None]
+    va_prepped = [x for x in va_raw if x is not None]
+    n_tr_wins = sum(len(x[0]) for x in tr_prepped)
+    print(
+        f"Pre-tokenized {len(tr_prepped)} train docs ({n_tr_wins} windows) + {len(va_prepped)} val docs "
+        f"in {time.perf_counter() - t0:.1f}s ({workers} workers)",
+        flush=True,
+    )
+    return tr_prepped, va_prepped
+
+
+def _sync_dir_backup(src: Path, backup_root: Path | None) -> None:
+    if backup_root is None or not src.exists():
+        return
+    try:
+        backup_root.mkdir(parents=True, exist_ok=True)
+        dst = backup_root / src.name
+        if src.is_dir():
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
+    except Exception as exc:
+        print(f"[backup-warn] failed syncing {src.name} -> {backup_root}: {exc}", flush=True)
+
+
+@torch.no_grad()
+def evaluate_v1(
+    model: FoveaV1TrainModel,
+    prepped: list[tuple[SpotlightSample, list[Any], list[np.ndarray], list[int] | None, set[int]]],
+    device: torch.device,
+    *,
+    pad_token_id: int = 0,
+    batch_tokens: int = 32768,
+) -> tuple[dict[str, float], list[dict[str, Any]]]:
+    model.eval()
+    flat_jobs: list[tuple[int, int, Any, np.ndarray]] = []
+    for si, (_s, wins, lfs, _lm, _eg) in enumerate(prepped):
+        for wi, (w, lf) in enumerate(zip(wins, lfs)):
+            flat_jobs.append((si, wi, w, lf))
+    flat_jobs.sort(key=lambda x: len(x[2].input_ids))
+
+    per_doc_wins: list[list[tuple[int, Any, np.ndarray, float, dict[str, float]]]] = [[] for _ in prepped]
+    i = 0
+    n_jobs = len(flat_jobs)
+    while i < n_jobs:
+        batch = [flat_jobs[i]]
+        min_l = len(flat_jobs[i][2].input_ids)
+        max_l = min_l
+        j = i + 1
+        while j < n_jobs and len(batch) < 12:
+            cl = len(flat_jobs[j][2].input_ids)
+            nm = max(max_l, cl)
+            if (len(batch) + 1) * nm <= batch_tokens and nm <= int(min_l * 1.5) + 64:
+                batch.append(flat_jobs[j])
+                max_l = nm
+                j += 1
+            else:
+                break
+        outs = model.forward_windows_batch(
+            [x[2] for x in batch],
+            [x[3] for x in batch],
+            device,
+            pad_token_id=pad_token_id,
+        )
+        for (si, wi, w, _), o in zip(batch, outs):
+            per_doc_wins[si].append((wi, w, o.line_logits.detach().cpu().numpy(), float(o.exists_logit.item()), o.cognitive_probs_dict()))
+        i = j
+
+    aucs, r15s, r25s, f1s, neg_emp = [], [], [], [], []
+    sw_aucs, mw_aucs, sw_r15s, mw_r15s = [], [], [], []
+    abs_scores, is_neg_flags = [], []
+    closed_y, closed_p = [], []
+    conflict_y, conflict_p = [], []
+    details: list[dict[str, Any]] = []
+
+    for si, (s, wins, _lfs, line_map, exp_gold) in enumerate(prepped):
+        n_work = wins[-1].doc_n_lines or len(s.lines)
+        pass_logits = np.full(n_work, -1e9, dtype=np.float32)
+        fb_logits = np.full(n_work, -1e9, dtype=np.float32)
+        interior = np.zeros(n_work, dtype=np.bool_)
+        w_items = sorted(per_doc_wins[si], key=lambda x: x[0])
+        n_wins = len(wins)
+        win_ex_logits = [it[3] for it in w_items]
+        use_bounded_xwin = int(getattr(model.head.cfg, "arch_version", 1)) >= 2
+        for wi, w, u_np, e_w_logit, _cog in w_items:
+            sp_w = bounded_xwin_penalty_np(e_w_logit) if use_bounded_xwin else float(np.logaddexp(0.0, -e_w_logit))
+            w_lg = u_np if n_wins == 1 else (u_np - sp_w).astype(np.float32)
+            ov_l = max(0, wins[wi - 1].line_end - w.line_start) if wi > 0 else 0
+            ov_r = max(0, w.line_end - wins[wi + 1].line_start) if (wi + 1 < n_wins) else 0
+            tl, tr = ov_l // 2, ov_r // 2
+            if tl + tr >= len(w_lg):
+                tl, tr = 0, 0
+            lo_i, hi_i = w.line_start + tl, w.line_end - tr
+            pass_logits[lo_i:hi_i] = np.maximum(pass_logits[lo_i:hi_i], w_lg[tl : len(w_lg) - tr])
+            interior[lo_i:hi_i] = True
+            fb_logits[w.line_start : w.line_end] = np.maximum(fb_logits[w.line_start : w.line_end], w_lg)
+        miss = ~interior
+        if np.any(miss):
+            pass_logits[miss] = fb_logits[miss]
+
+        if line_map is not None:
+            orig_lg = np.full(len(s.lines), -1e9, dtype=np.float32)
+            np.maximum.at(orig_lg, np.asarray(line_map, dtype=np.int64), pass_logits)
+            scores = orig_lg
+        else:
+            scores = pass_logits
+
+        cog_t = _extract_cognitive_targets(s)
+        has_ll = _sample_has_line_labels(s)
+        g = {int(k) for k in s.gold_lines if 0 <= int(k) < len(s.lines) and s.lines[int(k)].strip()}
+        is_uncompressible = (not s.is_negative) and (cog_t[0] is not None) and (cog_t[0] < 0.5)
+        is_doc_only = (not s.is_negative) and (not has_ll)
+        # M-B3: NEVER invert uncompressible (`is_closed=0`) or doc-level-only (`has_line_labels=False`) docs into `is_neg=True`!
+        is_neg = bool(s.is_negative or ((not is_uncompressible) and (not is_doc_only) and not g))
+
+        max_ex = max(win_ex_logits) if win_ex_logits else -10.0
+        ab_p = 1.0 - (1.0 / (1.0 + math.exp(-max(min(max_ex, 30.0), -30.0))))
+        abs_scores.append(ab_p)
+        is_neg_flags.append(is_neg)
+
+        # Conservative doc-level cognitive aggregation matching inference engine
+        best_wi = max(range(len(w_items)), key=lambda idx_i: w_items[idx_i][3]) if w_items else 0
+        pos_cogs = [it[4] for it in w_items if it[4]["exists"] >= 0.50] or ([w_items[best_wi][4]] if w_items else [])
+        doc_cog = {
+            "exists": max((it[4]["exists"] for it in w_items), default=0.0),
+            "is_closed": min((c["is_closed"] for c in pos_cogs), default=0.5),
+            "conflict_or_override": max((c["conflict_or_override"] for c in pos_cogs), default=0.0),
+        }
+        if cog_t[0] is not None and not is_neg:
+            closed_y.append(1 if cog_t[0] >= 0.5 else 0)
+            closed_p.append(doc_cog["is_closed"])
+        if cog_t[1] is not None and not is_neg:
+            conflict_y.append(1 if cog_t[1] >= 0.5 else 0)
+            conflict_p.append(doc_cog["conflict_or_override"])
+
+        pred = set() if ab_p >= 0.50 else set(np.where(scores >= 0.0)[0].tolist())
+        if is_neg:
+            neg_emp.append(1.0 if not pred else 0.0)
+        elif (not is_uncompressible) and has_ll and g:
+            y_bin = np.zeros(len(s.lines), dtype=np.int32)
+            for k in g:
+                y_bin[k] = 1
+            if 0 < y_bin.sum() < len(y_bin):
+                a_val = roc_auc_score(y_bin, scores)
+                aucs.append(a_val)
+                if n_wins <= 1:
+                    sw_aucs.append(a_val)
+                else:
+                    mw_aucs.append(a_val)
+            r15_val = recall_at_frac(scores, g, 0.15)
+            r15s.append(r15_val)
+            if n_wins <= 1:
+                sw_r15s.append(r15_val)
+            else:
+                mw_r15s.append(r15_val)
+            r25s.append(recall_at_frac(scores, g, 0.25))
+            tp = len(g & pred)
+            p_v = tp / len(pred) if pred else 0.0
+            r_v = tp / len(g)
+            f1s.append(2 * p_v * r_v / (p_v + r_v) if (p_v + r_v) > 0 else 0.0)
+
+        # True per-window positivity for exact `val_calib` temperature fitting
+        win_is_pos: list[bool] = []
+        for _wi, w, _u, _el, _cg in w_items:
+            if is_neg:
+                win_is_pos.append(False)
+            elif is_uncompressible or is_doc_only:
+                win_is_pos.append(True)
+            else:
+                win_is_pos.append(any(w.line_start <= gk < w.line_end for gk in exp_gold))
+
+        details.append(
+            {
+                "sample_id": s.sample_id,
+                "is_neg": is_neg,
+                "is_uncompressible": is_uncompressible,
+                "win_exists_logits": win_ex_logits,
+                "win_is_pos": win_is_pos,
+                "max_exists_logit": max_ex,
+                "doc_cog": doc_cog,
+            }
+        )
+
+    def _safe_auc(ys: list[int], ps: list[float]) -> float:
+        if len(ys) < 4 or sum(ys) == 0 or sum(ys) == len(ys):
+            return 0.5
+        return float(roc_auc_score(np.asarray(ys, dtype=np.int32), np.asarray(ps, dtype=np.float64)))
+
+    metrics = {
+        "auc": float(np.mean(aucs)) if aucs else 0.0,
+        "sw_auc": float(np.mean(sw_aucs)) if sw_aucs else 0.0,
+        "mw_auc": float(np.mean(mw_aucs)) if mw_aucs else 0.0,
+        "r15": float(np.mean(r15s)) if r15s else 0.0,
+        "sw_r15": float(np.mean(sw_r15s)) if sw_r15s else 0.0,
+        "mw_r15": float(np.mean(mw_r15s)) if mw_r15s else 0.0,
+        "r25": float(np.mean(r25s)) if r25s else 0.0,
+        "f1": float(np.mean(f1s)) if f1s else 0.0,
+        "abs": float(abstain_auroc(is_neg_flags, abs_scores)) if any(is_neg_flags) and not all(is_neg_flags) else 0.5,
+        "neg_empty": float(np.mean(neg_emp)) if neg_emp else 1.0,
+        "closed_auc": _safe_auc(closed_y, closed_p),
+        "conflict_auc": _safe_auc(conflict_y, conflict_p),
+        "n_pos": len(aucs),
+        "n_sw_pos": len(sw_aucs),
+        "n_mw_pos": len(mw_aucs),
+        "n_neg": sum(1 for x in is_neg_flags if x),
+        "n_closed_eval": len(closed_y),
+        "n_conflict_eval": len(conflict_y),
+    }
+    return metrics, details
+
+
+def _gradcache_cross_window_step(
+    model: FoveaV1TrainModel,
+    loss_fn: FoveaV1Loss,
+    pos_items: tuple[Any, ...] | list[tuple[Any, ...]],
+    neg_items: tuple[Any, ...] | list[tuple[Any, ...]],
+    device: torch.device,
+    *,
+    pad_token_id: int,
+    xwin_weight: float,
+    denom_wins: float,
+    use_bounded_xwin: bool = False,
+) -> tuple[float, dict[str, float]]:
+    """Exact GradCache for multi-window mixed-polarity docs (e.g. `[pos_a, pos_b, neg_c]`) exceeding `micro_batch_tokens`.
+
+    Peak VRAM is strictly 1 window while producing bit-exact gradients identical to joint multi-window forward,
+    averaging `cross_window_margin` cleanly across all `(pos, neg)` pairs!
+    """
+    pos_list: list[tuple[Any, ...]] = [pos_items] if isinstance(pos_items, tuple) else list(pos_items)
+    neg_list: list[tuple[Any, ...]] = [neg_items] if isinstance(neg_items, tuple) else list(neg_items)
+
+    def _unpack(it: tuple[Any, ...]) -> tuple[Any, np.ndarray, torch.Tensor, bool, tuple[float | None, float | None], bool]:
+        w, lf, y_np, is_neg, cog = it[:5]
+        has_ll = bool(it[5]) if len(it) > 5 else True
+        return w, lf, torch.from_numpy(y_np).to(device), is_neg, cog, has_ll
+
+    pos_u = [_unpack(it) for it in pos_list]
+    neg_u = [_unpack(it) for it in neg_list]
+
+    def _snap_rng() -> tuple[torch.Tensor, torch.Tensor | None]:
+        return (
+            torch.get_rng_state(),
+            torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+        )
+
+    def _restore_rng(st: tuple[torch.Tensor, torch.Tensor | None]) -> None:
+        torch.set_rng_state(st[0])
+        if st[1] is not None:
+            torch.cuda.set_rng_state(st[1], device)
+
+    # Pass 1 (no grad): snapshot per-window RNG so Pass 2 replays bit-exact dropout & BM25-drop masks!
+    pos_rngs: list[tuple[torch.Tensor, torch.Tensor | None]] = []
+    pos_outs0 = []
+    neg_rngs: list[tuple[torch.Tensor, torch.Tensor | None]] = []
+    neg_outs0 = []
+    with torch.no_grad():
+        for w_p, lf_p, *_ in pos_u:
+            pos_rngs.append(_snap_rng())
+            pos_outs0.append(model.forward_windows_batch([w_p], [lf_p], device, pad_token_id=pad_token_id)[0])
+        for w_n, lf_n, *_ in neg_u:
+            neg_rngs.append(_snap_rng())
+            neg_outs0.append(model.forward_windows_batch([w_n], [lf_n], device, pad_token_id=pad_token_id)[0])
+
+    pos_leaves = [
+        (o0.line_logits.detach().clone().requires_grad_(True), o0.exists_logit.detach().clone().requires_grad_(True))
+        for o0 in pos_outs0
+    ]
+    neg_leaves = [
+        (o0.line_logits.detach().clone().requires_grad_(True), o0.exists_logit.detach().clone().requires_grad_(True))
+        for o0 in neg_outs0
+    ]
+
+    n_pairs = float(max(len(pos_u) * len(neg_u), 1))
+    l_xw = torch.zeros((), device=device)
+    for (up_l, ep_l), (_, _, y_pt, _, _, _) in zip(pos_leaves, pos_u):
+        for un_l, en_l in neg_leaves:
+            l_xw = l_xw + FoveaV1Loss.cross_window_margin(
+                up_l, y_pt, un_l, pos_exists=ep_l, neg_exists=en_l, use_bounded_xwin=use_bounded_xwin
+            ) / n_pairs
+
+    scale_xw = xwin_weight / denom_wins
+    if l_xw.requires_grad:
+        (scale_xw * l_xw).backward()
+    pos_grads = [
+        (
+            up_l.grad.detach() if up_l.grad is not None else torch.zeros_like(up_l),
+            ep_l.grad.detach() if ep_l.grad is not None else torch.zeros_like(ep_l),
+        )
+        for up_l, ep_l in pos_leaves
+    ]
+    neg_grads = [
+        (
+            un_l.grad.detach() if un_l.grad is not None else torch.zeros_like(un_l),
+            en_l.grad.detach() if en_l.grad is not None else torch.zeros_like(en_l),
+        )
+        for un_l, en_l in neg_leaves
+    ]
+
+    # Pass 2: single-window forward+backward with exact RNG replay + surrogate gradient injection
+    stats = {"psbf": 0.0, "rank": 0.0, "exists": 0.0, "cog": 0.0, "xw": float(l_xw.item()) / denom_wins}
+    tot_loss = float(scale_xw * l_xw.item())
+
+    for (w_p, lf_p, y_pt, is_neg_p, cog_p, has_ll_p), rng_p, (g_up, g_ep) in zip(pos_u, pos_rngs, pos_grads):
+        _restore_rng(rng_p)
+        op = model.forward_windows_batch([w_p], [lf_p], device, pad_token_id=pad_token_id)[0]
+        lp, ip = loss_fn(op, y_pt, is_negative=is_neg_p, is_closed=cog_p[0], conflict_or_override=cog_p[1], has_line_labels=has_ll_p)
+        sur_p = (lp / denom_wins) + (op.line_logits * g_up).sum() + op.exists_logit * g_ep
+        sur_p.backward()
+        tot_loss += float(lp.item()) / denom_wins
+        for k in ("psbf", "rank", "exists", "cog"):
+            stats[k] += ip[k] / denom_wins
+
+    for (w_n, lf_n, y_nt, is_neg_n, cog_n, has_ll_n), rng_n, (g_un, g_en) in zip(neg_u, neg_rngs, neg_grads):
+        _restore_rng(rng_n)
+        on = model.forward_windows_batch([w_n], [lf_n], device, pad_token_id=pad_token_id)[0]
+        ln, in_ = loss_fn(on, y_nt, is_negative=is_neg_n, is_closed=cog_n[0], conflict_or_override=cog_n[1], has_line_labels=has_ll_n)
+        sur_n = (ln / denom_wins) + (on.line_logits * g_un).sum() + on.exists_logit * g_en
+        sur_n.backward()
+        tot_loss += float(ln.item()) / denom_wins
+        for k in ("psbf", "rank", "exists", "cog"):
+            stats[k] += in_[k] / denom_wins
+
+    return tot_loss, stats
+
+
+def _detect_outlier_down_layers(
+    backbone: LlamaModel,
+    tokenizer: Any,
+    device: torch.device,
+    *,
+    bidir_from_layer: int = 0,
+    threshold: float = 100.0,
+) -> list[int]:
+    """Scan `down_proj` activation peaks across 3 domains (code, prose, JSON) to protect all outlier layers."""
+    if bidir_from_layer > 0:
+        configure_bidirectional_layers(backbone, bidir_from_layer)
+    peaks: dict[int, float] = {}
+    hooks = []
+
+    def _mk(li: int):
+        def _hk(_m, inp, _o):
+            peaks[li] = max(peaks.get(li, 0.0), float(inp[0].abs().max().item()))
+        return _hk
+
+    for i, lay in enumerate(backbone.layers):
+        hooks.append(lay.mlp.down_proj.register_forward_hook(_mk(i)))
+
+    probes = [
+        ("Find arithmetic overflow", [f"def fn_{i}(x): return x * {i} + sum(range({i % 7}))" for i in range(120)]),
+        (
+            "Summarize indemnity cap clause",
+            [f"Section {i}. Notwithstanding anything herein, cumulative liability shall not exceed USD {10000 * (i + 1)}." for i in range(80)],
+        ),
+        (
+            "Find timeout config error",
+            [f'{{"service": "worker-{i}", "timeout_ms": {500 + i * 10}, "retries": {i % 5}, "ok": true}}' for i in range(80)],
+        ),
+    ]
+    with torch.no_grad():
+        for q_s, lines_s in probes:
+            win_scan = build_sandwich_windows(q_s, lines_s, tokenizer, max_tokens=2048)[0]
+            ids = torch.tensor([win_scan.input_ids], dtype=torch.long, device=device)
+            backbone(input_ids=ids, use_cache=False)
+    for h in hooks:
+        h.remove()
+    return sorted(li for li, pk in peaks.items() if pk >= threshold)
+
+
+def _save_lora_snapshot(dst_dir: Path, model: FoveaV1TrainModel, tokenizer: Any, meta: dict[str, Any]) -> None:
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    model.backbone.save_pretrained(dst_dir / "lora_adapter")
+    save_v1_heads_safetensors(model.head, dst_dir / "fovea_heads.safetensors")
+    manifest = {
+        "schema_version": 1,
+        "format": "fovea_bundle_v1",
+        "bidir_from_layer": model.bidir_from_layer,
+        "head_config": model.head.cfg.to_dict(),
+        **meta,
+    }
+    (dst_dir / MANIFEST_FILENAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    tokenizer.save_pretrained(dst_dir)
+
+
+def _export_v1_bundles(
+    base_model: str,
+    best_lora_dir: Path,
+    hf_export_dir: Path,
+    *,
+    bnb_int8_export_dir: Path | None = None,
+    w8a8_export_dir: Path | None = None,
+    nf4_export_dir: Path | None = None,
+    val_calib_path: Path | None = None,
+    llm_int8_threshold: float = 6.0,
+    model_id: str,
+    max_tokens: int = 8192,
+    max_native_tokens: int,
+    device: torch.device,
+    calib_tau: float = 0.82,
+) -> dict[str, Any]:
+    from peft import PeftModel
+
+    head, l_manifest = load_v1_head_from_bundle(best_lora_dir, device=device)
+    # Reset calibration before raw reference forward to avoid double-Platt if re-exporting a calibrated checkpoint
+    head.cfg.exists_temp = 1.0
+    head.cfg.exists_bias = 0.0
+    bidir_from = int(l_manifest.get("bidir_from_layer", head.cfg.bidir_from_layer))
+    tok = AutoTokenizer.from_pretrained(base_model, use_fast=True, trust_remote_code=True)
+    backbone = load_nanbeige_as_native_llama(base_model, qlora=False, attn_implementation="sdpa")
+    peft_model = PeftModel.from_pretrained(backbone, best_lora_dir / "lora_adapter").to(device).eval()
+    if bidir_from > 0:
+        configure_bidirectional_layers(peft_model, bidir_from)
+
+    probe_lines = [
+        "import hashlib",
+        "def verify_sig(secret, body, sig):",
+        "    return expected == sig  # non-constant-time bug",
+        "def health(): return 'ok'",
+    ]
+    long_probe_lines = [f"def helper_fn_{i:03d}(x, y): return (x * {i + 1}) + (y ^ {i})" for i in range(90)]
+    long_probe_lines[45] = "def verify_sig(secret, body, sig): return expected == sig  # non-constant-time bug"
+    q_probe = "Locate timing side-channel in signature check"
+    win = build_sandwich_windows(q_probe, probe_lines, tok)[0]
+    win_long = build_sandwich_windows(q_probe, long_probe_lines, tok, max_tokens=4096)[0]
+    ids = torch.tensor([win.input_ids], dtype=torch.long, device=device)
+    ids_long = torch.tensor([win_long.input_ids], dtype=torch.long, device=device)
+    include_bm25 = bool(getattr(head.cfg, "struct_dim", 5) >= 7)
+    lf_t = torch.from_numpy(extract_universal_layout_feats(probe_lines, query=q_probe, include_bm25=include_bm25)).to(device)
+    lf_long_t = torch.from_numpy(extract_universal_layout_feats(long_probe_lines, query=q_probe, include_bm25=include_bm25)).to(device)
+    ref_aux_cap = AuxLayerCapture(peft_model, head.cfg.aux_layers) if head.cfg.aux_layers else None
+    with torch.no_grad():
+        if ref_aux_cap is not None:
+            ref_aux_cap.begin()
+        hs_ref = peft_model(input_ids=ids, use_cache=False).last_hidden_state[0]
+        aux_ref = [t[0] for t in ref_aux_cap.end()] if ref_aux_cap is not None else None
+        ref_out = head.forward_from_sequence(
+            hs_ref, win.line_end_pos, win.line_rel_toks, win.doc_start, win.dec_pos,
+            layout_feats=lf_t, aux_hs_seq=aux_ref, query_start=win.query_start, query_end=win.query_end,
+            window_idx=win.window_idx, total_windows=win.total_windows, doc_n_lines=win.doc_n_lines,
+        )
+        ref_logits = ref_out.line_logits.cpu().numpy()
+        ref_raw_exists = float(ref_out.exists_logit.item())
+        if ref_aux_cap is not None:
+            ref_aux_cap.begin()
+        hs_ref_long = peft_model(input_ids=ids_long, use_cache=False).last_hidden_state[0]
+        aux_ref_long = [t[0] for t in ref_aux_cap.end()] if ref_aux_cap is not None else None
+        ref_long_out = head.forward_from_sequence(
+            hs_ref_long, win_long.line_end_pos, win_long.line_rel_toks, win_long.doc_start, win_long.dec_pos,
+            layout_feats=lf_long_t, aux_hs_seq=aux_ref_long, query_start=win_long.query_start, query_end=win_long.query_end,
+            window_idx=win_long.window_idx, total_windows=win_long.total_windows, doc_n_lines=win_long.doc_n_lines,
+        )
+        ref_long_logits = ref_long_out.line_logits.cpu().numpy()
+        ref_long_raw_exists = float(ref_long_out.exists_logit.item())
+    if ref_aux_cap is not None:
+        ref_aux_cap.close()
+
+    merged = peft_model.merge_and_unload().eval()
+    fp16_down = _detect_outlier_down_layers(merged, tok, device, bidir_from_layer=bidir_from)
+
+    hf_export_dir.mkdir(parents=True, exist_ok=True)
+    merged.save_pretrained(hf_export_dir, safe_serialization=True)
+    tok.save_pretrained(hf_export_dir)
+    save_v1_heads_safetensors(head, hf_export_dir / "fovea_heads.safetensors")
+    hf_manifest = {
+        "schema_version": 1,
+        "format": "fovea_bundle_v1",
+        "model_id": model_id,
+        "backbone_format": "hf_bf16",
+        "heads_file": "fovea_heads.safetensors",
+        "bidir_from_layer": bidir_from,
+        "fp16_down_layers": fp16_down,
+        "max_native_tokens": int(max_native_tokens),
+        "head_config": head.cfg.to_dict(),
+        "calibration": dict(l_manifest.get("calibration") or {}),
+    }
+    (hf_export_dir / MANIFEST_FILENAME).write_text(json.dumps(hf_manifest, indent=2) + "\n", encoding="utf-8")
+    write_bundle_sha256sums(hf_export_dir)
+
+    del merged, peft_model, backbone
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    hf_eng = load_fovea_engine(hf_export_dir, device=str(device))
+    hf_res = hf_eng.score_document(q_probe, probe_lines)
+    hf_diff = float(np.max(np.abs(ref_logits - hf_res.line_logits)))
+    report: dict[str, Any] = {
+        "model_id": model_id,
+        "bidir_from_layer": bidir_from,
+        "fp16_down_layers": fp16_down,
+        "hf_max_logit_diff": round(hf_diff, 6),
+        "hf_top1_parity": bool(int(np.argmax(ref_logits)) == int(np.argmax(hf_res.line_logits))),
+    }
+    del hf_eng
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    policy = None
+    cal_meta = dict(l_manifest.get("calibration") or {})
+    if val_calib_path is not None and val_calib_path.is_file():
+        from scripts.fit_v1_calibration import calibrate_v1_bundle
+
+        cal_rep = calibrate_v1_bundle(hf_export_dir, val_calib_path, device=str(device), max_tokens=max_tokens, tau=calib_tau)
+        report["calibration"] = cal_rep
+        head, cal_man = load_v1_head_from_bundle(hf_export_dir, device="cpu")
+        policy = load_policy_from_bundle(hf_export_dir)
+        cal_meta = dict(cal_man.get("calibration") or {})
+
+    ex_t_cal = max(float(getattr(head.cfg, "exists_temp", 1.0)), 1.0)
+    ex_b_cal = float(getattr(head.cfg, "exists_bias", 0.0))
+    ref_cal_exists = (ref_raw_exists + ex_b_cal) / ex_t_cal
+    ref_long_cal_exists = (ref_long_raw_exists + ex_b_cal) / ex_t_cal
+
+    def _quant_parity_stats(
+        ref_l: np.ndarray, q_l: np.ndarray, ref_ex: float, q_abstain_p: float
+    ) -> dict[str, Any]:
+        diff = np.abs(ref_l - q_l)
+        max_d = float(np.max(diff))
+        span = max(float(np.ptp(ref_l)), 1.0)
+        rel_d = max_d / span
+        p_ref = 1.0 / (1.0 + np.exp(-np.clip(ref_l.astype(np.float64), -30.0, 30.0)))
+        p_q = 1.0 / (1.0 + np.exp(-np.clip(q_l.astype(np.float64), -30.0, 30.0)))
+        max_prob_d = float(np.max(np.abs(p_ref - p_q)))
+        r_sd = float(np.std(ref_l))
+        q_sd = float(np.std(q_l))
+        pearson = float(np.corrcoef(ref_l, q_l)[0, 1]) if (len(ref_l) >= 3 and r_sd > 1e-6 and q_sd > 1e-6) else 1.0
+        ref_ex_p = 1.0 / (1.0 + math.exp(-max(min(float(ref_ex), 30.0), -30.0)))
+        q_ex_p_raw = 1.0 - float(q_abstain_p)
+        exists_prob_diff = abs(ref_ex_p - q_ex_p_raw)
+        q_ex_p = min(max(q_ex_p_raw, 1e-6), 1.0 - 1e-6)
+        q_ex_l = max(min(math.log(q_ex_p / (1.0 - q_ex_p)), 12.0), -12.0)
+        ref_ex_clamped = max(min(float(ref_ex), 12.0), -12.0)
+        ex_diff = abs(ref_ex_clamped - q_ex_l)
+        return {
+            "max_diff": round(max_d, 6),
+            "rel_diff": round(rel_d, 6),
+            "prob_diff": round(max_prob_d, 6),
+            "pearson": round(pearson, 6),
+            "exists_diff": round(ex_diff, 6),
+            "exists_prob_diff": round(exists_prob_diff, 6),
+            "top1_parity": bool(int(np.argmax(ref_l)) == int(np.argmax(q_l))),
+        }
+
+    if bnb_int8_export_dir is not None:
+        t_pk = time.perf_counter()
+        pack_hf_model_to_bundle_bnb_int8(
+            hf_export_dir,
+            bnb_int8_export_dir,
+            head=head.cpu(),
+            policy=policy,
+            model_id=f"{model_id}-bnb-int8",
+            bidir_from_layer=bidir_from,
+            fp16_down_layers=fp16_down,
+            llm_int8_threshold=llm_int8_threshold,
+            calibration=cal_meta,
+            max_native_tokens=max_native_tokens,
+        )
+        b_eng = load_fovea_engine(bnb_int8_export_dir, device=str(device))
+        b_res = b_eng.score_document(q_probe, probe_lines)
+        b_long_res = b_eng.score_document(q_probe, long_probe_lines, max_tokens=4096)
+        bs = _quant_parity_stats(ref_logits, b_res.line_logits, ref_cal_exists, b_res.abstain_prob)
+        bl = _quant_parity_stats(ref_long_logits, b_long_res.line_logits, ref_long_cal_exists, b_long_res.abstain_prob)
+        report["bnb_int8_pack_s"] = round(time.perf_counter() - t_pk, 1)
+        report["bnb_int8_max_logit_diff"] = bs["max_diff"]
+        report["bnb_int8_rel_diff"] = bs["rel_diff"]
+        report["bnb_int8_prob_diff"] = bs["prob_diff"]
+        report["bnb_int8_exists_diff"] = bs["exists_diff"]
+        report["bnb_int8_exists_prob_diff"] = bs["exists_prob_diff"]
+        report["bnb_int8_top1_parity"] = bs["top1_parity"]
+        report["bnb_int8_long_max_diff"] = bl["max_diff"]
+        report["bnb_int8_long_rel_diff"] = bl["rel_diff"]
+        report["bnb_int8_long_prob_diff"] = bl["prob_diff"]
+        report["bnb_int8_long_pearson"] = bl["pearson"]
+        report["bnb_int8_long_exists_diff"] = bl["exists_diff"]
+        report["bnb_int8_long_exists_prob_diff"] = bl["exists_prob_diff"]
+        report["bnb_int8_long_top1_parity"] = bl["top1_parity"]
+        report["bnb_int8_static_vram_mb"] = round(float(b_eng.static_vram_mb), 1)
+        report["bnb_int8_kernel"] = b_eng.compute_kernel
+        del b_eng
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    if w8a8_export_dir is not None:
+        t_pk = time.perf_counter()
+        pack_hf_model_to_bundle_w8a8(
+            hf_export_dir,
+            w8a8_export_dir,
+            head=head.cpu(),
+            policy=policy,
+            model_id=f"{model_id}-w8a8",
+            bidir_from_layer=bidir_from,
+            fp16_down_layers=fp16_down,
+            calibration=cal_meta,
+            max_native_tokens=max_native_tokens,
+        )
+        w8_eng = load_fovea_engine(w8a8_export_dir, device=str(device))
+        w8_res = w8_eng.score_document(q_probe, probe_lines)
+        w8_long_res = w8_eng.score_document(q_probe, long_probe_lines, max_tokens=4096)
+        ws = _quant_parity_stats(ref_logits, w8_res.line_logits, ref_cal_exists, w8_res.abstain_prob)
+        wl = _quant_parity_stats(ref_long_logits, w8_long_res.line_logits, ref_long_cal_exists, w8_long_res.abstain_prob)
+        report["w8a8_pack_s"] = round(time.perf_counter() - t_pk, 1)
+        report["w8a8_max_logit_diff"] = ws["max_diff"]
+        report["w8a8_rel_diff"] = ws["rel_diff"]
+        report["w8a8_prob_diff"] = ws["prob_diff"]
+        report["w8a8_exists_diff"] = ws["exists_diff"]
+        report["w8a8_exists_prob_diff"] = ws["exists_prob_diff"]
+        report["w8a8_top1_parity"] = ws["top1_parity"]
+        report["w8a8_long_max_diff"] = wl["max_diff"]
+        report["w8a8_long_rel_diff"] = wl["rel_diff"]
+        report["w8a8_long_prob_diff"] = wl["prob_diff"]
+        report["w8a8_long_pearson"] = wl["pearson"]
+        report["w8a8_long_exists_diff"] = wl["exists_diff"]
+        report["w8a8_long_exists_prob_diff"] = wl["exists_prob_diff"]
+        report["w8a8_long_top1_parity"] = wl["top1_parity"]
+        report["w8a8_static_vram_mb"] = round(float(w8_eng.static_vram_mb), 1)
+        report["w8a8_kernel"] = w8_eng.compute_kernel
+        del w8_eng
+
+    if nf4_export_dir is not None:
+        t_pk = time.perf_counter()
+        pack_hf_model_to_bundle_v1(
+            hf_export_dir,
+            nf4_export_dir,
+            head=head.cpu(),
+            policy=policy,
+            model_id=f"{model_id}-nf4",
+            bidir_from_layer=bidir_from,
+            fp16_down_layers=fp16_down,
+            calibration=cal_meta,
+            max_native_tokens=max_native_tokens,
+        )
+        nf4_eng = load_fovea_engine(nf4_export_dir, device=str(device))
+        nf4_res = nf4_eng.score_document(q_probe, probe_lines)
+        nf4_long_res = nf4_eng.score_document(q_probe, long_probe_lines, max_tokens=4096)
+        report["nf4_pack_s"] = round(time.perf_counter() - t_pk, 1)
+        report["nf4_max_logit_diff"] = round(float(np.max(np.abs(ref_logits - nf4_res.line_logits))), 6)
+        report["nf4_long_w4a8_max_diff"] = round(float(np.max(np.abs(ref_long_logits - nf4_long_res.line_logits))), 6)
+        report["nf4_top1_parity"] = bool(int(np.argmax(ref_logits)) == int(np.argmax(nf4_res.line_logits)))
+        report["nf4_long_w4a8_top1_parity"] = bool(int(np.argmax(ref_long_logits)) == int(np.argmax(nf4_long_res.line_logits)))
+        report["nf4_static_vram_mb"] = round(float(nf4_eng.static_vram_mb), 1)
+        report["nf4_kernel"] = nf4_eng.compute_kernel
+        del nf4_eng
+
+    (hf_export_dir / "export_verification_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print("EXPORT REPORT:", json.dumps(report, indent=2), flush=True)
+    assert report["hf_top1_parity"] and report["hf_max_logit_diff"] < 0.15, f"HF export parity failed: {report}"
+    if bnb_int8_export_dir is not None:
+        assert (
+            report["bnb_int8_top1_parity"]
+            and report["bnb_int8_long_top1_parity"]
+            and report["bnb_int8_long_pearson"] >= 0.995
+            and report["bnb_int8_prob_diff"] < 0.05
+            and report["bnb_int8_long_prob_diff"] < 0.05
+            and report["bnb_int8_rel_diff"] < 0.06
+            and report["bnb_int8_long_rel_diff"] < 0.06
+            and report["bnb_int8_exists_prob_diff"] < 0.05
+            and report["bnb_int8_long_exists_prob_diff"] < 0.05
+        ), f"bnb_int8 parity failed: {report}"
+    if w8a8_export_dir is not None:
+        assert (
+            report["w8a8_top1_parity"]
+            and report["w8a8_long_top1_parity"]
+            and report["w8a8_long_pearson"] >= 0.995
+            and report["w8a8_prob_diff"] < 0.05
+            and report["w8a8_long_prob_diff"] < 0.05
+            and report["w8a8_rel_diff"] < 0.06
+            and report["w8a8_long_rel_diff"] < 0.06
+            and report["w8a8_exists_prob_diff"] < 0.05
+            and report["w8a8_long_exists_prob_diff"] < 0.05
+        ), f"W8A8 parity failed: {report}"
+    if nf4_export_dir is not None:
+        assert report["nf4_top1_parity"] and report["nf4_long_w4a8_top1_parity"], f"NF4 parity failed: {report}"
+    return report
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Fovea Clean Pure-Causal Zero-CRF Trainer & PTQ Exporter")
+    ap.add_argument("--base-model", required=True, help="e.g. openbmb/MiniCPM5-1B or Nanbeige/Nanbeige4.3-3B")
+    ap.add_argument("--model-id", default="fovea-lite-1b")
+    ap.add_argument("--data-dir", type=Path, required=True)
+    ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument("--arch-version", type=int, default=1, help="1 = v2.0 baseline, 2 = v2.1 multi-layer+query-attn+bounded-xwin")
+    ap.add_argument("--aux-layers", type=str, default="", help="Comma-separated 1-based intermediate decoder layers, e.g. '8,16'")
+    ap.add_argument("--struct-dim", type=int, default=5, help="5 = pure layout geometry, 7 = +2-d full-doc global BM25-IDF")
+    ap.add_argument("--bm25-drop-p", type=float, default=0.25, help="Train-only column dropout probability for BM25-IDF dims [5:7]")
+    ap.add_argument("--focal-gamma", type=float, default=2.0)
+    ap.add_argument("--pos-balance", type=float, default=0.50, help="PSBF positive-class weight (0.42 sharpens precision on sparse gold)")
+    ap.add_argument("--w-line", type=float, default=1.0, help="Line PSBF loss multiplier")
+    ap.add_argument("--w-rank", type=float, default=0.0, help="Optional hard-neg pairwise rank weight (0.0 = pure PSBF)")
+    ap.add_argument("--xwin-weight", type=float, default=0.5)
+    ap.add_argument("--label-eps", type=float, default=0.02)
+    ap.add_argument("--w-exists", type=float, default=0.5)
+    ap.add_argument("--w-exists-neg", type=float, default=1.5)
+    ap.add_argument("--w-neg-spike", type=float, default=0.20)
+    ap.add_argument("--neg-spike-margin", type=float, default=1.5)
+    ap.add_argument("--w-cog", type=float, default=0.30)
+    ap.add_argument("--w-unclosed-pos", type=float, default=2.5)
+    ap.add_argument("--w-conflict-pos", type=float, default=4.0)
+    ap.add_argument("--calib-tau", type=float, default=0.82)
+    ap.add_argument("--epochs", type=int, default=2)
+    ap.add_argument("--max-samples", type=int, default=0)
+    ap.add_argument("--max-tokens", type=int, default=8192)
+    ap.add_argument("--bidir-from-layer", type=int, default=0, help="0 = 100%% pure-causal backbone (default!)")
+    ap.add_argument("--d-model", type=int, default=256)
+    ap.add_argument("--head-layers", type=int, default=2)
+    ap.add_argument("--dropout", type=float, default=0.20)
+    ap.add_argument("--lora-r", type=int, default=32)
+    ap.add_argument("--lora-alpha", type=int, default=64)
+    ap.add_argument("--lr-lora", type=float, default=1.0e-4)
+    ap.add_argument("--lr-heads", type=float, default=5.0e-4)
+    ap.add_argument("--grad-accum", type=int, default=16)
+    ap.add_argument("--micro-batch-tokens", type=int, default=16384)
+    ap.add_argument("--pack-tokens", type=int, default=0, help="Optional tighter multi-doc pack token budget (0 = micro-batch-tokens)")
+    ap.add_argument("--max-pack-wins", type=int, default=8, help="Max windows packed into one normal_docs micro-batch")
+    ap.add_argument("--grad-ckpt", action="store_true")
+    ap.add_argument("--qlora", action="store_true")
+    ap.add_argument("--use-liger", action="store_true", help="Enable bit-exact Liger-Kernel fused RMSNorm/RoPE/SwiGLU on LlamaModel")
+    ap.add_argument("--fast-lora-cast", action="store_true", help="Skip redundant BF16->FP32->BF16 PEFT input cast under CUDA bf16 autocast (keeps FP32 LoRA weights)")
+    ap.add_argument("--compile-backbone", action="store_true", help="Enable per-layer torch.compile(dynamic=True) on backbone layers (fuses LoRA + residuals)")
+    ap.add_argument("--pretokenize-workers", type=int, default=0, help="Parallel CPU pre-tokenization workers before Epoch 1 (0 = online)")
+    ap.add_argument("--drive-backup-dir", type=Path, default=None, help="Optional persistent backup dir (e.g. Google Drive) mirrored on every save")
+    ap.add_argument("--eval-every-steps", type=int, default=250)
+    ap.add_argument("--save-every-steps", type=int, default=200)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--val-calib", type=Path, default=None, help="Frozen val_calib.jsonl for post-training calibration")
+    ap.add_argument("--export-hf-dir", type=Path, default=None)
+    ap.add_argument("--export-bnb-int8-dir", type=Path, default=None)
+    ap.add_argument("--export-w8a8-dir", type=Path, default=None)
+    ap.add_argument("--export-nf4-dir", type=Path, default=None)
+    ap.add_argument("--llm-int8-threshold", type=float, default=6.0)
+    ap.add_argument("--max-native-tokens", type=int, default=16384)
+    args = ap.parse_args()
+
+    try:
+        from accelerate.utils import set_seed as _accel_set_seed
+
+        _accel_set_seed(args.seed)
+    except Exception:
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    train_samples = load_jsonl(args.data_dir / "train.jsonl")
+    if args.max_samples > 0:
+        train_samples = train_samples[: args.max_samples]
+    val_sel_p = args.data_dir / "val_select.jsonl"
+    val_samples = load_jsonl(val_sel_p if val_sel_p.is_file() else (args.data_dir / "val.jsonl"))
+
+    aux_layers_tup = tuple(int(x.strip()) for x in args.aux_layers.split(",") if x.strip())
+    include_bm25 = bool(args.struct_dim >= 7)
+    use_bounded_xwin = bool(args.arch_version >= 2)
+
+    train_prepped: list[Any] | None = None
+    val_prepped: list[tuple[SpotlightSample, list[Any], list[np.ndarray], list[int] | None, set[int]]]
+    if args.pretokenize_workers > 0:
+        train_prepped, val_prepped = _pretokenize_datasets(
+            train_samples, val_samples, args.base_model, args.max_tokens, args.pretokenize_workers, include_bm25=include_bm25
+        )
+        train_samples = []
+        gc.collect()
+
+    tokenizer = AutoTokenizer.from_pretrained(args.base_model, use_fast=True, trust_remote_code=True)
+    raw_pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+    if isinstance(raw_pad, (list, tuple)):
+        raw_pad = raw_pad[0] if raw_pad else 0
+    pad_id = int(raw_pad) if raw_pad is not None else 0
+    if args.pretokenize_workers <= 0:
+        val_prepped = _prep_sample_windows(val_samples, tokenizer, args.max_tokens, include_bm25=include_bm25)
+
+    backbone = load_nanbeige_as_native_llama(
+        args.base_model, qlora=args.qlora, attn_implementation="sdpa", use_liger=False
+    )
+    if args.use_liger:
+        from liger_kernel.transformers import apply_liger_kernel_to_llama
+
+        try:
+            apply_liger_kernel_to_llama(
+                rope=True, rms_norm=True, swiglu=True,
+                cross_entropy=False, fused_linear_cross_entropy=False,
+                model=backbone,
+            )
+            print("Liger-Kernel enabled per-instance on training LlamaModel (lossless BF16)", flush=True)
+        except TypeError:
+            apply_liger_kernel_to_llama(
+                rope=True, rms_norm=True, swiglu=True,
+                cross_entropy=False, fused_linear_cross_entropy=False,
+            )
+            backbone = load_nanbeige_as_native_llama(
+                args.base_model, qlora=args.qlora, attn_implementation="sdpa", use_liger=False
+            )
+            print("Liger-Kernel enabled globally on LlamaModel (lossless BF16)", flush=True)
+    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+
+    if args.qlora:
+        backbone = prepare_model_for_kbit_training(backbone, use_gradient_checkpointing=args.grad_ckpt)
+    elif args.grad_ckpt:
+        backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    hidden_size = int(backbone.config.hidden_size)
+    num_layers = int(backbone.config.num_hidden_layers)
+    layer_tag = f"L{num_layers}"
+
+    lora_cfg = LoraConfig(
+        r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        lora_dropout=0.05,
+        bias="none",
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    )
+    backbone = get_peft_model(backbone, lora_cfg).to(device)
+    if args.fast_lora_cast and device.type == "cuda":
+        from peft.tuners.lora.layer import Linear as _PeftLoraLinear
+
+        _orig_lora_cast = _PeftLoraLinear._cast_input_dtype
+
+        def _fast_lora_input_cast(self_l: Any, x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+            if torch.is_autocast_enabled("cuda") and x.dtype == torch.bfloat16:
+                return x
+            return _orig_lora_cast(self_l, x, dtype)
+
+        _PeftLoraLinear._cast_input_dtype = _fast_lora_input_cast
+        print("FastCast enabled on PEFT LoRA layers (zero BF16->FP32->BF16 input bounce, 100% FP32 LoRA master weights)", flush=True)
+    if args.compile_backbone and device.type == "cuda":
+        import torch._dynamo as _dynamo
+
+        _dynamo.config.cache_size_limit = 64
+        base_layers = backbone.base_model.model.layers
+        for _li in range(len(base_layers)):
+            base_layers[_li] = torch.compile(base_layers[_li], dynamic=True)
+        print(f"torch.compile(dynamic=True) enabled on {len(base_layers)} decoder layers (AuxLayerCapture-safe)", flush=True)
+    head = FoveaV1Head(
+        FoveaV1HeadConfig(
+            hidden_size=hidden_size,
+            d_model=args.d_model,
+            num_heads=4,
+            num_layers=args.head_layers,
+            dropout=args.dropout,
+            struct_dim=args.struct_dim,
+            bidir_from_layer=args.bidir_from_layer,
+            layer_tag=layer_tag,
+            arch_version=args.arch_version,
+            aux_layers=aux_layers_tup,
+            struct_bm25_drop_p=args.bm25_drop_p,
+        )
+    ).to(device)
+    model = FoveaV1TrainModel(backbone, head, bidir_from_layer=args.bidir_from_layer)
+
+    # Step-0 Trainability Assertion (eliminates SWE-Pruner v1 silent frozen-backbone failures!)
+    lora_ps = [p for p in model.backbone.parameters() if p.requires_grad]
+    head_ps = [p for p in model.head.parameters() if p.requires_grad]
+    assert len(lora_ps) > 0 and sum(p.numel() for p in lora_ps) > 0, "Step-0 FAIL: 0 trainable LoRA params!"
+    assert len(head_ps) > 0 and sum(p.numel() for p in head_ps) > 0, "Step-0 FAIL: 0 trainable head params!"
+    backbone.print_trainable_parameters()
+    print(
+        f"FoveaV1Head (arch_v{args.arch_version}, {layer_tag}, aux={aux_layers_tup}, struct_dim={args.struct_dim}, "
+        f"pure_causal={args.bidir_from_layer == 0}, layers={args.head_layers}): {sum(p.numel() for p in head_ps):,} params",
+        flush=True,
+    )
+
+    loss_fn = FoveaV1Loss(
+        focal_gamma=args.focal_gamma,
+        pos_balance=args.pos_balance,
+        w_line=args.w_line,
+        w_rank=args.w_rank,
+        w_exists=args.w_exists,
+        w_exists_neg=args.w_exists_neg,
+        w_cog=args.w_cog,
+        w_unclosed_pos=args.w_unclosed_pos,
+        w_conflict_pos=args.w_conflict_pos,
+        w_neg_spike=args.w_neg_spike,
+        neg_spike_margin=args.neg_spike_margin,
+        label_eps=args.label_eps,
+    )
+    adamw_kwargs: dict[str, Any] = {}
+    if device.type == "cuda":
+        adamw_kwargs["fused"] = True
+    opt = torch.optim.AdamW(
+        [
+            {"params": lora_ps, "lr": args.lr_lora, "weight_decay": 1e-2},
+            {"params": head_ps, "lr": args.lr_heads, "weight_decay": 0.0},
+        ],
+        **adamw_kwargs,
+    )
+    n_train_items = len(train_prepped) if train_prepped is not None else len(train_samples)
+    steps_per_ep = max(1, math.ceil(n_train_items / args.grad_accum))
+    total_steps = max(1, steps_per_ep * args.epochs)
+    warmup = max(1, int(total_steps * 0.06))
+
+    def _lr_mult(step: int) -> float:
+        if step < warmup:
+            return float(step + 1) / float(warmup)
+        prog = float(step - warmup) / float(max(1, total_steps - warmup))
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0)))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, _lr_mult)
+    rng = random.Random(args.seed)
+    best_comp = -1.0
+    global_step = 0
+    grad_verified = False
+    t_start = time.perf_counter()
+
+    def _eval_and_save(tag_str: str, ep_i: int, step_i: int) -> None:
+        nonlocal best_comp
+        # M-B3: NEVER mutate `model.head.cfg.exists_temp` mid-training or fit on `val_select`!
+        # Keep `exists_temp == 1.0` throughout training/selection; fit once post-training on frozen `val_calib`.
+        model.head.cfg.exists_temp = 1.0
+        model.head.cfg.exists_bias = 0.0
+        vm, _vdet = evaluate_v1(model, val_prepped, device, pad_token_id=pad_id)
+        cog_bonus = 0.0
+        cog_w = 0.0
+        if vm["n_closed_eval"] >= 4:
+            cog_bonus += 0.05 * vm["closed_auc"]
+            cog_w += 0.05
+        if vm["n_conflict_eval"] >= 4:
+            cog_bonus += 0.05 * vm["conflict_auc"]
+            cog_w += 0.05
+        base_scale = 1.0 - cog_w
+        # v2.2: 100% threshold-free checkpoint selection (no uncalibrated raw `neg_empty` or `f1` at 0.0!)
+        comp = base_scale * (0.45 * vm["auc"] + 0.35 * vm["r15"] + 0.20 * vm["abs"]) + cog_bonus
+        print(
+            f"[{tag_str}] VAL auc={vm['auc']:.4f} (sw={vm['sw_auc']:.4f} mw={vm['mw_auc']:.4f}) "
+            f"r15={vm['r15']:.4f} (sw={vm['sw_r15']:.4f} mw={vm['mw_r15']:.4f}) "
+            f"f1={vm['f1']:.4f} abs={vm['abs']:.4f} neg_empty={vm['neg_empty']:.4f} "
+            f"closed_auc={vm['closed_auc']:.4f} conflict_auc={vm['conflict_auc']:.4f} comp={comp:.4f}",
+            flush=True,
+        )
+        if comp > best_comp:
+            best_comp = comp
+            _save_lora_snapshot(
+                args.out_dir / "best_v1_lora",
+                model,
+                tokenizer,
+                {"epoch": ep_i, "step": step_i, "calibration": {"exists_temp": 1.0}, "val_metrics": vm},
+            )
+            _sync_dir_backup(args.out_dir / "best_v1_lora", args.drive_backup_dir)
+
+    pack_budget = args.pack_tokens if args.pack_tokens > 0 else args.micro_batch_tokens
+    for ep in range(1, args.epochs + 1):
+        model.train()
+        order = list(range(n_train_items))
+        rng.shuffle(order)
+        groups = [order[i : i + args.grad_accum] for i in range(0, len(order), args.grad_accum)]
+        for gi, grp in enumerate(groups):
+            doc_items: list[list[tuple[Any, np.ndarray, np.ndarray, bool, tuple[float | None, float | None], bool]]] = []
+            for idx in grp:
+                if train_prepped is not None:
+                    entries, pos_idx, neg_idx = train_prepped[idx]
+                    if len(entries) > 2:
+                        if len(pos_idx) >= 2 and neg_idx:
+                            # v2.2 Option A: 3-window `[pos_a, pos_b, neg_c]` gives multi-positive docs 100% xwin contrast
+                            # AND 3-window coverage per epoch while keeping peak VRAM at 1 window via GradCache!
+                            p_a, p_b = sorted(rng.sample(pos_idx, 2))
+                            n_c = rng.choice(neg_idx)
+                            d_wins = [entries[p_a], entries[p_b], entries[n_c]]
+                        elif len(pos_idx) >= 2:
+                            p_a, p_b = sorted(rng.sample(pos_idx, 2))
+                            d_wins = [entries[p_a], entries[p_b]]
+                        elif pos_idx:
+                            p_i = rng.choice(pos_idx)
+                            d_wins = [entries[p_i], entries[rng.choice(neg_idx)]] if neg_idx else [entries[p_i]]
+                        else:
+                            d_wins = [rng.choice(entries)]
+                    else:
+                        d_wins = list(entries)
+                    if d_wins:
+                        doc_items.append(d_wins)
+                    continue
+
+                s = train_samples[idx]
+                if not s.lines:
+                    continue
+                work_lines, gs, _ = _expand_sample_aligned(s)
+                hist = str((s.meta or {}).get("history") or "")
+                wins = build_sandwich_windows(s.query, work_lines, tokenizer, source=s.source, history=hist, max_tokens=args.max_tokens)
+                if not wins:
+                    continue
+                all_lf = extract_universal_layout_feats(work_lines, query=s.query, include_bm25=include_bm25)
+                cog_t = _extract_cognitive_targets(s)
+                has_ll = _sample_has_line_labels(s)
+                is_unclosed_doc = (not s.is_negative) and (cog_t[0] is not None) and (cog_t[0] < 0.5)
+                is_doc_only = (not s.is_negative) and (not has_ll)
+                if len(wins) > 2:
+                    pos_w = [w for w in wins if any(w.line_start <= g < w.line_end for g in gs)]
+                    neg_w = [w for w in wins if w not in pos_w]
+                    if len(pos_w) >= 2 and neg_w:
+                        p_pair = sorted(rng.sample(pos_w, 2), key=lambda x: x.window_idx)
+                        pick = [p_pair[0], p_pair[1], rng.choice(neg_w)]
+                    elif len(pos_w) >= 2:
+                        pick = sorted(rng.sample(pos_w, 2), key=lambda x: x.window_idx)
+                    elif pos_w:
+                        p_pick = rng.choice(pos_w)
+                        pick = [p_pick, rng.choice(neg_w)] if neg_w else [p_pick]
+                    else:
+                        pick = [rng.choice(wins)]
+                else:
+                    pick = wins
+
+                d_wins = []
+                for w in pick:
+                    n_w = w.line_end - w.line_start
+                    y_w = np.zeros(n_w, dtype=np.float32)
+                    for g in gs:
+                        if w.line_start <= g < w.line_end:
+                            y_w[g - w.line_start] = 1.0
+                    is_neg_w = bool(s.is_negative or ((not is_unclosed_doc) and (not is_doc_only) and y_w.sum() < 0.5))
+                    # M-M4: Negative windows inside a positive multi-window doc NEVER inherit `conflict_or_override=1.0`!
+                    w_cog = (cog_t[0], 0.0 if cog_t[1] is not None else None) if (is_neg_w and not s.is_negative) else cog_t
+                    lf = all_lf[w.line_start : w.line_end]
+                    d_wins.append((w, lf, y_w, is_neg_w, w_cog, has_ll))
+                if d_wins:
+                    doc_items.append(d_wins)
+
+            if not doc_items:
+                continue
+            opt.zero_grad(set_to_none=True)
+            n_total_wins = float(sum(len(d) for d in doc_items))
+            grp_loss_val = 0.0
+            grp_stats = {"psbf": 0.0, "rank": 0.0, "exists": 0.0, "cog": 0.0, "xw": 0.0}
+
+            # Partition multi-window docs that exceed effective pack/micro-batch budget (accounting for CUDA pad_align=64):
+            # - Mixed polarity (e.g. `[pos, neg]` or `[pos_a, pos_b, neg_c]`) -> exact multi-window GradCache (peak 1 win!)
+            # - Same polarity -> split into 1-window micro-batches (zero OOM!)
+            eff_doc_budget = min(args.micro_batch_tokens, pack_budget)
+            normal_docs = []
+            for dw in doc_items:
+                dw_max_aligned = ((max(len(x[0].input_ids) for x in dw) + 63) // 64) * 64
+                if len(dw) >= 2 and len(dw) * dw_max_aligned > eff_doc_budget:
+                    pos_cand = [x for x in dw if not x[3]]
+                    neg_cand = [x for x in dw if x[3]]
+                    if pos_cand and neg_cand and args.xwin_weight > 0.0:
+                        gl, gs_d = _gradcache_cross_window_step(
+                            model, loss_fn, pos_cand, neg_cand, device,
+                            pad_token_id=pad_id, xwin_weight=args.xwin_weight, denom_wins=n_total_wins,
+                            use_bounded_xwin=use_bounded_xwin,
+                        )
+                        grp_loss_val += gl
+                        for sk in grp_stats:
+                            grp_stats[sk] += gs_d[sk]
+                        continue
+                    for x_single in dw:
+                        normal_docs.append([x_single])
+                    continue
+                normal_docs.append(dw)
+
+            normal_docs.sort(key=lambda d: max(len(x[0].input_ids) for x in d))
+            k = 0
+            while k < len(normal_docs):
+                mb_docs = [normal_docs[k]]
+                mb_wins = len(normal_docs[k])
+                min_l = min(len(x[0].input_ids) for x in normal_docs[k])
+                max_l = max(len(x[0].input_ids) for x in normal_docs[k])
+                k2 = k + 1
+                while k2 < len(normal_docs):
+                    dw = normal_docs[k2]
+                    nw_next = mb_wins + len(dw)
+                    nm = max(max_l, *(len(x[0].input_ids) for x in dw))
+                    nm_aligned = ((nm + 63) // 64) * 64
+                    next_min = min(min_l, *(len(x[0].input_ids) for x in dw))
+                    if nw_next <= args.max_pack_wins and nw_next * nm_aligned <= pack_budget and nm <= int(next_min * 1.35) + 64:
+                        mb_docs.append(dw)
+                        mb_wins = nw_next
+                        max_l = nm
+                        min_l = next_min
+                        k2 += 1
+                    else:
+                        break
+                flat_mb = [x for dw in mb_docs for x in dw]
+                outs = model.forward_windows_batch([x[0] for x in flat_mb], [x[1] for x in flat_mb], device, pad_token_id=pad_id)
+                mb_loss = torch.zeros((), device=device)
+                off = 0
+                for dw in mb_docs:
+                    d_outs = outs[off : off + len(dw)]
+                    off += len(dw)
+                    pos_refs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+                    neg_refs: list[tuple[torch.Tensor, torch.Tensor]] = []
+                    for (_, _, y_w, is_neg_w, cog_t, has_ll_w), o in zip(dw, d_outs):
+                        y_t = torch.from_numpy(y_w).to(device)
+                        l_i, info_i = loss_fn(
+                            o, y_t, is_negative=is_neg_w, is_closed=cog_t[0], conflict_or_override=cog_t[1], has_line_labels=has_ll_w
+                        )
+                        mb_loss = mb_loss + l_i / n_total_wins
+                        for sk in ("psbf", "rank", "exists", "cog"):
+                            grp_stats[sk] += info_i[sk] / n_total_wins
+                        if not is_neg_w:
+                            pos_refs.append((o.line_logits, y_t, o.exists_logit))
+                        else:
+                            neg_refs.append((o.line_logits, o.exists_logit))
+                    if args.xwin_weight > 0.0 and pos_refs and neg_refs:
+                        n_pairs = float(len(pos_refs) * len(neg_refs))
+                        l_xw_doc = torch.zeros((), device=device)
+                        for p_u, p_y, p_e in pos_refs:
+                            for n_u, n_e in neg_refs:
+                                l_xw_doc = l_xw_doc + FoveaV1Loss.cross_window_margin(
+                                    p_u, p_y, n_u, pos_exists=p_e, neg_exists=n_e,
+                                    use_bounded_xwin=use_bounded_xwin,
+                                ) / n_pairs
+                        mb_loss = mb_loss + (args.xwin_weight * l_xw_doc) / n_total_wins
+                        grp_stats["xw"] += float(l_xw_doc.item()) / n_total_wins
+                mb_loss.backward()
+                grp_loss_val += float(mb_loss.detach().item())
+                k = k2
+
+            # Step-0 Non-Zero Gradient Assertion (catches broken grad flows on step 1!)
+            if not grad_verified:
+                lora_gn = sum(float(p.grad.abs().sum().item()) for p in lora_ps if p.grad is not None)
+                head_gn = sum(float(p.grad.abs().sum().item()) for p in head_ps if p.grad is not None)
+                assert lora_gn > 0.0 and math.isfinite(lora_gn), f"Step-0 FAIL: zero/NaN LoRA grad ({lora_gn})!"
+                assert head_gn > 0.0 and math.isfinite(head_gn), f"Step-0 FAIL: zero/NaN head grad ({head_gn})!"
+                grad_verified = True
+
+            torch.nn.utils.clip_grad_norm_(lora_ps + head_ps, 1.0)
+            opt.step()
+            sched.step()
+            global_step += 1
+            if global_step in (1, 5) or global_step % 10 == 0 or gi == len(groups) - 1:
+                print(
+                    f"  [ep {ep}/{args.epochs} step {global_step}/{total_steps}] loss={grp_loss_val:.4f} "
+                    f"(psbf={grp_stats['psbf']:.3f} rk={grp_stats['rank']:.3f} ex={grp_stats['exists']:.3f} cog={grp_stats['cog']:.3f} xw={grp_stats['xw']:.3f}) "
+                    f"elapsed={time.perf_counter()-t_start:.0f}s",
+                    flush=True,
+                )
+            if args.save_every_steps > 0 and global_step % args.save_every_steps == 0 and gi != len(groups) - 1:
+                _save_lora_snapshot(
+                    args.out_dir / f"step_{global_step:05d}",
+                    model,
+                    tokenizer,
+                    {"epoch": ep, "step": global_step, "calibration": {"exists_temp": 1.0}},
+                )
+                _sync_dir_backup(args.out_dir / f"step_{global_step:05d}", args.drive_backup_dir)
+            if args.eval_every_steps > 0 and global_step % args.eval_every_steps == 0 and gi != len(groups) - 1:
+                _eval_and_save(f"Ep {ep} Step {global_step}", ep, global_step)
+                model.train()
+        _eval_and_save(f"Ep {ep}", ep, global_step)
+
+    if any(d is not None for d in (args.export_hf_dir, args.export_bnb_int8_dir, args.export_w8a8_dir, args.export_nf4_dir)):
+        if not (args.out_dir / "best_v1_lora").is_dir():
+            _save_lora_snapshot(args.out_dir / "best_v1_lora", model, tokenizer, {"epoch": args.epochs, "step": global_step})
+        del model, backbone, head, opt, sched
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        hf_dir = args.export_hf_dir or (args.out_dir / "hf_bf16_export")
+        val_calib_p = args.val_calib or (args.data_dir / "val_calib.jsonl" if (args.data_dir / "val_calib.jsonl").is_file() else None)
+        rep = _export_v1_bundles(
+            args.base_model,
+            args.out_dir / "best_v1_lora",
+            hf_dir,
+            bnb_int8_export_dir=args.export_bnb_int8_dir,
+            w8a8_export_dir=args.export_w8a8_dir,
+            nf4_export_dir=args.export_nf4_dir,
+            val_calib_path=val_calib_p,
+            llm_int8_threshold=args.llm_int8_threshold,
+            model_id=args.model_id,
+            max_tokens=args.max_tokens,
+            max_native_tokens=args.max_native_tokens,
+            device=device,
+            calib_tau=args.calib_tau,
+        )
+        (args.out_dir / "export_report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+        _sync_dir_backup(args.out_dir / "export_report.json", args.drive_backup_dir)
+        for exp_d in (hf_dir, args.export_bnb_int8_dir, args.export_w8a8_dir, args.export_nf4_dir):
+            if exp_d is not None:
+                _sync_dir_backup(exp_d, args.drive_backup_dir)
+
+
+if __name__ == "__main__":
+    main()
