@@ -49,6 +49,17 @@ from fovea.prompt import expand_long_lines
 _LINE_NUM_PREFIX_RE = re.compile(r"^\s*\d+\s*[:|\t]")
 _TEMPLATE_MARKERS = ("DEPRECATED:", "SUPERSEDED:", "OVERRIDE:", "[VERSION", "=== DOCUMENT", "--- FILE")
 _BOILERPLATE_LINE_RE = re.compile(r"^\s*(?:\[File:[^\]]*\]|\[Document[^\]]*\]|===+|---+|```.*)?\s*$")
+_POST_EDIT_BODY_RE = re.compile(
+    r"(?:File updated\.\s+Please review the changes|Changes applied successfully|"
+    r"Successfully replaced\s+\d+|The file .+ has been edited)",
+    re.IGNORECASE,
+)
+_POST_EDIT_HIST_RE = re.compile(
+    r"(?:bash(?:_terminal)?\(\s*(?:cd\s+[^;)]*[;&]\s*)?(?:edit|replace|create|insert|apply_patch|delete_file)\b|"
+    r"\bstr_replace_editor\(\s*(?:str_replace|create|insert|insert_line|undo_edit)\b|"
+    r"\b(?:edit_file|write_file|apply_patch|replace_file)\()",
+    re.IGNORECASE,
+)
 
 
 def _sample_cognitive(s: FoveaSample) -> dict[str, int]:
@@ -151,6 +162,7 @@ def audit_dataset(
     pilot_mode: bool = False,
     expected_domains: list[str] | None = None,
     min_per_expected_domain: int = 10,
+    min_conflict_domains: int = 3,
 ) -> dict[str, Any]:
     """Run all 15 red-light dataset gates (`G-01..G-15`) and return structured pass/fail report."""
     gates: dict[str, dict[str, Any]] = {}
@@ -171,6 +183,20 @@ def audit_dataset(
         )
         if not ok:
             g01_fails.append((s.sample_id, reason))
+            continue
+        q_repo = str(meta.get("query_repo") or "").strip()
+        if q_repo:
+            ok_qr, reason_qr = qreg.check_sample(
+                full_text="",
+                query=s.query,
+                repo=q_repo,
+                doc_id=str(meta.get("query_inst_id") or s.sample_id),
+                source_dataset=str(meta.get("source_dataset") or ""),
+                domain=s.domain,
+                source=s.source,
+            )
+            if not ok_qr:
+                g01_fails.append((s.sample_id, f"query_repo:{reason_qr}"))
     gates["G-01_zero_leakage"] = {
         "pass": len(g01_fails) == 0,
         "n_leaked": len(g01_fails),
@@ -502,7 +528,7 @@ def audit_dataset(
             (code_neg_r >= (0.10 if pilot_mode else 0.15) if code_s else True)
             and (noncode_neg_r >= (0.08 if pilot_mode else 0.12) if noncode_s else True)
             and len(uncl_doms) >= (1 if pilot_mode else 4)
-            and len(cf_doms) >= (1 if pilot_mode else 3)
+            and len(cf_doms) >= (1 if pilot_mode else int(min_conflict_domains))
         ),
         "code_cli_neg_frac": round(code_neg_r, 4),
         "non_code_neg_frac": round(noncode_neg_r, 4),
@@ -510,16 +536,19 @@ def audit_dataset(
         "n_conflict_domains": len(cf_doms),
     }
 
-    # --- G-14: Cross-split canonical entity (repo + query_repo) + body-prefix8k MD5 + code/CLI exact query disjointness ---
+    # --- G-14: Cross-split canonical entity (repo + query_repo + SEC tickers) + body-prefix8k MD5 + ALL-domain query ---
+    _cjk_re = re.compile(r"[\u4e00-\u9fff]")
+
     def _entity_set(items: list[FoveaSample]) -> set[str]:
         out: set[str] = set()
         for s in items:
             m = s.meta or {}
             ds_s = str(m.get("source_dataset") or "")
+            did_s = str(m.get("doc_id") or s.sample_id)
             out.add(
                 canonical_entity_key(
                     repo=str(m.get("repo") or ""),
-                    doc_id=str(m.get("doc_id") or s.sample_id),
+                    doc_id=did_s,
                     sample_id=s.sample_id,
                     source_dataset=ds_s,
                 )
@@ -534,6 +563,11 @@ def audit_dataset(
                         source_dataset=ds_s,
                     )
                 )
+            # Red-Team Round-2 P0-2 FIX: Decompose composite SEC 10-K doc_ids (`sec10k_GOOGL_NFLX`) into single tickers!
+            if s.domain == "finance_sec" and did_s.lower().startswith("sec10k_"):
+                for tok in did_s[7:].split("_"):
+                    if tok and tok.isalpha() and 1 <= len(tok) <= 6:
+                        out.add(f"sec10k_ticker:{tok.lower()}")
         return out
 
     def _body_md5_set(items: list[FoveaSample]) -> set[str]:
@@ -544,14 +578,17 @@ def audit_dataset(
                 out.add(hashlib.md5(body.encode("utf-8", errors="ignore")).hexdigest())
         return out
 
-    def _code_cli_query_set(items: list[FoveaSample]) -> set[str]:
+    def _all_query_set(items: list[FoveaSample]) -> set[str]:
         out: set[str] = set()
         for s in items:
-            if not _is_code_or_cli(s.domain):
-                continue
-            qn = re.sub(r"\s+", " ", (s.query or "").strip().lower())
-            if len(qn) >= 20:
-                out.add(qn)
+            m = s.meta or {}
+            for raw_q in (s.query, m.get("full_query_orig")):
+                if not raw_q:
+                    continue
+                qn = re.sub(r"\s+", " ", str(raw_q).strip().lower())
+                min_len = 6 if _cjk_re.search(qn) else 16
+                if len(qn) >= min_len:
+                    out.add(qn)
         return out
 
     tr_ent = _entity_set(train_samples)
@@ -567,9 +604,9 @@ def audit_dataset(
     vc_md5 = _body_md5_set(val_calib or [])
     n_body_tears = len(tr_md5 & vs_md5) + len(tr_md5 & vc_md5) + len(vs_md5 & vc_md5)
 
-    tr_ccq = _code_cli_query_set(train_samples)
-    vs_ccq = _code_cli_query_set(val_select or [])
-    vc_ccq = _code_cli_query_set(val_calib or [])
+    tr_ccq = _all_query_set(train_samples)
+    vs_ccq = _all_query_set(val_select or [])
+    vc_ccq = _all_query_set(val_calib or [])
     q_overlap_tr_vs = tr_ccq & vs_ccq
     q_overlap_tr_vc = tr_ccq & vc_ccq
     q_overlap_vs_vc = vs_ccq & vc_ccq
@@ -579,14 +616,26 @@ def audit_dataset(
         "n_entity_tears": n_tears,
         "n_body_prefix8k_tears": n_body_tears,
         "n_code_cli_query_tears": n_ccq_tears,
+        "n_all_domain_query_tears": n_ccq_tears,
         "tr_vs_examples": sorted(overlap_tr_vs)[:5],
         "tr_vc_examples": sorted(overlap_tr_vc)[:5],
         "vs_vc_examples": sorted(overlap_vs_vc)[:5],
         "query_tear_examples": sorted(q_overlap_tr_vs | q_overlap_tr_vc | q_overlap_vs_vc)[:5],
     }
 
-    # --- G-15: Zero post-edit confirmation steps, zero boilerplate-only positives, Line-0 bias cap ---
-    n_post_edit = sum(1 for s in train_samples if bool((s.meta or {}).get("is_post_edit", False)))
+    # --- G-15: Zero post-edit confirmation steps (flag + body receipt + history scan!), zero boilerplate-only, Line-0 cap ---
+    all_checked_g15 = list(train_samples) + list(val_select or ()) + list(val_calib or ())
+    n_post_edit = 0
+    for s in all_checked_g15:
+        m = s.meta or {}
+        if bool(m.get("is_post_edit", False)):
+            n_post_edit += 1
+            continue
+        if _is_code_or_cli(s.domain):
+            head_txt = "\n".join(s.lines[:12])
+            hist_txt = str(m.get("history") or "")
+            if _POST_EDIT_BODY_RE.search(head_txt) or _POST_EDIT_HIST_RE.search(hist_txt):
+                n_post_edit += 1
     n_boilerplate_only = 0
     code_pos_docs = 0
     code_line0_hits = 0
@@ -623,6 +672,7 @@ def main() -> None:
     ap.add_argument("--data-dir", type=Path, required=True)
     ap.add_argument("--quarantine", type=Path, default=None)
     ap.add_argument("--pilot", action="store_true", help="Relax sample-count thresholds for pilot checks")
+    ap.add_argument("--min-conflict-domains", type=int, default=3)
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
 
@@ -631,7 +681,14 @@ def main() -> None:
     vc = load_jsonl(args.data_dir / "val_calib.jsonl") if (args.data_dir / "val_calib.jsonl").is_file() else None
     qreg = QuarantineRegistry.load(args.quarantine) if (args.quarantine and args.quarantine.is_file()) else QuarantineRegistry()
 
-    rep = audit_dataset(tr, val_select=vs, val_calib=vc, quarantine=qreg, pilot_mode=args.pilot)
+    rep = audit_dataset(
+        tr,
+        val_select=vs,
+        val_calib=vc,
+        quarantine=qreg,
+        pilot_mode=args.pilot,
+        min_conflict_domains=args.min_conflict_domains,
+    )
     txt = json.dumps(rep, indent=2, ensure_ascii=False)
     print(txt)
     if args.out:

@@ -56,9 +56,37 @@ SWEBENCH_VERIFIED_REPOS: frozenset[str] = frozenset(
     }
 )
 
+# Historical org/repo aliases for ContextBench-66 & SWE-bench Verified-12 before org transfers/renames (Red-Team P0-1)
+CONTEXTBENCH_RENAMED_REPOS: frozenset[str] = frozenset(
+    {
+        "jlongster/prettier",
+        "vuejs/vue-next",
+        "mui-org/material-ui",
+        "stedolan/jq",
+        "vector-im/element-web",
+        "mitsuhiko/flask",
+        "kennethreitz/requests",
+        "pycqa/pylint",
+        "cdr/code-server",
+        "markphelps/flipt",
+        "tal-tech/go-zero",
+        "visionmedia/express",
+        "mzabriskie/axios",
+        "vitaut/fmt",
+        "fchollet/keras",
+        "hwchase17/langchain",
+        "rich-harris/svelte",
+        "huggingface/pytorch-transformers",
+        "facebook/react-native",
+        "palantir/blueprint",
+    }
+)
+
 # All 61 exact repositories verified in `Contextbench/ContextBench` (`default/train/0.parquet`, 1,136 tasks, 8 languages)
+# plus historical renamed/transferred org aliases above.
 CONTEXTBENCH_REPOS: frozenset[str] = frozenset(
     SWEBENCH_VERIFIED_REPOS
+    | CONTEXTBENCH_RENAMED_REPOS
     | {
         "burntsushi/ripgrep",
         "nodebb/nodebb",
@@ -124,6 +152,22 @@ CONTEXTBENCH_REPO_PREFIXES: tuple[str, ...] = (
 # Catches SWE-bench Verified-12 source paths inside code/tool headers even without leading `/` (D-B3 fix)
 _VERIFIED_CODE_PATH_RE = re.compile(
     r"(?:^|[\s'\"(/\[`])(?:astropy|django|matplotlib|seaborn|flask|requests|xarray|pylint|pytest|sklearn|sphinx|sympy)/[A-Za-z0-9_./-]+\.py\b",
+    re.IGNORECASE,
+)
+
+# Secondary path/module/crate guard for ContextBench-66 (Go modules, Rust crates, owner/repo & owner__repo paths)
+_CB66_PATH_ALTS = sorted(
+    {
+        *(re.escape(r) for r in CONTEXTBENCH_REPOS),
+        *(re.escape(r.replace("/", "__")) for r in CONTEXTBENCH_REPOS),
+        *(re.escape(p) for p in CONTEXTBENCH_REPO_PREFIXES),
+        *(re.escape(p.replace("/", "__")) for p in CONTEXTBENCH_REPO_PREFIXES),
+    },
+    key=len,
+    reverse=True,
+)
+_CONTEXTBENCH_CODE_HINT_RE = re.compile(
+    r"(?:^|[\s'\"(/\[`:@])(?:" + "|".join(_CB66_PATH_ALTS) + r")(?:[A-Za-z0-9_./-]*)",
     re.IGNORECASE,
 )
 
@@ -316,7 +360,7 @@ class QuarantineRegistry:
                 if br.replace("/", "__") in d_low:
                     return False, f"blocked_repo_in_doc_id:{br}"
 
-        # Code/CLI path-hint sweep (catches SWE-bench Verified-12 paths without leading `/`!)
+        # Code/CLI path-hint sweep (catches SWE-bench Verified-12 & ContextBench-66 paths/Go modules/crates!)
         dom_l = domain.lower()
         if (not dom_l) or any(k in dom_l for k in ("code", "cli", "swe", "bash", "diff", "trace")):
             if source and _VERIFIED_CODE_PATH_RE.search(source):
@@ -324,6 +368,11 @@ class QuarantineRegistry:
             m_path = _VERIFIED_CODE_PATH_RE.search(full_text[:20000])
             if m_path:
                 return False, f"blocked_verified_path_in_text:{m_path.group(0).strip()}"
+            if source and _CONTEXTBENCH_CODE_HINT_RE.search(source):
+                return False, f"blocked_cb66_path_in_source:{source[:80]}"
+            m_cb = _CONTEXTBENCH_CODE_HINT_RE.search(full_text[:20000])
+            if m_cb:
+                return False, f"blocked_cb66_path_in_text:{m_cb.group(0).strip()}"
 
         if self.red_13grams or self._red_digests:
             full_q = f"{query}\n{full_text}"
@@ -377,11 +426,12 @@ class QuarantineRegistry:
     def load(cls, path: str | Path) -> "QuarantineRegistry":
         p = Path(path)
         d = json.loads(p.read_text(encoding="utf-8"))
+        # Always union saved lists with current built-in lists so newly added renamed/alias repos take effect!
         reg = cls(
-            blocked_repos=d.get("blocked_repos", CONTEXTBENCH_REPOS),
-            blocked_repo_prefixes=d.get("blocked_repo_prefixes", CONTEXTBENCH_REPO_PREFIXES),
+            blocked_repos=set(d.get("blocked_repos", ())) | set(CONTEXTBENCH_REPOS),
+            blocked_repo_prefixes=set(d.get("blocked_repo_prefixes", ())) | set(CONTEXTBENCH_REPO_PREFIXES),
             blocked_doc_ids=d.get("blocked_doc_ids", ()),
-            blocked_datasets=d.get("blocked_datasets", BLOCKED_HF_DATASETS),
+            blocked_datasets=set(d.get("blocked_datasets", ())) | set(BLOCKED_HF_DATASETS),
         )
         npz_name = d.get("npz_file")
         if npz_name and (p.parent / npz_name).is_file():

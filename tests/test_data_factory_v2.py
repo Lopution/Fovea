@@ -720,6 +720,212 @@ def test_v22_cli_family_and_contiguous_git_diff_labeling() -> None:
     assert rep_eq["gates"]["G-14_cross_split_entity_disjoint"]["n_code_cli_query_tears"] == 1
 
 
+def test_v3_redteam_hardening_mutating_calls_diff_u_concise_and_quarantine() -> None:
+    """Verify v3 P0/P1 red-team invariants: mutating bash guard, bare git diff ban, diff -u, ContextBench path guard, post-dedup concise queries."""
+    from data_factory.v2.build_v3_dataset import _rebalance_entity_splits_v3
+    from data_factory.v2.builders_2026 import _is_mutating_tool_call
+    from data_factory.v2.builders_v21 import (
+        _classify_cli_family,
+        _is_bare_working_tree_git_diff,
+        _label_git_output,
+        _parse_bash_file_view,
+    )
+    from data_factory.v2.builders_v3 import (
+        apply_post_dedup_concise_queries,
+        extract_concise_issue_query,
+    )
+
+    # 1. P0-4 / Red-Team P0-2: Hardened `_is_mutating_tool_call` (catches bash writes, swelike edit/replace/create, insert_line)
+    assert _is_mutating_tool_call("create", {"path": "foo.py"})
+    assert _is_mutating_tool_call("replace", {"path": "foo.py"})
+    assert _is_mutating_tool_call("str_replace_editor", {"command": "insert_line", "path": "foo.py"})
+    assert _is_mutating_tool_call("bash_terminal", {"command": "edit --file src/a.py"})
+    assert _is_mutating_tool_call("bash_terminal", {"command": "cd /repo; replace --file src/a.jl"})
+    assert _is_mutating_tool_call("bash_terminal", {"command": "cat > src/a.py << 'EOF'\nx = 1\nEOF"})
+    assert _is_mutating_tool_call("bash", {"command": "echo 'x = 1' >> src/a.py"})
+    assert _is_mutating_tool_call("bash", {"command": "python3 - << 'PY'\nfrom pathlib import Path\nPath('a.py').write_text('x')\nPY"})
+    assert _is_mutating_tool_call("bash", {"command": "git checkout -- src/a.py"})
+    assert _is_mutating_tool_call("bash", {"command": "git restore src/a.py"})
+    assert _is_mutating_tool_call("bash", {"command": "perl -pi -e 's/a/b/' src/a.py"})
+    assert not _is_mutating_tool_call("bash", {"command": "pytest -q tests/ 2>/dev/null"})
+    assert not _is_mutating_tool_call("bash", {"command": "git diff HEAD~2..HEAD 2>&1"})
+    assert not _is_mutating_tool_call("bash_terminal", {"command": "cd /repo && rg -n 'def verify' src/ 2>/dev/null"})
+
+    # 2. P0-4 / P1-5: Working-tree `git diff` (including single-ref `git diff HEAD~1`!) banned vs immutable two-ref/range diffs
+    assert _is_bare_working_tree_git_diff("git diff")
+    assert _is_bare_working_tree_git_diff("cd /repo && git diff --stat")
+    assert _is_bare_working_tree_git_diff("git status --short && git diff --stat && git diff -- src/foo.py")
+    assert _is_bare_working_tree_git_diff("git diff -- src/foo.py")
+    assert _is_bare_working_tree_git_diff("git diff --cached")
+    assert _is_bare_working_tree_git_diff("git diff HEAD~1")
+    assert not _is_bare_working_tree_git_diff("git diff HEAD~1 HEAD")
+    assert not _is_bare_working_tree_git_diff("git diff v1.0..v1.1 -- src/foo.py")
+    assert not _is_bare_working_tree_git_diff("git show abcdef123")
+
+    # 3. `diff -u` parsing in `_classify_cli_family` & `_label_git_output` Case A
+    diff_u_out = "\n".join([
+        "--- a/pkg/auth.go\t2026-01-01 00:00:00",
+        "+++ b/pkg/auth.go\t2026-01-02 00:00:00",
+        "@@ -10,5 +10,6 @@ func Verify(tok string) bool {",
+        " \tif tok == \"\" {",
+        "-\t\treturn true",
+        "+\t\treturn false",
+        " \t}",
+    ])
+    assert _classify_cli_family("bash", "diff -u pkg/auth.go.orig pkg/auth.go", diff_u_out) == "git"
+    gold_du, info_du = _label_git_output(
+        diff_u_out.splitlines(),
+        cmd_str="diff -u pkg/auth.go.orig pkg/auth.go",
+        edited_files={"pkg/auth.go": {10, 11, 12, 13, 14, 15}},
+        removed_texts={"pkg/auth.go": ["return true"]},
+        ef_rel_list=["pkg/auth.go"],
+        edited_code_basenames={"auth.go"},
+        long_patch_syms=["Verify"],
+        repo="org/auth",
+    )
+    assert info_du.get("is_git_diff") is True and 0 in gold_du and 4 in gold_du and 5 in gold_du
+
+    # 4. `_parse_bash_file_view` handles leading `cd <dir>;` prefix from Longtail-SWE
+    assert _parse_bash_file_view("cd /MyRepo; nl -ba src/main.jl | sed -n '10,40p'") == ("src/main.jl", 1)
+    assert _parse_bash_file_view("cd /MyRepo; sed -n '10,40p' src/main.jl") == ("src/main.jl", 10)
+    assert _parse_bash_file_view("cd /workspace && cat -n pkg/server.go") == ("pkg/server.go", 1)
+
+    # 5. Secondary ContextBench-66 code path/module guard + historical renamed aliases (Red-Team P0-1)
+    q = QuarantineRegistry()
+    assert not q.check_sample(full_text="ok", repo="jlongster/prettier", domain="code_swe")[0]
+    assert not q.check_sample(full_text="ok", repo="vuejs/vue-next", domain="code_swe")[0]
+    assert not q.check_sample(
+        full_text='package main\nimport "github.com/grpc/grpc-go/balancer"\nfunc main() {}',
+        repo="unrelated/fork",
+        domain="code_swe",
+    )[0]
+    assert not q.check_sample(
+        full_text="// path: /workspace/tokio-rs__tokio/tokio/src/runtime/mod.rs\npub fn run() {}",
+        repo="unrelated/fork",
+        domain="code_swe",
+    )[0]
+    assert q.check_sample(
+        full_text="In this academic paper we compare gRPC latency with Tokio async runtimes.",
+        repo="",
+        domain="academic_rag",
+    )[0]
+
+    # 6. P0-3 / P1-2: Concise query extraction + post-dedup symmetric application + zero G-14 tears across ALL domains
+    long_issue = (
+        "<!-- template comment -->\n## Description\n\n- [ ] When `ConnectionPool.acquire()` times out under high concurrency, "
+        "the semaphore permit is leaked permanently: ### Steps to Reproduce\n```python\nopen()\n```\n1. Open 100 workers.\n"
+        + "extra stack trace line\n" * 20
+    )
+    concise = extract_concise_issue_query(long_issue)
+    assert 45 <= len(concise) <= 280
+    assert "##" not in concise and "<!--" not in concise and "- [ ]" not in concise and "```" not in concise
+    assert not concise.endswith(":")
+    assert "ConnectionPool.acquire()" in concise
+    # Round-3 P1-B regression guard: never clip word prefixes (`Proposal:`, `TaskRuns`) and strip bold `**Describe the bug**`
+    assert extract_concise_issue_query("Proposal: add streaming decompression support to the HTTP client pipeline for large payloads.").startswith("Proposal:")
+    assert extract_concise_issue_query("TaskRuns fail intermittently when worker pool shuts down during retry backoff.").startswith("TaskRuns")
+    assert extract_concise_issue_query("**Describe the bug** Query parser drops escaped quotes in nested JSON filters.").startswith("Query parser")
+
+    s_a = FoveaSample(
+        sample_id="c1",
+        domain="code_swe",
+        source="code_file",
+        query=long_issue,
+        lines=[f"code line {i}" for i in range(25)],
+        gold_lines=[5],
+        meta={"repo": "org/pool_repo", "query_inst_id": "inst_1", "split": "train", "source_dataset": "nvidia/Open-SWE-Traces"},
+    )
+    s_b = FoveaSample(
+        sample_id="c2",
+        domain="cli_bash",
+        source="bash_output",
+        query=long_issue,
+        lines=[f"cli line {i}" for i in range(25)],
+        gold_lines=[3],
+        meta={"repo": "org/pool_repo", "query_inst_id": "inst_1", "split": "val_select", "source_dataset": "nvidia/Open-SWE-Traces"},
+    )
+    n_short = apply_post_dedup_concise_queries([s_a, s_b], concise_frac=1.0, seed=42)
+    assert n_short == 2
+    assert s_a.query == s_b.query == concise
+    assert s_a.meta["full_query_orig"] == long_issue
+    splits, _, _ = _rebalance_entity_splits_v3([s_a, s_b], seed=42)
+    # Both samples sharing `inst_1` / `org/pool_repo` MUST stay in the SAME split (0 G-14 tears)
+    assert sum(1 for v in splits.values() if v) == 1
+
+    # 7. Red-Team P0-2 & P0-4: G-15 catches post-edit receipts/history & G-14 catches non-code query tears
+    s_receipt = FoveaSample(
+        sample_id="pe1",
+        domain="cli_bash",
+        source="bash_output",
+        query="Fix parser crash in module foo bar baz",
+        lines=["File updated. Please review the changes and make sure they are correct."] + [f"line {i}" for i in range(20)],
+        gold_lines=[1],
+        meta={"is_post_edit": False, "repo": "org/clean1"},
+    )
+    s_hist = FoveaSample(
+        sample_id="pe2",
+        domain="code_swe",
+        source="code_file",
+        query="Fix another crash in module foo bar baz",
+        lines=[f"code line {i}" for i in range(20)],
+        gold_lines=[1],
+        meta={"is_post_edit": False, "history": "bash_terminal(edit --file src/a.py)", "repo": "org/clean2"},
+    )
+    assert not audit_dataset([s_receipt], pilot_mode=True)["gates"]["G-15_zero_postedit_boilerplate_line0"]["pass"]
+    assert not audit_dataset([s_hist], pilot_mode=True)["gates"]["G-15_zero_postedit_boilerplate_line0"]["pass"]
+
+    ld_tr = [
+        FoveaSample(
+            sample_id="ld1",
+            domain="long_doc",
+            source="document",
+            query="What were the exact key findings of the 2025 quantum error study?",
+            lines=[f"doc alpha sentence {i}" for i in range(20)],
+            gold_lines=[2],
+            meta={"doc_id": "doc_a", "source_dataset": "zai-org/LongCite-45k"},
+        )
+    ]
+    ld_vs = [
+        FoveaSample(
+            sample_id="ld2",
+            domain="long_doc",
+            source="document",
+            query="What were the exact key findings of the 2025 quantum error study?",
+            lines=[f"doc beta sentence {i}" for i in range(20)],
+            gold_lines=[],
+            is_negative=True,
+            meta={"doc_id": "doc_b", "source_dataset": "zai-org/LongCite-45k"},
+        )
+    ]
+    rep_ld = audit_dataset(ld_tr, val_select=ld_vs, pilot_mode=True)
+    assert not rep_ld["gates"]["G-14_cross_split_entity_disjoint"]["pass"]
+    assert rep_ld["gates"]["G-14_cross_split_entity_disjoint"]["n_all_domain_query_tears"] == 1
+
+    # 8. Red-Team Round-2: composite SEC ticker tear, 13-char CJK query tear, scaffold strip & recursive meta clean
+    from data_factory.v2.build_v3_dataset import _sanitize_unicode_line_seps
+    from data_factory.v2.builders_v3 import _LT_SCAFFOLD_TAIL_RE, _OSWE_SCAFFOLD_RE
+
+    assert "<test_and_patch_integrity>" not in _OSWE_SCAFFOLD_RE.sub("", "Fix bug. <test_and_patch_integrity>Do not edit tests</test_and_patch_integrity>")
+    assert "git reset" not in _LT_SCAFFOLD_TAIL_RE.sub("", "Fix crash.\n# ADDITIONAL ADVICE\nSince you are given a git repository, git reset --hard")
+
+    zh_tr = [FoveaSample(sample_id="z1", domain="long_doc", source="document", query="无障碍环境的关键概念有哪些", lines=[f"中文句子{i}" for i in range(20)], gold_lines=[1], meta={"doc_id": "za"})]
+    zh_vs = [FoveaSample(sample_id="z2", domain="long_doc", source="document", query="无障碍环境的关键概念有哪些", lines=[f"另一文档{i}" for i in range(20)], gold_lines=[], is_negative=True, meta={"doc_id": "zb"})]
+    assert not audit_dataset(zh_tr, val_select=zh_vs, pilot_mode=True)["gates"]["G-14_cross_split_entity_disjoint"]["pass"]
+
+    sec_tr = [FoveaSample(sample_id="f1", domain="finance_sec", source="document", query="What was Alphabet cloud revenue in FY2024?", lines=[f"sec alpha {i}" for i in range(20)], gold_lines=[1], meta={"doc_id": "sec10k_GOOGL"})]
+    sec_vs = [FoveaSample(sample_id="f2", domain="finance_sec", source="document", query="Compare Alphabet and Netflix operating margins.", lines=[f"sec beta {i}" for i in range(20)], gold_lines=[1], meta={"doc_id": "sec10k_GOOGL_NFLX"})]
+    assert not audit_dataset(sec_tr, val_select=sec_vs, pilot_mode=True)["gates"]["G-14_cross_split_entity_disjoint"]["pass"]
+
+    s_meta_uni = FoveaSample(
+        sample_id="u1", domain="long_doc", source="document", query="Clean query text\r",
+        lines=["\x1b[31mred\x1b[0m line", "plain line"], gold_lines=[0],
+        meta={"doc_segments": [[0, 10, "nested\u2029seg"]]},
+    )
+    assert _sanitize_unicode_line_seps([s_meta_uni]) == 1
+    assert "\u2029" not in s_meta_uni.meta["doc_segments"][0][2]
+    assert "\x1b" not in s_meta_uni.lines[0] and "\r" not in s_meta_uni.query
+
+
 if __name__ == "__main__":
     tests = [v for k, v in list(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in tests:

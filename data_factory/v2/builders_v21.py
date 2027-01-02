@@ -574,6 +574,7 @@ _GROUPED_GREP_HDR_RE = re.compile(r"^[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}$")
 def _parse_bash_file_view(cmd: str) -> tuple[str, int] | None:
     """Detect single-file pre-edit viewing bash commands (`cat`, `nl`, `sed -n`, `head`, `tail`)."""
     c = cmd.strip()
+    c = re.sub(r"^(?:cd\s+[^;&\n|]+(?:&&|;)\s*)+", "", c).strip()
     if not c or _BASH_CHAIN_RE.search(c):
         return None
     pipe_parts = [p.strip() for p in c.split("|")]
@@ -636,7 +637,10 @@ def _parse_bash_file_view(cmd: str) -> tuple[str, int] | None:
         i = 1
         while i < len(toks):
             t = toks[i]
-            if t in ("-n", "-c", "-v", "-s", "-b", "-w") and i + 1 < len(toks):
+            if prog in ("head", "tail") and t in ("-n", "-c") and i + 1 < len(toks):
+                i += 2
+                continue
+            if prog == "nl" and t in ("-v", "-s", "-b", "-w", "-i", "-d", "-l", "-n") and i + 1 < len(toks):
                 i += 2
                 continue
             if t.startswith("-"):
@@ -662,6 +666,10 @@ _GIT_CMD_RE = re.compile(
     r"(?:^|[;&\n]\s*)git(?:\s+(?:-C\s+\S+|--no-pager|-c\s+\S+))*\s+(log|diff|blame|show|status)\b",
     re.MULTILINE,
 )
+_PLAIN_DIFF_CMD_RE = re.compile(
+    r"(?:^|[;&\n]\s*)diff\s+(?:-[a-zA-Z]*u[a-zA-Z]*|--unified(?:=\d+)?)\b",
+    re.MULTILINE,
+)
 _GIT_GREP_CMD_RE = re.compile(
     r"(?:^|[;&\n]\s*)(?:grep|egrep|fgrep|rg|ag|git(?:\s+(?:-C\s+\S+|--no-pager|-c\s+\S+))*\s+grep)\b",
     re.MULTILINE,
@@ -672,14 +680,56 @@ _GIT_SHOW_FILE_CMD_RE = re.compile(
 _BASH_BUILD_TEST_CMD_RE = re.compile(
     r"(?:\b(?:pytest|py\.test|python[3]?\s+-m\s+(?:pytest|unittest)|python[3]?\s+-c\b|"
     r"python[3]?\s+\S+\.py\b|"
-    r"go\s+(?:test|run|build|vet)|cargo\s+(?:test|check|build|run)|"
-    r"npm\s+(?:test|run\s+test|run\s+build)|yarn\s+test|pnpm\s+test|npx|"
-    r"jest|vitest|mocha|rspec|phpunit|"
-    r"tsc|eslint|rustc|gcc|clang|make|cmake|mvn|gradle|gradlew|"
+    r"go\s+(?:test|run|build|vet)|cargo\s+(?:test|check|build|run|clippy)|"
+    r"npm\s+(?:test|run\s+test|run\s+build)|yarn\s+(?:test|build)|pnpm\s+(?:test|build)|npx|"
+    r"bun\s+test|deno\s+test|jest|vitest|mocha|rspec|phpunit|"
+    r"tsc|eslint|rustc|gcc|clang|clang\+\+|make|cmake|ninja|meson|bazel|mvn|gradle|gradlew|sbt|"
+    r"mix\s+(?:test|compile)|rebar3|julia|stack\s+test|cabal\s+test|dotnet\s+(?:test|build)|"
+    r"dart\s+test|flutter\s+test|swift\s+(?:test|build)|lein\s+test|dune\s+(?:runtest|build)|"
     r"pip\s+install|uv\s+(?:run|sync|pip)|poetry\s+run|"
     r"ctest|tox|nox|mypy|ruff|flake8|node\s+-e)\b|"
-    r"(?:^|[\s;&(])g\+\+(?=\s|$))"
+    r"(?:^|[\s;&(])(?:g\+\+|c\+\+)(?=\s|$))"
 )
+
+
+def _is_bare_working_tree_git_diff(cmd: str) -> bool:
+    """Return True if ANY chained subcommand in `cmd` compares against the mutable working tree/index (P0-4/P1-1)."""
+    # Split compound shell commands (`&&`, `||`, `;`, newline) first so `git status && git diff -- src/` is caught!
+    for sub_raw in re.split(r"(?:&&|\|\||;|\n)", cmd or ""):
+        c_norm = _normalize_bash_cmd(sub_raw)
+        if not c_norm:
+            continue
+        head_cmd = c_norm.split("|", 1)[0].strip()
+        m = _GIT_CMD_RE.search(head_cmd)
+        if not m or m.group(1) != "diff":
+            continue
+        tail = head_cmd[m.end() :].strip()
+        if ".." in tail:
+            continue
+        before_dd = tail.split(" -- ", 1)[0]
+        try:
+            toks = shlex.split(before_dd)
+        except Exception:
+            toks = before_dd.split()
+        pos_refs: list[str] = []
+        skip_next = False
+        for tok in toks:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok in ("-U", "-G", "-S", "-M", "-C", "-O", "-l", "--unified", "--src-prefix", "--dst-prefix"):
+                skip_next = True
+                continue
+            if tok.startswith("-"):
+                continue
+            pos_refs.append(tok)
+        if len(pos_refs) >= 2 and all(
+            ("/" not in r and "." not in r) or re.match(r"^[0-9a-f]{7,40}$|^HEAD|^v?\d+\.\d+", r)
+            for r in pos_refs[:2]
+        ):
+            continue
+        return True
+    return False
 _PY_FILE_DUMP_RE = re.compile(
     r"\binspect\.getsource\b|python[3]?\s+-c\s+.*\bopen\s*\([^)]*\)\s*\.(?:read|readlines)\b",
     re.DOTALL,
@@ -749,6 +799,8 @@ def _classify_cli_family(fn_l: str, cmd: str, content: str) -> str | None:
         if _GIT_SHOW_FILE_CMD_RE.search(head_cmd):
             return None
         return "git"
+    if _PLAIN_DIFF_CMD_RE.search(head_cmd):
+        return "git"
     if not _PY_FILE_DUMP_RE.search(c_norm) and (
         bool(_BASH_BUILD_TEST_CMD_RE.search(c_norm))
         or (
@@ -816,8 +868,13 @@ def _label_git_output(
     if n == 0:
         return set(), {"is_git_diff": False, "has_ef_hit": False, "has_sym_hit": False, "n_matched_hunks": 0, "skip_pos": True, "allow_unclosed": False}
 
-    # --- Case A: Output contains `diff --git ` (`git diff`, `git show`, `git log -p`) ---
-    if any(ln.startswith("diff --git ") for ln in raw_lines):
+    # --- Case A: Output contains `diff --git ` OR plain unified `diff -u` (`--- `/`+++ ` + `@@ `) ---
+    has_git_diff_hdr = any(ln.startswith("diff --git ") for ln in raw_lines)
+    has_plain_udiff = (not has_git_diff_hdr) and any(ln.startswith("@@ ") for ln in raw_lines) and any(
+        raw_lines[k].startswith("--- ") and k + 1 < n and raw_lines[k + 1].startswith("+++ ")
+        for k in range(n - 1)
+    )
+    if has_git_diff_hdr or has_plain_udiff:
         sections: list[dict[str, Any]] = []
         commit_first_diff: dict[int | None, int] = {}
         cur_commit: int | None = None
@@ -834,14 +891,28 @@ def _label_git_output(
                 cur_subject = _find_git_commit_subject(raw_lines, i, j_bnd)
                 i += 1
                 continue
-            if ln.startswith("diff --git "):
+            is_sec_start = ln.startswith("diff --git ") or (
+                has_plain_udiff and ln.startswith("--- ") and i + 1 < n and raw_lines[i + 1].startswith("+++ ")
+            )
+            if is_sec_start:
                 if cur_commit not in commit_first_diff:
                     commit_first_diff[cur_commit] = i
-                dm = _GIT_DIFF_HDR_RE.match(ln)
-                a_path = dm.group(1) if dm else ""
-                b_path = dm.group(2) if dm else ""
+                if ln.startswith("diff --git "):
+                    dm = _GIT_DIFF_HDR_RE.match(ln)
+                    a_path = dm.group(1) if dm else ""
+                    b_path = dm.group(2) if dm else ""
+                else:
+                    a_raw = ln[4:].strip().split("\t", 1)[0].strip()
+                    b_raw = raw_lines[i + 1][4:].strip().split("\t", 1)[0].strip()
+                    a_path = a_raw[2:] if a_raw.startswith("a/") else a_raw
+                    b_path = b_raw[2:] if b_raw.startswith("b/") else b_raw
                 f_end = i + 1
-                while f_end < n and not raw_lines[f_end].startswith("diff --git ") and not _GIT_COMMIT_RE.match(raw_lines[f_end]):
+                while f_end < n:
+                    fl = raw_lines[f_end]
+                    if fl.startswith("diff --git ") or _GIT_COMMIT_RE.match(fl):
+                        break
+                    if has_plain_udiff and f_end > i + 1 and fl.startswith("--- ") and f_end + 1 < n and raw_lines[f_end + 1].startswith("+++ "):
+                        break
                     f_end += 1
                 header_lines: list[int] = [i]
                 hunks: list[tuple[int, int, int, int, int, int]] = []
@@ -2463,6 +2534,7 @@ def build_v21_longcite_cached(
     target_zh_uncl: int = 62,
     target_en_xneg: int = 520,
     target_zh_xneg: int = 200,
+    stratify_zh_body_xneg: bool = False,
     seed: int = 42,
 ) -> list[FoveaSample]:
     """Reuse verified cleaned LongCite cache: 100% multi-window retained, EN/ZH `is_closed=0` balanced (~7.1% vs ~7.6%), 0 ws_gold."""
@@ -2569,6 +2641,185 @@ def build_v21_longcite_cached(
 
     picked_en_neg = _prioritize_long(neg_en)[:target_en_xneg]
     picked_zh_neg = _prioritize_long(neg_zh)[:target_zh_xneg]
+
+    if stratify_zh_body_xneg:
+        # Red-Team P0-3 & P0-4 FIX:
+        # 1. Stratify `zh_xneg` strictly by body language (`zh_body` vs `en_body`, ~60/40 matching `zh_pos`) in ALL 3 splits!
+        # 2. Enforce strictly SAME-SPLIT pairing (and prefer unused queries first) so 0 cross-split query tears occur!
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+
+        def _is_zh_body(lines: list[str]) -> bool:
+            return len(cjk_re.findall("\n".join(lines)[:4000])) >= 120
+
+        def _norm_q_lc(q: str) -> str:
+            return re.sub(r"\s+", " ", (q or "").strip().lower())
+
+        pos_picked_ids = {s.sample_id for s in (picked_en_loc + picked_zh_loc + picked_en_uncl + picked_zh_uncl)}
+        pos_q_split: dict[str, str] = {}
+        for s in picked_en_loc + picked_zh_loc + picked_en_uncl + picked_zh_uncl:
+            nq = _norm_q_lc(s.query)
+            if len(nq) >= 20:
+                pos_q_split[nq] = str((s.meta or {}).get("split") or "train")
+
+        def _same_split_safe(cand: FoveaSample) -> bool:
+            nq = _norm_q_lc(cand.query)
+            sp = str((cand.meta or {}).get("split") or "train")
+            return (nq not in pos_q_split) or (pos_q_split[nq] == sp)
+
+        # Clean same-split EN negatives
+        safe_en_neg = [s for s in _prioritize_long(neg_en) if _same_split_safe(s)]
+        picked_en_neg = safe_en_neg[:target_en_xneg]
+
+        # Build body-language stratified ZH negatives across ALL 3 splits matching `zh_pos` `zh_body` share!
+        zh_pos_all = picked_zh_loc + picked_zh_uncl
+        zh_body_target_ratio = (
+            sum(1 for s in zh_pos_all if _is_zh_body(s.lines)) / float(max(len(zh_pos_all), 1))
+        )
+        zh_pos_sp_counts = Counter(str((s.meta or {}).get("split") or "train") for s in zh_pos_all)
+        tot_zh_pos = max(len(zh_pos_all), 1)
+
+        # Gather unused zh_body and en_body candidate documents (disjoint from picked positives!)
+        unused_docs_by_sp_lang: dict[tuple[str, bool], list[FoveaSample]] = defaultdict(list)
+        unused_zh_qs_by_sp: dict[str, list[tuple[str, str]]] = defaultdict(list)  # (doc_id, query)
+        for s in sw_zh[max(0, target_zh_loc - len(mw_zh)) :] + uncl_zh[target_zh_uncl:]:
+            if s.sample_id in pos_picked_ids:
+                continue
+            sp = str((s.meta or {}).get("split") or "train")
+            unused_docs_by_sp_lang[(sp, _is_zh_body(s.lines))].append(s)
+            unused_zh_qs_by_sp[sp].append((str((s.meta or {}).get("doc_id") or s.sample_id), s.query))
+        # Also allow reusing disjoint picked zh_body docs ONLY as fallback inside val_select/val_calib when unused pool is thin
+        fallback_docs_by_sp_lang: dict[tuple[str, bool], list[FoveaSample]] = defaultdict(list)
+        for s in zh_pos_all:
+            sp = str((s.meta or {}).get("split") or "train")
+            fallback_docs_by_sp_lang[(sp, _is_zh_body(s.lines))].append(s)
+        for s in _prioritize_long(neg_zh):
+            if _same_split_safe(s):
+                sp = str((s.meta or {}).get("split") or "train")
+                unused_docs_by_sp_lang[(sp, _is_zh_body(s.lines))].append(s)
+                unused_zh_qs_by_sp[sp].append((str((s.meta or {}).get("doc_id") or s.sample_id), s.query))
+        for lst in unused_docs_by_sp_lang.values():
+            rng.shuffle(lst)
+        for lst in fallback_docs_by_sp_lang.values():
+            rng.shuffle(lst)
+        for lst in unused_zh_qs_by_sp.values():
+            rng.shuffle(lst)
+
+        # Positive ZH queries per split as secondary same-split query donors (never cross-split!)
+        pos_zh_qs_by_sp: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        for s in zh_pos_all:
+            sp = str((s.meta or {}).get("split") or "train")
+            pos_zh_qs_by_sp[sp].append((str((s.meta or {}).get("doc_id") or s.sample_id), s.query))
+        for lst in pos_zh_qs_by_sp.values():
+            rng.shuffle(lst)
+
+        new_zh_neg: list[FoveaSample] = []
+        used_zh_neg_b8: set[str] = {
+            hashlib.md5("\n".join(s.lines)[:8000].strip().encode("utf-8", errors="ignore")).hexdigest()
+            for s in (picked_en_loc + picked_zh_loc + picked_en_uncl + picked_zh_uncl + picked_en_neg)
+        }
+        used_zh_neg_q: set[str] = set()
+
+        def _zh_toks(txt: str) -> set[str]:
+            # Mix of 2-char CJK bigrams + ASCII words >= 4 chars
+            cjk = "".join(cjk_re.findall(txt))
+            bigs = {cjk[i : i + 2] for i in range(max(0, len(cjk) - 1))}
+            enw = {w.lower() for w in re.findall(r"[A-Za-z]{4,}", txt)}
+            return bigs | enw
+
+        for sp in ("val_select", "val_calib", "train"):
+            if sp == "train":
+                sp_need = max(0, target_zh_xneg - len(new_zh_neg))
+            else:
+                sp_need = max(6, int(round(target_zh_xneg * (zh_pos_sp_counts[sp] / float(tot_zh_pos)))))
+            n_zh_b_need = int(round(sp_need * zh_body_target_ratio))
+            n_en_b_need = max(0, sp_need - n_zh_b_need)
+            q_donors = list(unused_zh_qs_by_sp[sp]) + list(pos_zh_qs_by_sp[sp])
+
+            for want_zh_b, sub_need in ((True, n_zh_b_need), (False, n_en_b_need)):
+                got = 0
+                # First try ready-made same-split neg_zh matching body language
+                for s in neg_zh:
+                    if got >= sub_need:
+                        break
+                    if str((s.meta or {}).get("split") or "train") != sp or _is_zh_body(s.lines) != want_zh_b:
+                        continue
+                    if not _same_split_safe(s):
+                        continue
+                    nq = _norm_q_lc(s.query)
+                    b8 = hashlib.md5("\n".join(s.lines)[:8000].strip().encode("utf-8", errors="ignore")).hexdigest()
+                    if b8 in used_zh_neg_b8 or nq in used_zh_neg_q:
+                        continue
+                    used_zh_neg_b8.add(b8)
+                    used_zh_neg_q.add(nq)
+                    new_zh_neg.append(s)
+                    got += 1
+                # Next pair unused (or fallback same-split) bodies with disjoint same-split ZH queries
+                doc_cands = list(unused_docs_by_sp_lang[(sp, want_zh_b)]) + list(fallback_docs_by_sp_lang[(sp, want_zh_b)])
+                for doc_s in doc_cands:
+                    if got >= sub_need:
+                        break
+                    doc_id_b = str((doc_s.meta or {}).get("doc_id") or doc_s.sample_id)
+                    body_lines = list(doc_s.lines)
+                    # If reusing a fallback doc whose prefix8k already exists, slice a distinct interior window (>= 20K)
+                    b8 = hashlib.md5("\n".join(body_lines)[:8000].strip().encode("utf-8", errors="ignore")).hexdigest()
+                    if b8 in used_zh_neg_b8:
+                        if len(body_lines) < 120:
+                            continue
+                        off_l = rng.randint(len(body_lines) // 6, len(body_lines) // 3)
+                        body_lines = body_lines[off_l:]
+                        b8 = hashlib.md5("\n".join(body_lines)[:8000].strip().encode("utf-8", errors="ignore")).hexdigest()
+                        if b8 in used_zh_neg_b8:
+                            continue
+                    body_txt = "\n".join(body_lines)
+                    body_low = body_txt.lower()
+                    for q_did, q_txt in q_donors:
+                        if q_did == doc_id_b:
+                            continue
+                        nq = _norm_q_lc(q_txt)
+                        if not nq or nq in used_zh_neg_q:
+                            continue
+                        if nq in pos_q_split and pos_q_split[nq] != sp:
+                            continue
+                        qt = _zh_toks(q_txt)
+                        if qt and (sum(1 for t in qt if t in body_low) / float(len(qt))) > 0.18:
+                            continue
+                        ok_q, _ = quarantine.check_sample(
+                            full_text=body_txt,
+                            query=q_txt,
+                            doc_id=f"{doc_id_b}_xneg",
+                            source_dataset="zai-org/LongCite-45k",
+                            domain="long_doc",
+                        )
+                        if not ok_q:
+                            continue
+                        samp = make_l0_sample(
+                            sample_id=f"longcite_zh_sxneg_{stable_hash_id(doc_id_b, q_txt)}",
+                            domain="long_doc",
+                            source="document",
+                            query=q_txt,
+                            lines=body_lines,
+                            core_lines=set(),
+                            doc_type="prose",
+                            lang="zh",
+                            doc_id=doc_id_b,
+                            source_dataset="zai-org/LongCite-45k",
+                            cognitive={"exists": 0, "is_closed": 1, "conflict_or_override": 0},
+                            apply_landmarks=False,
+                            extra_meta={
+                                "split": sp,
+                                "doc_chars": len(body_txt),
+                                "lang": "zh",
+                                "subkind": "longcite_zh_xneg_strat",
+                                "zh_body": want_zh_b,
+                            },
+                        )
+                        if samp is not None:
+                            used_zh_neg_b8.add(b8)
+                            used_zh_neg_q.add(nq)
+                            new_zh_neg.append(samp)
+                            got += 1
+                            break
+        picked_zh_neg = new_zh_neg[:target_zh_xneg]
 
     out = picked_en_loc + picked_zh_loc + picked_en_uncl + picked_zh_uncl + picked_en_neg + picked_zh_neg
     print(
@@ -4614,10 +4865,13 @@ def build_v21_conflicts_and_meetings(
     *,
     target_rag_cf1: int = 285,
     target_rag_cf0: int = 160,
+    target_rag_xneg: int = 0,
     target_wiki_cf1: int = 210,
     target_mytown_loc: int = 210,
     target_mytown_glob: int = 330,
     target_mytown_neg: int = 120,
+    wiki_title_cap: int = 2,
+    wiki_bg_subset: str = "hotpotqa",
     cache_dir: Path = Path("/root/fovea/data/v2_2026/cache"),
     seed: int = 42,
 ) -> list[FoveaSample]:
@@ -4633,6 +4887,7 @@ def build_v21_conflicts_and_meetings(
 
     rc_rows = [json.loads(ln) for ln in rc_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     rng.shuffle(rc_rows)
+    rc_emitted: list[tuple[str, str, str, list[str]]] = []  # (doc_id, split, query, w_lines)
     for idx, obj in enumerate(rc_rows):
         if counts["rc_cf1"] >= target_rag_cf1 and counts["rc_cf0"] >= target_rag_cf0:
             break
@@ -4670,12 +4925,27 @@ def build_v21_conflicts_and_meetings(
             if len(body_clean) > per_sr_budget:
                 if sr_spans:
                     s_lo = max(0, sr_spans[0][0] - per_sr_budget // 3)
+                    # P1-3 FIX: Snap slice boundaries to whitespace so line 0 never starts mid-word!
+                    if s_lo > 0:
+                        ws_idx = body_clean.find(" ", s_lo, min(len(body_clean), s_lo + 40))
+                        nl_idx = body_clean.find("\n", s_lo, min(len(body_clean), s_lo + 40))
+                        snap_lo = min(x for x in (ws_idx, nl_idx, len(body_clean)) if x >= 0)
+                        if snap_lo < len(body_clean) and snap_lo < sr_spans[0][0]:
+                            s_lo = snap_lo + 1
                     s_hi = min(len(body_clean), max(sr_spans[0][1] + 200, s_lo + per_sr_budget))
-                    body_sub = body_clean[s_lo:s_hi]
-                    sr_spans = [(max(0, a - s_lo), min(len(body_sub), b - s_lo)) for a, b in sr_spans if b > s_lo and a < s_hi]
+                    if s_hi < len(body_clean):
+                        ws_r = body_clean.rfind(" ", max(s_lo, s_hi - 40), s_hi)
+                        if ws_r > sr_spans[0][1]:
+                            s_hi = ws_r
+                    body_sub = body_clean[s_lo:s_hi].lstrip()
+                    lead_trim = len(body_clean[s_lo:s_hi]) - len(body_sub)
+                    eff_lo = s_lo + lead_trim
+                    sr_spans = [(max(0, a - eff_lo), min(len(body_sub), b - eff_lo)) for a, b in sr_spans if b > eff_lo and a < s_hi]
                     body_clean = body_sub
                 else:
-                    body_clean = body_clean[:per_sr_budget]
+                    cut_hi = per_sr_budget
+                    ws_r = body_clean.rfind(" ", max(0, cut_hi - 40), cut_hi)
+                    body_clean = body_clean[: (ws_r if ws_r > 100 else cut_hi)]
             # Guarantee snippet text itself is present if body lacked verbatim match
             if not sr_spans and snips:
                 sn_add = re.sub(r"\s+", " ", snips[0]).strip()
@@ -4750,13 +5020,96 @@ def build_v21_conflicts_and_meetings(
             counts["rc_cf1" if is_cf else "rc_cf0"] += 1
             if has_ll:
                 counts["rc_has_ll"] += 1
+            rc_emitted.append((doc_id, str((samp.meta or {}).get("split") or "train"), q, w_lines))
+
+    # --- 6A-neg: Same-distribution cross-doc `rag_conflicts` `exists=0` hard negatives (Red-Team P0-3 web_multi fix!) ---
+    if target_rag_xneg > 0 and len(rc_emitted) >= 20:
+        rc_by_sp: dict[str, list[tuple[str, str, list[str]]]] = defaultdict(list)
+        for did_r, sp_r, q_r, wl_r in rc_emitted:
+            rc_by_sp[sp_r].append((did_r, q_r, wl_r))
+        used_rc_xneg_q: set[str] = set()
+        used_rc_xneg_b8: set[str] = {
+            hashlib.md5("\n".join(wl)[:8000].strip().encode("utf-8", errors="ignore")).hexdigest()
+            for _, _, _, wl in rc_emitted
+        }
+        tot_rc_em = max(len(rc_emitted), 1)
+        for sp_r in ("val_select", "val_calib", "train"):
+            sp_items = list(rc_by_sp.get(sp_r) or ())
+            if len(sp_items) < 2:
+                continue
+            sp_need = (
+                max(0, target_rag_xneg - counts["rc_xneg"])
+                if sp_r == "train"
+                else max(2, int(round(target_rag_xneg * (len(sp_items) / float(tot_rc_em)))))
+            )
+            donors = list(sp_items)
+            targets_b = list(sp_items)
+            rng.shuffle(donors)
+            rng.shuffle(targets_b)
+            got_sp = 0
+            for did_b, _qb, wl_b in targets_b:
+                if got_sp >= sp_need or counts["rc_xneg"] >= target_rag_xneg:
+                    break
+                # Slice a distinct clean interior view (or shifted block) so body[:8000] MD5 is unique!
+                if len(wl_b) < 24:
+                    continue
+                shift = rng.randint(max(4, len(wl_b) // 8), max(8, len(wl_b) // 3))
+                neg_lines = wl_b[shift:] + wl_b[:shift]
+                b8 = hashlib.md5("\n".join(neg_lines)[:8000].strip().encode("utf-8", errors="ignore")).hexdigest()
+                if b8 in used_rc_xneg_b8:
+                    continue
+                body_low = "\n".join(neg_lines).lower()
+                for did_a, q_a, _wla in donors:
+                    if did_a == did_b or did_a in used_rc_xneg_q:
+                        continue
+                    qt = _q_terms(q_a)
+                    if qt and (sum(1 for t in qt if t in body_low) / float(len(qt))) > 0.15:
+                        continue
+                    neg_did = f"ragcf21_xneg_{stable_hash_id(did_a, did_b)}"
+                    ok_q, _ = quarantine.check_sample(
+                        full_text="\n".join(neg_lines),
+                        query=q_a,
+                        doc_id=neg_did,
+                        source_dataset="google-research-datasets/rag_conflicts",
+                        domain="web_multi",
+                    )
+                    if not ok_q:
+                        continue
+                    samp_n = make_l0_sample(
+                        sample_id=neg_did,
+                        domain="web_multi",
+                        source="document",
+                        query=q_a,
+                        lines=neg_lines,
+                        core_lines=set(),
+                        doc_type="prose",
+                        lang="en",
+                        doc_id=did_b,
+                        source_dataset="google-research-datasets/rag_conflicts",
+                        cognitive={"exists": 0, "is_closed": 1, "conflict_or_override": 0},
+                        apply_landmarks=False,
+                        has_line_labels=True,
+                        extra_meta={
+                            "split": sp_r,
+                            "doc_chars": sum(len(x) + 1 for x in neg_lines),
+                            "subkind": "ragcf_xneg",
+                        },
+                    )
+                    if samp_n is not None:
+                        out.append(samp_n)
+                        used_rc_xneg_q.add(did_a)
+                        used_rc_xneg_b8.add(b8)
+                        counts["rc_xneg"] += 1
+                        got_sp += 1
+                        break
 
     # --- 6B: ibm-research/Wikipedia_contradict_benchmark (P0-3: c1+c2 TOGETHER IN SAME 8K WINDOW + EXACT gold_lines!) ---
     wiki_bg_pool: list[str] = []
     seen_wbg: set[str] = set()
     pq_path = _local_vspan_parquet()
+    wiki_bg_tag = f"/{wiki_bg_subset.strip('/').lower()}/"
     for row in _iter_parquet_rows(pq_path, columns=["source_dataset", "paper_id", "chunk"], batch_size=2048):
-        if str(row.get("source_dataset") or "").lower() == "ragbench" and "/hotpotqa/" in str(row.get("paper_id") or ""):
+        if str(row.get("source_dataset") or "").lower() == "ragbench" and wiki_bg_tag in str(row.get("paper_id") or "").lower():
             ch = str(row.get("chunk") or "").strip()
             pk = _para_key(ch)
             if 260 <= len(ch) <= 1600 and pk not in seen_wbg:
@@ -4783,7 +5136,7 @@ def build_v21_conflicts_and_meetings(
         c1 = re.sub(r"^#{1,4}\s+", "", str(row.get("context1") or "").strip(), flags=re.MULTILINE).strip()
         c2 = re.sub(r"^#{1,4}\s+", "", str(row.get("context2") or "").strip(), flags=re.MULTILINE).strip()
         title = str(row.get("WikipediaArticleTitle") or f"Article {idx}").strip()
-        if not q or not c1 or not c2 or wc_title_counts[title.lower()] >= 2:
+        if not q or not c1 or not c2 or wc_title_counts[title.lower()] >= wiki_title_cap:
             continue
         # Ensure c1 + c2 together fit comfortably inside a single 8K window (<= 6,500 chars)
         if len(c1) + len(c2) > 6500:
@@ -4833,9 +5186,14 @@ def build_v21_conflicts_and_meetings(
         c2_lines = _wrap_block_lines(c2)
         if not c1_lines or not c2_lines:
             continue
-        pair_order = [c1_lines, c2_lines]
-        rng.shuffle(pair_order)
-        c_pair_lines = pair_order[0] + pair_order[1]
+        # Red-Team P0-3 FIX: ~24% of WikiContradict rows are self-contradictory single passages (`c1 == c2`).
+        # NEVER concatenate identical paragraphs twice (created a 19% vs 0.85% verbatim duplicate-block fingerprint!).
+        if _para_key(c1) == _para_key(c2) or c1.strip().lower() == c2.strip().lower():
+            c_pair_lines = c1_lines
+        else:
+            pair_order = [c1_lines, c2_lines]
+            rng.shuffle(pair_order)
+            c_pair_lines = pair_order[0] + pair_order[1]
         pair_chars = sum(len(x) + 1 for x in c_pair_lines)
         if pair_chars > 7200:
             continue
@@ -5085,8 +5443,16 @@ def build_v21_conflicts_and_meetings(
         if mid_b in used_neg_mids:
             continue
         body_l = "\n".join(w_lines_b).lower()
+        sp_b = assign_disjoint_split(
+            canonical_entity_key(doc_id=f"mytown_{mid_b}", source_dataset="jazzypajamas/mytown-local-gov-meetings")
+        )
         for mid_a, q_a, dtoks_a in emitted_meeting_queries:
             if mid_a == mid_b or mid_a in used_neg_q_mids:
+                continue
+            sp_a = assign_disjoint_split(
+                canonical_entity_key(doc_id=f"mytown_{mid_a}", source_dataset="jazzypajamas/mytown-local-gov-meetings")
+            )
+            if sp_a != sp_b:
                 continue
             if any(dt in body_l for dt in dtoks_a):
                 continue

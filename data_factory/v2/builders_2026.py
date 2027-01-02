@@ -44,7 +44,9 @@ _DIFF_FILE_RE = re.compile(r"^\+\+\+\s+b/(.+)$")
 _DIFF_HUNK_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
 _READ_LINENO_RE = re.compile(r"^\s*(\d+)(?:\t|→|\|)(.*)$")
 _IDENT_DEF_RE = re.compile(
-    r"^\s*(?:async\s+def|def|class|func|pub\s+fn|fn|pub\s+struct|struct|interface|type|export\s+(?:async\s+)?function|function)\s+([A-Za-z_][A-Za-z0-9_]{3,})\b"
+    r"^\s*(?:async\s+def|defmodule|defmacro|defp|defn|def|case\s+class|class|object|trait|"
+    r"pub\s+fn|fn|func|fun|pub\s+struct|struct|interface|protocol|enum|type|data|newtype|module|"
+    r"export\s+(?:async\s+)?function|local\s+function|function|let\s+rec|let)\s+([A-Za-z_][A-Za-z0-9_]{3,})\b"
 )
 _IDENT_TOK_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b")
 _TEST_OR_CFG_RE = re.compile(
@@ -56,14 +58,16 @@ _TEST_OR_CFG_RE = re.compile(
 _NON_CODE_EXT_RE = re.compile(r"\.(?:md|rst|txt|json|ya?ml|toml|ini|cfg|lock|xml|csv|svg|png|html|css)$", re.IGNORECASE)
 _BASH_ERR_RE = re.compile(
     r"(?:Traceback \(most recent call last\)|^FAILED\s+|AssertionError|error\[E\d+\]|^---\s+FAIL:|"
-    r"^\s*FAIL\t|TypeError:|ValueError:|AttributeError:|KeyError:|ImportError:|SyntaxError:|"
-    r"RuntimeError:|Segmentation fault|panic:|NullPointerException|ReferenceError:)",
+    r"^\s*FAIL\t|^FAIL\s+\S|TypeError:|ValueError:|AttributeError:|KeyError:|ImportError:|SyntaxError:|"
+    r"RuntimeError:|Segmentation fault|panic:|NullPointerException|ReferenceError:|"
+    r"undefined reference to|fatal error:|AddressSanitizer|BUILD FAILURE|\berror TS\d+\b|"
+    r"cannot find package|compilation failed|syntax error)",
     re.MULTILINE,
 )
 _BASH_DISC_CMD_RE = re.compile(r"\b(?:find|ls|git\s+(?:log|status|branch|show)|rg|grep|ag|fd|pytest|go\s+test|cargo\s+test|npm\s+test)\b", re.IGNORECASE)
-_EDIT_TOOLS = {"edit", "write", "multiedit", "create_file", "apply_patch", "patch", "edit_file", "write_file"}
+_EDIT_TOOLS = {"edit", "write", "multiedit", "create_file", "apply_patch", "patch", "edit_file", "write_file", "create", "replace"}
 _READ_TOOLS = {"read", "read_file", "view_file", "open_file"}
-_BASH_TOOLS = {"bash", "execute_bash", "run_shell", "shell", "terminal"}
+_BASH_TOOLS = {"bash", "execute_bash", "run_shell", "shell", "terminal", "bash_terminal"}
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _LONGCITE_CHUNK_RE = re.compile(r"<C(\d+)>")
@@ -155,15 +159,37 @@ def _norm_repo_path(path_str: str) -> str:
     return p.lstrip("/")
 
 
+_SAFE_REDIR_RE = re.compile(r"(?:\b\d*&?>\s*/dev/null|\b2>&1|\b1>&2|\b&>/dev/null)")
+_BASH_MUTATE_RE = re.compile(
+    r"(?:\b(?:sed\s+[^;\n]*-i|perl\s+[^;\n]*-[a-zA-Z]*i|ruby\s+[^;\n]*-[a-zA-Z]*i|"
+    r"patch\s+[^;\n]*-p|tee\s+(?:-a\s+)?(?!/(?:dev/null|tmp/))|"
+    r"git(?:\s+(?:-C\s+\S+|--no-pager|-c\s+\S+))*\s+(?:checkout\s+--(?:\s|$)|(?:apply|restore|reset|commit|add|mv|rm|am|cherry-pick)\b))|"
+    r"(?:^|[;&\n]\s*)(?:edit|replace|create|insert|insert_line|apply_patch|delete_file|write_file|modify_file)\b|"
+    r"\bcat\b[^|\n;]*>{1,2}\s*(?!/dev/null|/tmp/)|"
+    r"\b(?:echo|printf)\b[^|\n;]*(?<![0-9&])>{1,2}\s*(?!/dev/null|/tmp/)|"
+    r"\bpython[3]?\b[^\n]*<<|"
+    r"(?:\.write_text\s*\(|\.write_bytes\s*\(|\.write\s*\(|open\([^)]*['\"][wax+]))",
+    re.DOTALL | re.MULTILINE,
+)
+
+
 def _is_mutating_tool_call(name: str, args: dict[str, Any]) -> bool:
     nl = name.lower()
     if nl in _EDIT_TOOLS:
         return True
-    if nl == "str_replace_editor" and str(args.get("command") or "").lower() in ("str_replace", "create", "insert", "undo_edit"):
+    if nl == "str_replace_editor" and str(args.get("command") or "").lower() in (
+        "str_replace",
+        "create",
+        "insert",
+        "insert_line",
+        "undo_edit",
+    ):
         return True
     if nl in _BASH_TOOLS:
         cmd = str(args.get("command") or args.get("cmd") or "")
-        if re.search(r"\b(?:sed\s+-i|git\s+apply|patch\s+-p|cat\s+<<|tee\s+|python[3]?\s+-c\s+.*open\([^)]*['\"]w)", cmd):
+        # Strip harmless stderr/devnull redirections before checking for mutating file writes (P0-4)
+        cleaned_cmd = _SAFE_REDIR_RE.sub(" ", cmd)
+        if _BASH_MUTATE_RE.search(cleaned_cmd):
             return True
     return False
 

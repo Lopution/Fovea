@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import re
 
-_LINE_SEP_RE = re.compile(r"\r\n|\r|\u2028|\u2029")
+_LINE_SEP_RE = re.compile(r"\r\n|\r|\u0085|\u2028|\u2029")
 
 
 def normalize_lines(text: str) -> list[str]:
