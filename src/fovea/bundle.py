@@ -399,6 +399,9 @@ def pack_hf_model_to_bundle_v1(
         manifest["policy_file"] = "fovea_policy.safetensors"
     if retriever_meta:
         manifest["retriever"] = retriever_meta
+    src_th = _read_src_train_hparams(src)
+    if src_th:
+        manifest["train_hparams"] = src_th
     (dst / MANIFEST_FILENAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     write_bundle_sha256sums(dst)
     return manifest
@@ -529,9 +532,25 @@ def pack_hf_model_to_bundle_w8a8(
     }
     if has_policy:
         manifest["policy_file"] = "fovea_policy.safetensors"
+    src_th = _read_src_train_hparams(src)
+    if src_th:
+        manifest["train_hparams"] = src_th
     (dst / MANIFEST_FILENAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     write_bundle_sha256sums(dst)
     return manifest
+
+
+def _read_src_train_hparams(src: Path) -> dict[str, Any] | None:
+    """Read optional `train_hparams` from source HF bundle manifest so quantized bundles preserve drift-check metadata."""
+    mp = src / MANIFEST_FILENAME
+    if not mp.is_file():
+        return None
+    try:
+        m = json.loads(mp.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    th = m.get("train_hparams")
+    return dict(th) if isinstance(th, dict) and th else None
 
 
 _EMBED_WEIGHT_KEYS = ("embed_tokens.weight", "model.embed_tokens.weight")
@@ -742,6 +761,9 @@ def pack_hf_model_to_bundle_bnb_int8(
     }
     if has_policy:
         manifest["policy_file"] = "fovea_policy.safetensors"
+    src_th = _read_src_train_hparams(src)
+    if src_th:
+        manifest["train_hparams"] = src_th
     (dst / MANIFEST_FILENAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     write_bundle_sha256sums(dst)
     return manifest
@@ -831,6 +853,9 @@ def pack_hf_model_to_bundle_bnb_nf4(
     }
     if has_policy:
         manifest["policy_file"] = "fovea_policy.safetensors"
+    src_th = _read_src_train_hparams(src)
+    if src_th:
+        manifest["train_hparams"] = src_th
     (dst / MANIFEST_FILENAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     write_bundle_sha256sums(dst)
     return manifest

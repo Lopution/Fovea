@@ -436,6 +436,11 @@ def main() -> None:
     out_scores_p.parent.mkdir(parents=True, exist_ok=True)
     sf = out_scores_p.open("w", encoding="utf-8")
 
+    avail_exits = list(getattr(engine, "available_exits", []) or [])
+    has_distinct_l16 = len(avail_exits) >= 2 and "L16" in avail_exits
+    if not has_distinct_l16:
+        print(f"Single-exit bundle detected ({avail_exits}); reusing primary exit pass for L16 slot (no duplicate 2x inference).", flush=True)
+
     t_start = time.perf_counter()
     for idx, row in enumerate(rows):
         tool_out = row["tool_output"]
@@ -456,7 +461,7 @@ def main() -> None:
         bm = bm25_score_lines(q_full, lines)
         bm25_scores_all.append(bm)
 
-        # Fovea L22
+        # Fovea L22 / DEEP
         t0 = time.perf_counter()
         r22 = engine.score_document(q_full, lines, source=src, exit_layer="L22", max_hops=1, global_rerank=args.global_rerank)
         ms22 = (time.perf_counter() - t0) * 1000.0
@@ -465,10 +470,14 @@ def main() -> None:
         l22_safe_all.append(float(r22.safe_fold_prob))
         l22_ms_all.append(ms22)
 
-        # Fovea L16
-        t1 = time.perf_counter()
-        r16 = engine.score_document(q_full, lines, source=src, exit_layer="L16", max_hops=1)
-        ms16 = (time.perf_counter() - t1) * 1000.0
+        # Fovea L16 (only run a second forward pass on multi-exit bundles that actually ship an L16 head!)
+        if has_distinct_l16:
+            t1 = time.perf_counter()
+            r16 = engine.score_document(q_full, lines, source=src, exit_layer="L16", max_hops=1)
+            ms16 = (time.perf_counter() - t1) * 1000.0
+        else:
+            r16 = r22
+            ms16 = ms22
         l16_logits_all.append(r16.line_logits.astype(np.float32))
         l16_abs_all.append(float(r16.abstain_prob))
         l16_esc_all.append(float(r16.escalate_deep_prob))

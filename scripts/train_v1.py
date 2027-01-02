@@ -114,6 +114,54 @@ def _can_pack_windows(
     return nw_next * eff_nm <= pack_budget and nm <= int(next_min * ratio_tol) + pad_slack
 
 
+def _should_split_multi_window_doc(
+    dw_lens: list[int],
+    *,
+    eff_doc_budget: int,
+    bidir_from_layer: int,
+) -> bool:
+    """Return True when a multi-window doc (`len >= 2`) must split via GradCache / bsz=1 instead of batching.
+
+    Prevents single multi-window docs with unequal lengths > `BIDIR_PACK_MAX_LEN` from bypassing
+    `_can_pack_windows` and triggering slow 4D `bidir_pad_mask` (disabling FlashAttention & GQA).
+    """
+    if len(dw_lens) < 2:
+        return False
+    dw_max_l = max(dw_lens)
+    dw_max_aligned = ((dw_max_l + 63) // 64) * 64
+    if len(dw_lens) * dw_max_aligned > eff_doc_budget:
+        return True
+    if bidir_from_layer > 0 and min(dw_lens) != dw_max_l and dw_max_l > BIDIR_PACK_MAX_LEN:
+        return True
+    return False
+
+
+def _assert_bidir_grad_ckpt_transformers_version(
+    bidir_from_layer: int,
+    uses_grad_ckpt: bool,
+    version_str: str | None = None,
+) -> None:
+    """Fail fast if `bidir_from_layer > 0` + gradient checkpointing runs under `transformers < 5.6`.
+
+    `transformers 4.x` wraps `GradientCheckpointingLayer.__call__`, re-running forward pre-hooks during
+    backward recomputation after `finally: self._bidir_pad_mask = None`; `transformers >= 5.6` wraps
+    `forward` cleanly (and `MiniCPM5-1B` itself requires `transformers >= 5.6`).
+    """
+    if bidir_from_layer <= 0 or not uses_grad_ckpt:
+        return
+    if version_str is None:
+        import transformers
+
+        version_str = str(getattr(transformers, "__version__", "0.0"))
+    m = re.match(r"^\s*(\d+)\.(\d+)", version_str)
+    ver = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    if ver < (5, 6):
+        raise RuntimeError(
+            f"bidir_from_layer={bidir_from_layer} with gradient checkpointing requires transformers >= 5.6 "
+            f"(found {version_str!r}); transformers 4.x re-runs forward pre-hooks during backward recomputation."
+        )
+
+
 def build_lora_config(args: argparse.Namespace, num_layers: int) -> Any:
     """Build PEFT `LoraConfig`, supporting higher rank and unfrozen RMSNorms on bidir layers."""
     from peft import LoraConfig
@@ -939,6 +987,7 @@ def _save_resume_checkpoint(
         "sched_state": sched.state_dict(),
         "py_rng_state": rng.getstate(),
         "torch_rng_state": torch.get_rng_state(),
+        "torch_cuda_rng_state": torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
         "train_hparams": train_hparams,
     }
     dst_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1050,6 +1099,8 @@ def _export_v1_bundles(
         "head_config": head.cfg.to_dict(),
         "calibration": dict(l_manifest.get("calibration") or {}),
     }
+    if isinstance(l_manifest.get("train_hparams"), dict) and l_manifest["train_hparams"]:
+        hf_manifest["train_hparams"] = dict(l_manifest["train_hparams"])
     (hf_export_dir / MANIFEST_FILENAME).write_text(json.dumps(hf_manifest, indent=2) + "\n", encoding="utf-8")
     write_bundle_sha256sums(hf_export_dir)
 
@@ -1522,8 +1573,12 @@ def main() -> None:
     args = ap.parse_args()
 
     train_hparams = _extract_train_hparams(args)
+    _assert_bidir_grad_ckpt_transformers_version(
+        int(args.bidir_from_layer),
+        bool(args.grad_ckpt or args.grad_ckpt_layers > 0 or args.qlora),
+    )
+    allow_set = {x.strip() for x in args.allow_diff.split(",") if x.strip()}
     if args.check_manifest is not None:
-        allow_set = {x.strip() for x in args.allow_diff.split(",") if x.strip()}
         check_manifest_drift(args, args.check_manifest, allow_diff=allow_set)
 
     try:
@@ -1725,6 +1780,19 @@ def main() -> None:
         from peft import set_peft_model_state_dict
 
         ckpt = torch.load(args.resume_from, map_location="cpu", weights_only=False)
+        ckpt_hp = ckpt.get("train_hparams")
+        if isinstance(ckpt_hp, dict) and ckpt_hp:
+            hp_diffs = {
+                k: (pv, train_hparams[k])
+                for k, pv in ckpt_hp.items()
+                if k in train_hparams and pv != train_hparams[k] and k not in allow_set
+            }
+            if hp_diffs:
+                detail = ", ".join(f"{k}: {pv!r}->{cv!r}" for k, (pv, cv) in sorted(hp_diffs.items()))
+                raise ValueError(
+                    f"Resume hyperparameter drift vs {args.resume_from}: {detail}. "
+                    "Pass --allow-diff <keys> only if intentionally changing hparams on resume."
+                )
         set_peft_model_state_dict(model.backbone, ckpt["lora_state"])
         model.head.load_state_dict(ckpt["head_state"], strict=True)
         opt.load_state_dict(ckpt["opt_state"])
@@ -1733,6 +1801,8 @@ def main() -> None:
             rng.setstate(ckpt["py_rng_state"])
         if "torch_rng_state" in ckpt:
             torch.set_rng_state(ckpt["torch_rng_state"])
+        if ckpt.get("torch_cuda_rng_state") is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state(ckpt["torch_cuda_rng_state"])
         best_comp = float(ckpt.get("best_comp", -1.0))
         global_step = int(ckpt.get("global_step", 0))
         ckpt_ep = int(ckpt.get("epoch", 1))
@@ -1754,6 +1824,15 @@ def main() -> None:
                     shutil.copytree(cand_root / "best_v1_lora", args.out_dir / "best_v1_lora", dirs_exist_ok=True)
                     print(f"Restored existing best_v1_lora from {cand_root / 'best_v1_lora'}", flush=True)
                     break
+        # P1-1 FIX: Never let a stale latest_resume.pt overwrite a higher-scoring restored best_v1_lora!
+        best_man_p = args.out_dir / "best_v1_lora" / MANIFEST_FILENAME
+        if best_man_p.is_file():
+            try:
+                bm = json.loads(best_man_p.read_text(encoding="utf-8"))
+                if "best_comp" in bm:
+                    best_comp = max(best_comp, float(bm["best_comp"]))
+            except Exception:
+                pass
         print(
             f"Resumed from {args.resume_from}: epoch={start_epoch} skip_groups={resume_skip_groups} "
             f"global_step={global_step}/{total_steps} best_comp={best_comp:.4f}",
@@ -1795,6 +1874,7 @@ def main() -> None:
                 {
                     "epoch": ep_i,
                     "step": step_i,
+                    "best_comp": round(float(best_comp), 6),
                     "calibration": {"exists_temp": 1.0},
                     "train_hparams": train_hparams,
                     "val_metrics": vm,
@@ -1900,8 +1980,12 @@ def main() -> None:
             eff_doc_budget = min(args.micro_batch_tokens, pack_budget)
             normal_docs = []
             for dw in doc_items:
-                dw_max_aligned = ((max(len(x[0].input_ids) for x in dw) + 63) // 64) * 64
-                if len(dw) >= 2 and len(dw) * dw_max_aligned > eff_doc_budget:
+                dw_lens = [len(x[0].input_ids) for x in dw]
+                if _should_split_multi_window_doc(
+                    dw_lens,
+                    eff_doc_budget=eff_doc_budget,
+                    bidir_from_layer=model.bidir_from_layer,
+                ):
                     pos_cand = [x for x in dw if not x[3]]
                     neg_cand = [x for x in dw if x[3]]
                     if pos_cand and neg_cand and args.xwin_weight > 0.0:

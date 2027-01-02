@@ -1453,6 +1453,45 @@ def test_stage2_bidir_lora_norms_and_p17_packing(tmp_path: Path) -> None:
     assert diffs == {"bidir_lora_r": (32, 16)}
 
 
+def test_stage2_preflight_multiwin_bidir_split_version_guard_and_manifest_hparams(tmp_path: Path) -> None:
+    """Verify P0-1 multi-window bidir split, P0-2 transformers >=5.6 guard, and P1-2 manifest train_hparams propagation."""
+    import pytest
+
+    from fovea.bundle import MANIFEST_FILENAME, _read_src_train_hparams
+    from scripts.train_v1 import (
+        _assert_bidir_grad_ckpt_transformers_version,
+        _should_split_multi_window_doc,
+    )
+
+    # P0-1: Unequal-length long multi-window doc under bidir > 0 MUST split via GradCache/bsz=1 even when within eff_doc_budget
+    assert _should_split_multi_window_doc([7800, 7920], eff_doc_budget=16384, bidir_from_layer=19)
+    assert _should_split_multi_window_doc([15000, 15400], eff_doc_budget=32768, bidir_from_layer=19)
+    assert not _should_split_multi_window_doc([4096, 4096], eff_doc_budget=16384, bidir_from_layer=19)
+    assert not _should_split_multi_window_doc([1200, 1400], eff_doc_budget=16384, bidir_from_layer=19)
+    assert not _should_split_multi_window_doc([7800, 7920], eff_doc_budget=16384, bidir_from_layer=0)
+    assert _should_split_multi_window_doc([8192, 8192], eff_doc_budget=16000, bidir_from_layer=0)
+    assert not _should_split_multi_window_doc([8192], eff_doc_budget=8192, bidir_from_layer=19)
+
+    # P0-2: bidir > 0 + grad_ckpt requires transformers >= 5.6
+    with pytest.raises(RuntimeError, match="transformers >= 5.6"):
+        _assert_bidir_grad_ckpt_transformers_version(19, True, version_str="4.57.1")
+    with pytest.raises(RuntimeError, match="transformers >= 5.6"):
+        _assert_bidir_grad_ckpt_transformers_version(19, True, version_str="5.5.0")
+    _assert_bidir_grad_ckpt_transformers_version(19, True, version_str="5.6.2")
+    _assert_bidir_grad_ckpt_transformers_version(19, True, version_str="5.27.1")
+    _assert_bidir_grad_ckpt_transformers_version(19, False, version_str="4.57.1")
+    _assert_bidir_grad_ckpt_transformers_version(0, True, version_str="4.57.1")
+
+    # P1-2: bundle helper preserves train_hparams from source HF manifest
+    src_hf = tmp_path / "hf_export"
+    src_hf.mkdir()
+    assert _read_src_train_hparams(src_hf) is None
+    hp = {"bidir_from_layer": 19, "bidir_lora_r": 48, "lr_lora": 1.2e-4}
+    (src_hf / MANIFEST_FILENAME).write_text(json.dumps({"head_config": {}, "train_hparams": hp}), encoding="utf-8")
+    assert _read_src_train_hparams(src_hf) == hp
+
+
+
 
 
 

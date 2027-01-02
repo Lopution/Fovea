@@ -24,8 +24,9 @@ import numpy as np
 import torch
 from transformers import AutoTokenizer, LlamaModel
 
+from fovea.bundle import is_fovea_bundle_v1
 from fovea.metrics import bm25_score_lines
-from fovea.nf4_engine import FoveaNF4Engine
+from fovea.nf4_engine import load_fovea_engine
 from fovea.prompt import build_sandwich_windows
 from fovea.runtime import (
     build_hop_query,
@@ -235,8 +236,9 @@ def main() -> None:
 
     report: dict[str, Any] = {"n_total": len(suite), "max_hops": args.max_hops, "bm25_4k": bm25_summary}
 
-    if args.nf4_dir is not None:
-        engine = FoveaNF4Engine(args.nf4_dir, exit_layer=args.exit_layer)
+    bundle_path = args.nf4_dir if args.nf4_dir is not None else (args.export_dir if (args.export_dir is not None and is_fovea_bundle_v1(args.export_dir)) else None)
+    if bundle_path is not None:
+        engine = load_fovea_engine(bundle_path, exit_layer=args.exit_layer)
         f4k_exact: dict[str, list[float]] = {}
         f4k_rec: dict[str, list[float]] = {}
         fauto_exact: dict[str, list[float]] = {}
@@ -271,7 +273,8 @@ def main() -> None:
                 )
 
         fovea_summary = {}
-        print(f"\n=== Fovea-3B-{args.exit_layer} NF4 (max_hops={args.max_hops}) on RULER 32K–64K ===")
+        kern_lbl = getattr(engine, "compute_kernel", "bundle")
+        print(f"\n=== Fovea-{args.exit_layer} ({kern_lbl}, max_hops={args.max_hops}) on RULER 32K–64K ===")
         for fam in sorted(f4k_exact):
             fovea_summary[fam] = {
                 "n": len(f4k_exact[fam]),
@@ -288,7 +291,7 @@ def main() -> None:
                 f"AUTO={s['auto_safety_hit']*100:5.1f}% (fold={s['auto_fold_rate']*100:4.1f}%) | "
                 f"hops={s['mean_hops']:.2f} | {s['mean_ms']:.0f}ms"
             )
-        report[f"fovea_{args.exit_layer.lower()}_nf4_hops{args.max_hops}"] = fovea_summary
+        report[f"fovea_{args.exit_layer.lower()}_{kern_lbl}_hops{args.max_hops}"] = fovea_summary
 
     elif args.export_dir is not None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
