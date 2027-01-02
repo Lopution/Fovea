@@ -1,0 +1,1076 @@
+{
+  "candidates": {
+    "bnb_nf4_0skip": {
+      "name": "bnb_nf4_0skip",
+      "bundle_dir": "/content/runs/fovea_3b_v2/bnb_nf4_0skip_export",
+      "gpu": "NVIDIA A100-SXM4-80GB",
+      "disk_mib": 2071.7,
+      "load_s": 4.38,
+      "static_vram_mib": 1567.0,
+      "static_vram_gib": 1.53,
+      "startup_peak_vram_mib": 1567.0,
+      "engine_static_vram_mb": 1567.0,
+      "max_tokens": 16384,
+      "offload_wake": {
+        "offload_alloc_mib": 0.0,
+        "offload_reserved_mib": 0.0,
+        "resident_after_offload": false,
+        "wake_ms": 443.9,
+        "wake_max_abs_diff": 2.384e-07
+      },
+      "ruler_16k_seed2026": {
+        "NIAH_MK3": {
+          "exact": 1.0,
+          "recall": 1.0,
+          "mean_ms": 1001.1
+        },
+        "NIAH_MV": {
+          "exact": 1.0,
+          "recall": 1.0,
+          "mean_ms": 835.7
+        },
+        "VT_4hop": {
+          "exact": 0.1667,
+          "recall": 0.7083,
+          "mean_ms": 829.8
+        }
+      },
+      "ruler_16k_seed42": {
+        "NIAH_MK3": {
+          "exact": 1.0,
+          "recall": 1.0,
+          "mean_ms": 1006.7
+        },
+        "NIAH_MV": {
+          "exact": 1.0,
+          "recall": 1.0,
+          "mean_ms": 841.1
+        },
+        "VT_4hop": {
+          "exact": 0.0,
+          "recall": 0.6667,
+          "mean_ms": 835.2
+        }
+      },
+      "contextbench_verified_40": {
+        "n_inst": 40,
+        "n_gold_files": 72,
+        "oracle_line_auc": 0.8028,
+        "oracle_r15": 0.6021,
+        "oracle_r20": 0.6462,
+        "oracle_r25": 0.692,
+        "p50_ms_per_file": 246.4,
+        "elapsed_s": 41.0
+      },
+      "squeez_618": {
+        "n": 618,
+        "auc": 0.9447,
+        "abs_auroc": 0.9807,
+        "tok_r10": 0.7937,
+        "tok_r20": 0.8858,
+        "tok_r30": 0.9256,
+        "tok_r50": 0.9688,
+        "span_f1_0": 0.4595,
+        "full_ret_0": 0.6049,
+        "neg_empty_0": 0.7843,
+        "comp_0": 0.8071,
+        "p50_ms": 213.8,
+        "p95_ms": 782.3,
+        "elapsed_s": 181.9,
+        "modes": {
+          "SAFE_FOLD": 112,
+          "FOCUS_MAP": 506
+        },
+        "curve": {
+          "p50": {
+            "f1": 0.4595,
+            "full_ret": 0.6049,
+            "neg_empty": 0.7843,
+            "comp": 0.8071
+          },
+          "p60": {
+            "f1": 0.5446,
+            "full_ret": 0.4762,
+            "neg_empty": 0.7843,
+            "comp": 0.8843
+          },
+          "p65": {
+            "f1": 0.5547,
+            "full_ret": 0.425,
+            "neg_empty": 0.8235,
+            "comp": 0.9059
+          },
+          "p70": {
+            "f1": 0.5592,
+            "full_ret": 0.3845,
+            "neg_empty": 0.8235,
+            "comp": 0.9251
+          },
+          "p75": {
+            "f1": 0.5417,
+            "full_ret": 0.3404,
+            "neg_empty": 0.8235,
+            "comp": 0.9398
+          }
+        },
+        "by_tool": {
+          "build_output": {
+            "n": 8,
+            "auc": 0.914,
+            "tok_r20": 0.7906,
+            "f1": 0.3951
+          },
+          "cargo_build": {
+            "n": 9,
+            "auc": 0.9671,
+            "tok_r20": 0.9301,
+            "f1": 0.5762
+          },
+          "curl": {
+            "n": 28,
+            "auc": 0.9693,
+            "tok_r20": 0.8618,
+            "f1": 0.6102
+          },
+          "docker_build": {
+            "n": 12,
+            "auc": 0.9597,
+            "tok_r20": 0.9424,
+            "f1": 0.5797
+          },
+          "docker_logs": {
+            "n": 18,
+            "auc": 0.9503,
+            "tok_r20": 0.9041,
+            "f1": 0.6704
+          },
+          "eslint": {
+            "n": 5,
+            "auc": 0.9964,
+            "tok_r20": 1.0,
+            "f1": 0.4698
+          },
+          "git_blame": {
+            "n": 10,
+            "auc": 0.9718,
+            "tok_r20": 0.957,
+            "f1": 0.425
+          },
+          "git_diff": {
+            "n": 4,
+            "auc": 0.6319,
+            "tok_r20": 0.1734,
+            "f1": 0.2641
+          },
+          "git_log": {
+            "n": 47,
+            "auc": 0.9406,
+            "tok_r20": 0.8202,
+            "f1": 0.374
+          },
+          "go_build": {
+            "n": 9,
+            "auc": 0.9029,
+            "tok_r20": 0.7092,
+            "f1": 0.3179
+          },
+          "grep": {
+            "n": 74,
+            "auc": 0.965,
+            "tok_r20": 0.8608,
+            "f1": 0.3669
+          },
+          "kubectl": {
+            "n": 11,
+            "auc": 0.9721,
+            "tok_r20": 1.0,
+            "f1": 0.4611
+          },
+          "lint_output": {
+            "n": 1,
+            "auc": 0.75,
+            "tok_r20": 0.0,
+            "f1": 0.5714
+          },
+          "ls": {
+            "n": 22,
+            "auc": 0.9324,
+            "tok_r20": 0.8454,
+            "f1": 0.2783
+          },
+          "make_cmake": {
+            "n": 11,
+            "auc": 0.946,
+            "tok_r20": 0.8653,
+            "f1": 0.4871
+          },
+          "mvn_gradle": {
+            "n": 8,
+            "auc": 0.968,
+            "tok_r20": 0.8046,
+            "f1": 0.7144
+          },
+          "mypy_pyright": {
+            "n": 8,
+            "auc": 0.9832,
+            "tok_r20": 1.0,
+            "f1": 0.3253
+          },
+          "npm_build": {
+            "n": 22,
+            "auc": 0.9839,
+            "tok_r20": 0.9549,
+            "f1": 0.5309
+          },
+          "npm_install": {
+            "n": 19,
+            "auc": 0.9578,
+            "tok_r20": 0.9133,
+            "f1": 0.721
+          },
+          "pip_install": {
+            "n": 28,
+            "auc": 0.9429,
+            "tok_r20": 0.7826,
+            "f1": 0.495
+          },
+          "read_file": {
+            "n": 211,
+            "auc": 0.9208,
+            "tok_r20": 0.9156,
+            "f1": 0.4904
+          },
+          "terraform": {
+            "n": 7,
+            "auc": 0.9831,
+            "tok_r20": 0.9533,
+            "f1": 0.4352
+          },
+          "test_output": {
+            "n": 4,
+            "auc": 0.9848,
+            "tok_r20": 0.8125,
+            "f1": 0.5746
+          },
+          "tsc": {
+            "n": 21,
+            "auc": 0.9956,
+            "tok_r20": 1.0,
+            "f1": 0.2611
+          },
+          "type_check": {
+            "n": 21,
+            "auc": 0.9966,
+            "tok_r20": 1.0,
+            "f1": 0.2511
+          }
+        }
+      },
+      "inference_peak_vram_mib": 3167.4
+    },
+    "bnb_nf4_1skip_L1": {
+      "name": "bnb_nf4_1skip_L1",
+      "bundle_dir": "/content/runs/fovea_3b_v2/bnb_nf4_1skip_L1_export",
+      "gpu": "NVIDIA A100-SXM4-80GB",
+      "disk_mib": 2118.4,
+      "load_s": 2.79,
+      "static_vram_mib": 1613.8,
+      "static_vram_gib": 1.576,
+      "startup_peak_vram_mib": 1613.8,
+      "engine_static_vram_mb": 1613.8,
+      "max_tokens": 16384,
+      "offload_wake": {
+        "offload_alloc_mib": 0.0,
+        "offload_reserved_mib": 0.0,
+        "resident_after_offload": false,
+        "wake_ms": 456.7,
+        "wake_max_abs_diff": 2.384e-07
+      },
+      "ruler_16k_seed2026": {
+        "NIAH_MK3": {
+          "exact": 1.0,
+          "recall": 1.0,
+          "mean_ms": 1007.4
+        },
+        "NIAH_MV": {
+          "exact": 1.0,
+          "recall": 1.0,
+          "mean_ms": 843.1
+        },
+        "VT_4hop": {
+          "exact": 0.3333,
+          "recall": 0.75,
+          "mean_ms": 837.9
+        }
+      },
+      "ruler_16k_seed42": {
+        "NIAH_MK3": {
+          "exact": 1.0,
+          "recall": 1.0,
+          "mean_ms": 1012.1
+        },
+        "NIAH_MV": {
+          "exact": 1.0,
+          "recall": 1.0,
+          "mean_ms": 844.2
+        },
+        "VT_4hop": {
+          "exact": 0.1667,
+          "recall": 0.7083,
+          "mean_ms": 839.0
+        }
+      },
+      "contextbench_verified_40": {
+        "n_inst": 40,
+        "n_gold_files": 72,
+        "oracle_line_auc": 0.8016,
+        "oracle_r15": 0.5981,
+        "oracle_r20": 0.6425,
+        "oracle_r25": 0.6876,
+        "p50_ms_per_file": 247.3,
+        "elapsed_s": 41.0
+      },
+      "squeez_618": {
+        "n": 618,
+        "auc": 0.9454,
+        "abs_auroc": 0.9814,
+        "tok_r10": 0.7987,
+        "tok_r20": 0.8868,
+        "tok_r30": 0.9258,
+        "tok_r50": 0.9683,
+        "span_f1_0": 0.4646,
+        "full_ret_0": 0.6067,
+        "neg_empty_0": 0.8039,
+        "comp_0": 0.8098,
+        "p50_ms": 213.7,
+        "p95_ms": 785.0,
+        "elapsed_s": 181.9,
+        "modes": {
+          "SAFE_FOLD": 123,
+          "FOCUS_MAP": 495
+        },
+        "curve": {
+          "p50": {
+            "f1": 0.4646,
+            "full_ret": 0.6067,
+            "neg_empty": 0.8039,
+            "comp": 0.8098
+          },
+          "p60": {
+            "f1": 0.5457,
+            "full_ret": 0.4744,
+            "neg_empty": 0.8039,
+            "comp": 0.8844
+          },
+          "p65": {
+            "f1": 0.5541,
+            "full_ret": 0.4321,
+            "neg_empty": 0.8039,
+            "comp": 0.9066
+          },
+          "p70": {
+            "f1": 0.5602,
+            "full_ret": 0.388,
+            "neg_empty": 0.8235,
+            "comp": 0.9251
+          },
+          "p75": {
+            "f1": 0.5554,
+            "full_ret": 0.3563,
+            "neg_empty": 0.8627,
+            "comp": 0.9389
+          }
+        },
+        "by_tool": {
+          "build_output": {
+            "n": 8,
+            "auc": 0.9101,
+            "tok_r20": 0.7914,
+            "f1": 0.3984
+          },
+          "cargo_build": {
+            "n": 9,
+            "auc": 0.9689,
+            "tok_r20": 0.9301,
+            "f1": 0.5823
+          },
+          "curl": {
+            "n": 28,
+            "auc": 0.9697,
+            "tok_r20": 0.8586,
+            "f1": 0.596
+          },
+          "docker_build": {
+            "n": 12,
+            "auc": 0.9614,
+            "tok_r20": 0.9424,
+            "f1": 0.5789
+          },
+          "docker_logs": {
+            "n": 18,
+            "auc": 0.9507,
+            "tok_r20": 0.8992,
+            "f1": 0.6707
+          },
+          "eslint": {
+            "n": 5,
+            "auc": 0.9967,
+            "tok_r20": 1.0,
+            "f1": 0.4764
+          },
+          "git_blame": {
+            "n": 10,
+            "auc": 0.9716,
+            "tok_r20": 0.952,
+            "f1": 0.4308
+          },
+          "git_diff": {
+            "n": 4,
+            "auc": 0.6293,
+            "tok_r20": 0.1745,
+            "f1": 0.2641
+          },
+          "git_log": {
+            "n": 47,
+            "auc": 0.9424,
+            "tok_r20": 0.8272,
+            "f1": 0.3801
+          },
+          "go_build": {
+            "n": 9,
+            "auc": 0.9086,
+            "tok_r20": 0.725,
+            "f1": 0.35
+          },
+          "grep": {
+            "n": 74,
+            "auc": 0.9654,
+            "tok_r20": 0.8624,
+            "f1": 0.3687
+          },
+          "kubectl": {
+            "n": 11,
+            "auc": 0.9725,
+            "tok_r20": 1.0,
+            "f1": 0.4557
+          },
+          "lint_output": {
+            "n": 1,
+            "auc": 0.75,
+            "tok_r20": 0.0,
+            "f1": 0.5714
+          },
+          "ls": {
+            "n": 22,
+            "auc": 0.9299,
+            "tok_r20": 0.8454,
+            "f1": 0.2893
+          },
+          "make_cmake": {
+            "n": 11,
+            "auc": 0.947,
+            "tok_r20": 0.8195,
+            "f1": 0.4883
+          },
+          "mvn_gradle": {
+            "n": 8,
+            "auc": 0.9684,
+            "tok_r20": 0.8046,
+            "f1": 0.7078
+          },
+          "mypy_pyright": {
+            "n": 8,
+            "auc": 0.9832,
+            "tok_r20": 1.0,
+            "f1": 0.4513
+          },
+          "npm_build": {
+            "n": 22,
+            "auc": 0.9843,
+            "tok_r20": 0.9549,
+            "f1": 0.5433
+          },
+          "npm_install": {
+            "n": 19,
+            "auc": 0.9573,
+            "tok_r20": 0.9144,
+            "f1": 0.7206
+          },
+          "pip_install": {
+            "n": 28,
+            "auc": 0.9473,
+            "tok_r20": 0.7991,
+            "f1": 0.496
+          },
+          "read_file": {
+            "n": 211,
+            "auc": 0.9213,
+            "tok_r20": 0.9163,
+            "f1": 0.4936
+          },
+          "terraform": {
+            "n": 7,
+            "auc": 0.9832,
+            "tok_r20": 0.9461,
+            "f1": 0.4363
+          },
+          "test_output": {
+            "n": 4,
+            "auc": 0.9847,
+            "tok_r20": 0.8125,
+            "f1": 0.5746
+          },
+          "tsc": {
+            "n": 21,
+            "auc": 0.9959,
+            "tok_r20": 1.0,
+            "f1": 0.2711
+          },
+          "type_check": {
+            "n": 21,
+            "auc": 0.9969,
+            "tok_r20": 1.0,
+            "f1": 0.2679
+          }
+        }
+      },
+      "inference_peak_vram_mib": 3214.1
+    },
+    "bnb_nf4_2skip_L1_L21": {
+      "name": "bnb_nf4_2skip_L1_L21",
+      "bundle_dir": "/content/runs/fovea_3b_v2/bnb_nf4_2skip_L1_L21_export",
+      "gpu": "NVIDIA A100-SXM4-80GB",
+      "disk_mib": 2165.2,
+      "load_s": 2.82,
+      "static_vram_mib": 1660.5,
+      "static_vram_gib": 1.622,
+      "startup_peak_vram_mib": 1660.5,
+      "engine_static_vram_mb": 1660.5,
+      "max_tokens": 16384,
+      "offload_wake": {
+        "offload_alloc_mib": 0.0,
+        "offload_reserved_mib": 0.0,
+        "resident_after_offload": false,
+        "wake_ms": 493.3,
+        "wake_max_abs_diff": 2.384e-07
+      },
+      "ruler_16k_seed2026": {
+        "NIAH_MK3": {
+          "exact": 1.0,
+          "recall": 1.0,
+          "mean_ms": 1009.0
+        },
+        "NIAH_MV": {
+          "exact": 1.0,
+          "recall": 1.0,
+          "mean_ms": 844.4
+        },
+        "VT_4hop": {
+          "exact": 0.3333,
+          "recall": 0.75,
+          "mean_ms": 842.1
+        }
+      },
+      "ruler_16k_seed42": {
+        "NIAH_MK3": {
+          "exact": 1.0,
+          "recall": 1.0,
+          "mean_ms": 1012.7
+        },
+        "NIAH_MV": {
+          "exact": 1.0,
+          "recall": 1.0,
+          "mean_ms": 845.0
+        },
+        "VT_4hop": {
+          "exact": 0.1667,
+          "recall": 0.7083,
+          "mean_ms": 840.1
+        }
+      },
+      "contextbench_verified_40": {
+        "n_inst": 40,
+        "n_gold_files": 72,
+        "oracle_line_auc": 0.8019,
+        "oracle_r15": 0.5985,
+        "oracle_r20": 0.6412,
+        "oracle_r25": 0.6894,
+        "p50_ms_per_file": 247.1,
+        "elapsed_s": 41.2
+      },
+      "squeez_618": {
+        "n": 618,
+        "auc": 0.9458,
+        "abs_auroc": 0.9814,
+        "tok_r10": 0.7994,
+        "tok_r20": 0.8874,
+        "tok_r30": 0.9246,
+        "tok_r50": 0.9683,
+        "span_f1_0": 0.4658,
+        "full_ret_0": 0.6085,
+        "neg_empty_0": 0.8039,
+        "comp_0": 0.8111,
+        "p50_ms": 214.2,
+        "p95_ms": 782.2,
+        "elapsed_s": 182.0,
+        "modes": {
+          "FOCUS_MAP": 495,
+          "SAFE_FOLD": 123
+        },
+        "curve": {
+          "p50": {
+            "f1": 0.4658,
+            "full_ret": 0.6085,
+            "neg_empty": 0.8039,
+            "comp": 0.8111
+          },
+          "p60": {
+            "f1": 0.5454,
+            "full_ret": 0.4727,
+            "neg_empty": 0.8039,
+            "comp": 0.8844
+          },
+          "p65": {
+            "f1": 0.5564,
+            "full_ret": 0.4339,
+            "neg_empty": 0.8235,
+            "comp": 0.9074
+          },
+          "p70": {
+            "f1": 0.5601,
+            "full_ret": 0.3898,
+            "neg_empty": 0.8235,
+            "comp": 0.925
+          },
+          "p75": {
+            "f1": 0.5547,
+            "full_ret": 0.3563,
+            "neg_empty": 0.8627,
+            "comp": 0.9389
+          }
+        },
+        "by_tool": {
+          "build_output": {
+            "n": 8,
+            "auc": 0.9164,
+            "tok_r20": 0.7914,
+            "f1": 0.3984
+          },
+          "cargo_build": {
+            "n": 9,
+            "auc": 0.9694,
+            "tok_r20": 0.9301,
+            "f1": 0.5883
+          },
+          "curl": {
+            "n": 28,
+            "auc": 0.9705,
+            "tok_r20": 0.8586,
+            "f1": 0.5989
+          },
+          "docker_build": {
+            "n": 12,
+            "auc": 0.963,
+            "tok_r20": 0.9424,
+            "f1": 0.5775
+          },
+          "docker_logs": {
+            "n": 18,
+            "auc": 0.9519,
+            "tok_r20": 0.9086,
+            "f1": 0.6726
+          },
+          "eslint": {
+            "n": 5,
+            "auc": 0.997,
+            "tok_r20": 1.0,
+            "f1": 0.4764
+          },
+          "git_blame": {
+            "n": 10,
+            "auc": 0.9705,
+            "tok_r20": 0.9485,
+            "f1": 0.426
+          },
+          "git_diff": {
+            "n": 4,
+            "auc": 0.6309,
+            "tok_r20": 0.1745,
+            "f1": 0.2641
+          },
+          "git_log": {
+            "n": 47,
+            "auc": 0.9403,
+            "tok_r20": 0.8272,
+            "f1": 0.3801
+          },
+          "go_build": {
+            "n": 9,
+            "auc": 0.909,
+            "tok_r20": 0.725,
+            "f1": 0.346
+          },
+          "grep": {
+            "n": 74,
+            "auc": 0.9655,
+            "tok_r20": 0.8603,
+            "f1": 0.3705
+          },
+          "kubectl": {
+            "n": 11,
+            "auc": 0.9727,
+            "tok_r20": 1.0,
+            "f1": 0.4582
+          },
+          "lint_output": {
+            "n": 1,
+            "auc": 0.75,
+            "tok_r20": 0.0,
+            "f1": 0.5714
+          },
+          "ls": {
+            "n": 22,
+            "auc": 0.9301,
+            "tok_r20": 0.8454,
+            "f1": 0.2865
+          },
+          "make_cmake": {
+            "n": 11,
+            "auc": 0.9476,
+            "tok_r20": 0.8195,
+            "f1": 0.4901
+          },
+          "mvn_gradle": {
+            "n": 8,
+            "auc": 0.9703,
+            "tok_r20": 0.8046,
+            "f1": 0.7299
+          },
+          "mypy_pyright": {
+            "n": 8,
+            "auc": 0.9847,
+            "tok_r20": 1.0,
+            "f1": 0.4513
+          },
+          "npm_build": {
+            "n": 22,
+            "auc": 0.9852,
+            "tok_r20": 0.9566,
+            "f1": 0.5465
+          },
+          "npm_install": {
+            "n": 19,
+            "auc": 0.9579,
+            "tok_r20": 0.9144,
+            "f1": 0.7219
+          },
+          "pip_install": {
+            "n": 28,
+            "auc": 0.9484,
+            "tok_r20": 0.8007,
+            "f1": 0.4942
+          },
+          "read_file": {
+            "n": 211,
+            "auc": 0.9221,
+            "tok_r20": 0.9179,
+            "f1": 0.4941
+          },
+          "terraform": {
+            "n": 7,
+            "auc": 0.9831,
+            "tok_r20": 0.9533,
+            "f1": 0.4452
+          },
+          "test_output": {
+            "n": 4,
+            "auc": 0.9839,
+            "tok_r20": 0.8125,
+            "f1": 0.5746
+          },
+          "tsc": {
+            "n": 21,
+            "auc": 0.9959,
+            "tok_r20": 1.0,
+            "f1": 0.2733
+          },
+          "type_check": {
+            "n": 21,
+            "auc": 0.9971,
+            "tok_r20": 1.0,
+            "f1": 0.2739
+          }
+        }
+      },
+      "inference_peak_vram_mib": 3260.9
+    },
+    "hf_bf16": {
+      "name": "hf_bf16",
+      "bundle_dir": "/content/runs/fovea_3b_v2/hf_bf16_export",
+      "gpu": "NVIDIA A100-SXM4-80GB",
+      "disk_mib": 7014.7,
+      "load_s": 3.73,
+      "static_vram_mib": 7005.2,
+      "static_vram_gib": 6.841,
+      "startup_peak_vram_mib": 7005.2,
+      "engine_static_vram_mb": 7005.2,
+      "max_tokens": 16384,
+      "offload_wake": {
+        "offload_alloc_mib": 0.0,
+        "offload_reserved_mib": 0.0,
+        "resident_after_offload": false,
+        "wake_ms": 1924.7,
+        "wake_max_abs_diff": 2.384e-07
+      },
+      "ruler_16k_seed2026": {
+        "NIAH_MK3": {
+          "exact": 1.0,
+          "recall": 1.0,
+          "mean_ms": 998.9
+        },
+        "NIAH_MV": {
+          "exact": 1.0,
+          "recall": 1.0,
+          "mean_ms": 834.7
+        },
+        "VT_4hop": {
+          "exact": 0.0,
+          "recall": 0.625,
+          "mean_ms": 832.0
+        }
+      },
+      "ruler_16k_seed42": {
+        "NIAH_MK3": {
+          "exact": 1.0,
+          "recall": 1.0,
+          "mean_ms": 1002.7
+        },
+        "NIAH_MV": {
+          "exact": 1.0,
+          "recall": 1.0,
+          "mean_ms": 836.9
+        },
+        "VT_4hop": {
+          "exact": 0.1667,
+          "recall": 0.7083,
+          "mean_ms": 831.1
+        }
+      },
+      "contextbench_verified_40": {
+        "n_inst": 40,
+        "n_gold_files": 72,
+        "oracle_line_auc": 0.8018,
+        "oracle_r15": 0.5964,
+        "oracle_r20": 0.6477,
+        "oracle_r25": 0.6931,
+        "p50_ms_per_file": 237.3,
+        "elapsed_s": 40.2
+      },
+      "squeez_618": {
+        "n": 618,
+        "auc": 0.9465,
+        "abs_auroc": 0.9798,
+        "tok_r10": 0.7976,
+        "tok_r20": 0.8902,
+        "tok_r30": 0.9323,
+        "tok_r50": 0.9672,
+        "span_f1_0": 0.475,
+        "full_ret_0": 0.5979,
+        "neg_empty_0": 0.8431,
+        "comp_0": 0.8111,
+        "p50_ms": 205.2,
+        "p95_ms": 776.3,
+        "elapsed_s": 174.9,
+        "modes": {
+          "SAFE_FOLD": 122,
+          "FOCUS_MAP": 496
+        },
+        "curve": {
+          "p50": {
+            "f1": 0.475,
+            "full_ret": 0.5979,
+            "neg_empty": 0.8431,
+            "comp": 0.8111
+          },
+          "p60": {
+            "f1": 0.557,
+            "full_ret": 0.478,
+            "neg_empty": 0.8431,
+            "comp": 0.8841
+          },
+          "p65": {
+            "f1": 0.5667,
+            "full_ret": 0.4268,
+            "neg_empty": 0.8431,
+            "comp": 0.9058
+          },
+          "p70": {
+            "f1": 0.563,
+            "full_ret": 0.3915,
+            "neg_empty": 0.8431,
+            "comp": 0.9243
+          },
+          "p75": {
+            "f1": 0.557,
+            "full_ret": 0.3422,
+            "neg_empty": 0.8824,
+            "comp": 0.9404
+          }
+        },
+        "by_tool": {
+          "build_output": {
+            "n": 8,
+            "auc": 0.9214,
+            "tok_r20": 0.8103,
+            "f1": 0.4296
+          },
+          "cargo_build": {
+            "n": 9,
+            "auc": 0.9706,
+            "tok_r20": 0.9498,
+            "f1": 0.5997
+          },
+          "curl": {
+            "n": 28,
+            "auc": 0.9684,
+            "tok_r20": 0.8511,
+            "f1": 0.591
+          },
+          "docker_build": {
+            "n": 12,
+            "auc": 0.9594,
+            "tok_r20": 0.9436,
+            "f1": 0.5822
+          },
+          "docker_logs": {
+            "n": 18,
+            "auc": 0.9534,
+            "tok_r20": 0.8828,
+            "f1": 0.6763
+          },
+          "eslint": {
+            "n": 5,
+            "auc": 0.996,
+            "tok_r20": 1.0,
+            "f1": 0.4925
+          },
+          "git_blame": {
+            "n": 10,
+            "auc": 0.9711,
+            "tok_r20": 0.9526,
+            "f1": 0.4458
+          },
+          "git_diff": {
+            "n": 4,
+            "auc": 0.6619,
+            "tok_r20": 0.1745,
+            "f1": 0.2434
+          },
+          "git_log": {
+            "n": 47,
+            "auc": 0.9361,
+            "tok_r20": 0.7989,
+            "f1": 0.3789
+          },
+          "go_build": {
+            "n": 9,
+            "auc": 0.926,
+            "tok_r20": 0.7933,
+            "f1": 0.364
+          },
+          "grep": {
+            "n": 74,
+            "auc": 0.9694,
+            "tok_r20": 0.8705,
+            "f1": 0.3843
+          },
+          "kubectl": {
+            "n": 11,
+            "auc": 0.9816,
+            "tok_r20": 1.0,
+            "f1": 0.4941
+          },
+          "lint_output": {
+            "n": 1,
+            "auc": 0.7917,
+            "tok_r20": 0.2841,
+            "f1": 0.5714
+          },
+          "ls": {
+            "n": 22,
+            "auc": 0.9256,
+            "tok_r20": 0.8576,
+            "f1": 0.2603
+          },
+          "make_cmake": {
+            "n": 11,
+            "auc": 0.9553,
+            "tok_r20": 0.8755,
+            "f1": 0.5077
+          },
+          "mvn_gradle": {
+            "n": 8,
+            "auc": 0.9717,
+            "tok_r20": 0.8104,
+            "f1": 0.718
+          },
+          "mypy_pyright": {
+            "n": 8,
+            "auc": 0.9882,
+            "tok_r20": 1.0,
+            "f1": 0.4573
+          },
+          "npm_build": {
+            "n": 22,
+            "auc": 0.9873,
+            "tok_r20": 0.9641,
+            "f1": 0.5568
+          },
+          "npm_install": {
+            "n": 19,
+            "auc": 0.9595,
+            "tok_r20": 0.9154,
+            "f1": 0.7227
+          },
+          "pip_install": {
+            "n": 28,
+            "auc": 0.939,
+            "tok_r20": 0.7832,
+            "f1": 0.4951
+          },
+          "read_file": {
+            "n": 211,
+            "auc": 0.9225,
+            "tok_r20": 0.9225,
+            "f1": 0.5127
+          },
+          "terraform": {
+            "n": 7,
+            "auc": 0.9844,
+            "tok_r20": 0.9578,
+            "f1": 0.4757
+          },
+          "test_output": {
+            "n": 4,
+            "auc": 0.9847,
+            "tok_r20": 0.8125,
+            "f1": 0.5482
+          },
+          "tsc": {
+            "n": 21,
+            "auc": 0.9964,
+            "tok_r20": 1.0,
+            "f1": 0.278
+          },
+          "type_check": {
+            "n": 21,
+            "auc": 0.9977,
+            "tok_r20": 1.0,
+            "f1": 0.2622
+          }
+        }
+      },
+      "inference_peak_vram_mib": 8597.4
+    }
+  }
+}

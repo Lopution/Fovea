@@ -1,0 +1,223 @@
+Pre-tokenized 10040 train docs (13138 windows) + 468 val docs in 193.2s (8 workers)
+Loading weights:   0%|          | 0/200 [00:00<?, ?it/s]Loading weights: 100%|██████████| 200/200 [00:00<00:00, 6214.61it/s]
+Liger-Kernel enabled per-instance on training LlamaModel (rope=True, lossless BF16)
+Selective gradient checkpointing enabled on first 6 decoder layers
+/usr/local/lib/python3.13/dist-packages/peft/import_utils.py:195: UserWarning: Found an incompatible version of torchao. Found version 0.10.0, but only versions above 0.16.0 are supported. torchao support in PEFT is disabled; if you want to use a torchao-quantized model with PEFT, please upgrade torchao.
+  warnings.warn(
+FastCast enabled on PEFT LoRA layers (zero BF16->FP32->BF16 input bounce, 100% FP32 LoRA master weights)
+trainable params: 23,969,792 || all params: 3,683,376,128 || trainable%: 0.6508
+FoveaV1Head (arch_v2, L22, aux=(7, 15), struct_dim=7, pure_causal=True, layers=2): 4,530,448 params
+Backend impl 'liger_kernel.ops.backends._cutedsl.rope' for op 'rope' could not be imported: ImportError: cutedsl backend requires the NVIDIA CUTLASS Python DSL (CuTe DSL). Install it with `pip install nvidia-cutlass-dsl`, or when installing Liger-Kernel use `pip install 'liger-kernel[cutedsl]'`.
+Backend impl 'liger_kernel.ops.backends._ascend.rope' for op 'rope' could not be imported: ImportError: cannot import name 'tanh' from 'triton.language.math' (/usr/local/lib/python3.13/dist-packages/triton/language/math.py)
+  [ep 1/2 step 1/1256] loss=1.4671 (psbf=0.190 rk=0.752 ex=0.712 cog=0.787 xw=0.151) elapsed=22s
+  [ep 1/2 step 5/1256] loss=1.4734 (psbf=0.185 rk=0.952 ex=0.677 cog=0.703 xw=0.229) elapsed=120s
+  [ep 1/2 step 10/1256] loss=1.2637 (psbf=0.170 rk=1.043 ex=0.563 cog=0.597 xw=0.134) elapsed=268s
+  [ep 1/2 step 20/1256] loss=1.3457 (psbf=0.191 rk=1.185 ex=0.579 cog=0.356 xw=0.135) elapsed=584s
+  [ep 1/2 step 30/1256] loss=1.3561 (psbf=0.172 rk=1.200 ex=0.597 cog=0.390 xw=0.281) elapsed=862s
+  [ep 1/2 step 40/1256] loss=1.2497 (psbf=0.139 rk=1.113 ex=0.676 cog=0.378 xw=0.327) elapsed=1169s
+  [ep 1/2 step 50/1256] loss=1.2332 (psbf=0.128 rk=0.812 ex=0.722 cog=0.366 xw=0.143) elapsed=1482s
+  [ep 1/2 step 60/1256] loss=1.3423 (psbf=0.184 rk=1.381 ex=0.591 cog=0.170 xw=0.135) elapsed=1747s
+  [ep 1/2 step 70/1256] loss=1.2531 (psbf=0.182 rk=1.290 ex=0.431 cog=0.157 xw=0.268) elapsed=1994s
+  [ep 1/2 step 80/1256] loss=0.8194 (psbf=0.110 rk=0.838 ex=0.300 cog=0.373 xw=0.000) elapsed=2343s
+  [ep 1/2 step 90/1256] loss=0.9439 (psbf=0.125 rk=0.934 ex=0.344 cog=0.420 xw=0.000) elapsed=2638s
+  [ep 1/2 step 100/1256] loss=1.1608 (psbf=0.139 rk=1.084 ex=0.563 cog=0.232 xw=0.045) elapsed=2893s
+  [ep 1/2 step 110/1256] loss=1.2981 (psbf=0.171 rk=1.269 ex=0.631 cog=0.455 xw=0.091) elapsed=3228s
+  [ep 1/2 step 120/1256] loss=0.7641 (psbf=0.087 rk=0.763 ex=0.335 cog=0.386 xw=0.022) elapsed=3496s
+  [ep 1/2 step 130/1256] loss=0.8624 (psbf=0.111 rk=0.774 ex=0.366 cog=0.437 xw=0.000) elapsed=3749s
+  [ep 1/2 step 140/1256] loss=0.7844 (psbf=0.088 rk=0.628 ex=0.454 cog=0.506 xw=0.000) elapsed=4055s
+  [ep 1/2 step 150/1256] loss=0.9234 (psbf=0.135 rk=1.153 ex=0.248 cog=0.206 xw=0.029) elapsed=4351s
+[Ep 1 Step 150] VAL auc=0.8849 (sw=0.8652 mw=0.9430) r15=0.7124 (sw=0.6540 mw=0.8834) f1=0.4100 abs=0.9045 neg_empty=0.7798 closed_auc=0.7385 conflict_auc=0.9325 comp=0.8292
+  [ep 1/2 step 160/1256] loss=0.9175 (psbf=0.102 rk=0.693 ex=0.413 cog=0.390 xw=0.187) elapsed=4929s
+  [ep 1/2 step 170/1256] loss=0.6360 (psbf=0.077 rk=0.722 ex=0.175 cog=0.514 xw=0.003) elapsed=5206s
+  [ep 1/2 step 180/1256] loss=0.6060 (psbf=0.051 rk=0.570 ex=0.312 cog=0.451 xw=0.029) elapsed=5462s
+  [ep 1/2 step 190/1256] loss=0.8395 (psbf=0.081 rk=0.663 ex=0.469 cog=0.243 xw=0.083) elapsed=5734s
+  [ep 1/2 step 200/1256] loss=0.8808 (psbf=0.111 rk=0.672 ex=0.426 cog=0.173 xw=0.138) elapsed=5963s
+  [ep 1/2 step 210/1256] loss=0.7905 (psbf=0.100 rk=0.979 ex=0.217 cog=0.391 xw=0.093) elapsed=6229s
+  [ep 1/2 step 220/1256] loss=0.6765 (psbf=0.066 rk=0.581 ex=0.347 cog=0.406 xw=0.000) elapsed=6504s
+  [ep 1/2 step 230/1256] loss=0.7690 (psbf=0.063 rk=0.443 ex=0.470 cog=0.283 xw=0.178) elapsed=6789s
+  [ep 1/2 step 240/1256] loss=0.8702 (psbf=0.109 rk=0.806 ex=0.370 cog=0.276 xw=0.096) elapsed=7040s
+  [ep 1/2 step 250/1256] loss=0.9603 (psbf=0.113 rk=0.890 ex=0.431 cog=0.290 xw=0.077) elapsed=7344s
+  [ep 1/2 step 260/1256] loss=1.0313 (psbf=0.099 rk=0.889 ex=0.569 cog=0.388 xw=0.129) elapsed=7644s
+  [ep 1/2 step 270/1256] loss=0.7355 (psbf=0.053 rk=0.382 ex=0.504 cog=0.203 xw=0.125) elapsed=7888s
+  [ep 1/2 step 280/1256] loss=0.6997 (psbf=0.077 rk=0.589 ex=0.346 cog=0.452 xw=0.011) elapsed=8154s
+  [ep 1/2 step 290/1256] loss=0.8344 (psbf=0.093 rk=0.779 ex=0.321 cog=0.340 xw=0.233) elapsed=8443s
+  [ep 1/2 step 300/1256] loss=0.8339 (psbf=0.092 rk=0.830 ex=0.422 cog=0.229 xw=0.019) elapsed=8741s
+[Ep 1 Step 300] VAL auc=0.8913 (sw=0.8717 mw=0.9488) r15=0.7218 (sw=0.6605 mw=0.9015) f1=0.4238 abs=0.9239 neg_empty=0.7523 closed_auc=0.8157 conflict_auc=0.9788 comp=0.8444
+  [ep 1/2 step 310/1256] loss=0.9166 (psbf=0.116 rk=0.732 ex=0.476 cog=0.279 xw=0.055) elapsed=9311s
+  [ep 1/2 step 320/1256] loss=0.7633 (psbf=0.088 rk=0.665 ex=0.288 cog=0.326 xw=0.117) elapsed=9564s
+  [ep 1/2 step 330/1256] loss=0.6353 (psbf=0.067 rk=0.407 ex=0.361 cog=0.266 xw=0.078) elapsed=9845s
+  [ep 1/2 step 340/1256] loss=0.5996 (psbf=0.048 rk=0.468 ex=0.288 cog=0.321 xw=0.176) elapsed=10143s
+  [ep 1/2 step 350/1256] loss=0.7540 (psbf=0.088 rk=0.810 ex=0.385 cog=0.268 xw=0.000) elapsed=10393s
+  [ep 1/2 step 360/1256] loss=0.9593 (psbf=0.082 rk=0.501 ex=0.587 cog=0.288 xw=0.396) elapsed=10680s
+  [ep 1/2 step 370/1256] loss=0.9473 (psbf=0.130 rk=0.873 ex=0.410 cog=0.124 xw=0.186) elapsed=10956s
+  [ep 1/2 step 380/1256] loss=0.7070 (psbf=0.085 rk=0.773 ex=0.226 cog=0.383 xw=0.000) elapsed=11185s
+  [ep 1/2 step 390/1256] loss=0.7695 (psbf=0.087 rk=0.695 ex=0.350 cog=0.246 xw=0.028) elapsed=11449s
+  [ep 1/2 step 400/1256] loss=0.8758 (psbf=0.134 rk=0.989 ex=0.272 cog=0.197 xw=0.000) elapsed=11687s
+  [ep 1/2 step 410/1256] loss=0.7935 (psbf=0.103 rk=0.829 ex=0.319 cog=0.291 xw=0.047) elapsed=11960s
+  [ep 1/2 step 420/1256] loss=0.6227 (psbf=0.073 rk=0.544 ex=0.319 cog=0.226 xw=0.000) elapsed=12262s
+  [ep 1/2 step 430/1256] loss=0.6263 (psbf=0.074 rk=0.729 ex=0.237 cog=0.223 xw=0.060) elapsed=12561s
+  [ep 1/2 step 440/1256] loss=0.5738 (psbf=0.062 rk=0.432 ex=0.314 cog=0.382 xw=0.003) elapsed=12887s
+  [ep 1/2 step 450/1256] loss=0.5430 (psbf=0.064 rk=0.560 ex=0.189 cog=0.220 xw=0.103) elapsed=13169s
+[Ep 1 Step 450] VAL auc=0.8988 (sw=0.8804 mw=0.9529) r15=0.7329 (sw=0.6759 mw=0.9002) f1=0.4337 abs=0.9531 neg_empty=0.7706 closed_auc=0.8127 conflict_auc=0.9831 comp=0.8563
+  [ep 1/2 step 460/1256] loss=0.5336 (psbf=0.058 rk=0.422 ex=0.250 cog=0.169 xw=0.003) elapsed=13734s
+  [ep 1/2 step 470/1256] loss=0.7655 (psbf=0.117 rk=0.755 ex=0.225 cog=0.202 xw=0.017) elapsed=13993s
+  [ep 1/2 step 480/1256] loss=0.7472 (psbf=0.056 rk=0.460 ex=0.463 cog=0.317 xw=0.000) elapsed=14233s
+  [ep 1/2 step 490/1256] loss=0.7632 (psbf=0.085 rk=0.832 ex=0.381 cog=0.141 xw=0.016) elapsed=14501s
+  [ep 1/2 step 500/1256] loss=0.7223 (psbf=0.084 rk=0.504 ex=0.341 cog=0.220 xw=0.050) elapsed=14763s
+  [ep 1/2 step 510/1256] loss=0.6663 (psbf=0.088 rk=0.581 ex=0.273 cog=0.264 xw=0.019) elapsed=15053s
+  [ep 1/2 step 520/1256] loss=0.7175 (psbf=0.090 rk=0.696 ex=0.295 cog=0.188 xw=0.068) elapsed=15335s
+  [ep 1/2 step 530/1256] loss=0.7845 (psbf=0.082 rk=0.613 ex=0.397 cog=0.247 xw=0.139) elapsed=15604s
+  [ep 1/2 step 540/1256] loss=0.7597 (psbf=0.075 rk=0.716 ex=0.357 cog=0.300 xw=0.177) elapsed=15903s
+  [ep 1/2 step 550/1256] loss=0.8509 (psbf=0.106 rk=0.829 ex=0.370 cog=0.290 xw=0.099) elapsed=16189s
+  [ep 1/2 step 560/1256] loss=0.6923 (psbf=0.079 rk=0.629 ex=0.334 cog=0.205 xw=0.018) elapsed=16444s
+  [ep 1/2 step 570/1256] loss=0.8725 (psbf=0.120 rk=1.025 ex=0.324 cog=0.258 xw=0.071) elapsed=16715s
+  [ep 1/2 step 580/1256] loss=1.0160 (psbf=0.091 rk=0.496 ex=0.634 cog=0.300 xw=0.127) elapsed=17017s
+  [ep 1/2 step 590/1256] loss=0.6325 (psbf=0.077 rk=0.860 ex=0.178 cog=0.275 xw=0.010) elapsed=17286s
+  [ep 1/2 step 600/1256] loss=0.7892 (psbf=0.123 rk=0.659 ex=0.382 cog=0.195 xw=0.024) elapsed=17547s
+[Ep 1 Step 600] VAL auc=0.8962 (sw=0.8775 mw=0.9508) r15=0.7305 (sw=0.6742 mw=0.8955) f1=0.4108 abs=0.9542 neg_empty=0.9174 closed_auc=0.8346 conflict_auc=0.9879 comp=0.8559
+  [ep 1/2 step 610/1256] loss=0.4989 (psbf=0.065 rk=0.638 ex=0.147 cog=0.215 xw=0.023) elapsed=18083s
+  [ep 1/2 step 620/1256] loss=0.8791 (psbf=0.106 rk=0.780 ex=0.346 cog=0.195 xw=0.293) elapsed=18385s
+  [ep 1/2 step 628/1256] loss=0.7921 (psbf=0.118 rk=0.989 ex=0.263 cog=0.232 xw=0.000) elapsed=18608s
+[Ep 1] VAL auc=0.8989 (sw=0.8800 mw=0.9544) r15=0.7350 (sw=0.6755 mw=0.9094) f1=0.4101 abs=0.9519 neg_empty=0.8716 closed_auc=0.8386 conflict_auc=0.9873 comp=0.8582
+  [ep 2/2 step 630/1256] loss=0.7302 (psbf=0.086 rk=0.763 ex=0.337 cog=0.239 xw=0.050) elapsed=18945s
+  [ep 2/2 step 640/1256] loss=0.7630 (psbf=0.110 rk=0.860 ex=0.197 cog=0.255 xw=0.028) elapsed=19228s
+  [ep 2/2 step 650/1256] loss=0.8972 (psbf=0.104 rk=0.972 ex=0.373 cog=0.200 xw=0.140) elapsed=19531s
+  [ep 2/2 step 660/1256] loss=0.4605 (psbf=0.053 rk=0.481 ex=0.197 cog=0.216 xw=0.008) elapsed=19794s
+  [ep 2/2 step 670/1256] loss=0.7878 (psbf=0.077 rk=0.639 ex=0.384 cog=0.315 xw=0.123) elapsed=20104s
+  [ep 2/2 step 680/1256] loss=0.5679 (psbf=0.051 rk=0.525 ex=0.231 cog=0.369 xw=0.133) elapsed=20407s
+  [ep 2/2 step 690/1256] loss=0.5177 (psbf=0.064 rk=0.520 ex=0.192 cog=0.321 xw=0.000) elapsed=20689s
+  [ep 2/2 step 700/1256] loss=0.6983 (psbf=0.067 rk=0.524 ex=0.392 cog=0.445 xw=0.073) elapsed=20969s
+  [ep 2/2 step 710/1256] loss=0.8149 (psbf=0.106 rk=0.724 ex=0.408 cog=0.300 xw=0.034) elapsed=21289s
+  [ep 2/2 step 720/1256] loss=0.7772 (psbf=0.073 rk=0.513 ex=0.489 cog=0.127 xw=0.013) elapsed=21551s
+  [ep 2/2 step 730/1256] loss=0.5521 (psbf=0.065 rk=0.619 ex=0.222 cog=0.224 xw=0.000) elapsed=21791s
+  [ep 2/2 step 740/1256] loss=1.1103 (psbf=0.137 rk=0.790 ex=0.579 cog=0.294 xw=0.375) elapsed=22086s
+  [ep 2/2 step 750/1256] loss=0.8463 (psbf=0.065 rk=0.442 ex=0.605 cog=0.208 xw=0.152) elapsed=22364s
+[Ep 2 Step 750] VAL auc=0.8974 (sw=0.8771 mw=0.9568) r15=0.7301 (sw=0.6678 mw=0.9129) f1=0.4545 abs=0.9539 neg_empty=0.8165 closed_auc=0.8621 conflict_auc=0.9912 comp=0.8578
+  [ep 2/2 step 760/1256] loss=0.5314 (psbf=0.060 rk=0.596 ex=0.188 cog=0.207 xw=0.019) elapsed=22889s
+  [ep 2/2 step 770/1256] loss=0.5214 (psbf=0.051 rk=0.426 ex=0.223 cog=0.371 xw=0.122) elapsed=23170s
+  [ep 2/2 step 780/1256] loss=0.6736 (psbf=0.072 rk=0.617 ex=0.288 cog=0.410 xw=0.037) elapsed=23456s
+  [ep 2/2 step 790/1256] loss=0.8189 (psbf=0.097 rk=0.809 ex=0.340 cog=0.216 xw=0.109) elapsed=23758s
+  [ep 2/2 step 800/1256] loss=0.9085 (psbf=0.110 rk=0.755 ex=0.411 cog=0.267 xw=0.143) elapsed=24025s
+  [ep 2/2 step 810/1256] loss=0.5654 (psbf=0.073 rk=0.758 ex=0.173 cog=0.196 xw=0.001) elapsed=24308s
+  [ep 2/2 step 820/1256] loss=0.6561 (psbf=0.070 rk=0.542 ex=0.282 cog=0.312 xw=0.193) elapsed=24584s
+  [ep 2/2 step 830/1256] loss=0.9994 (psbf=0.149 rk=0.920 ex=0.379 cog=0.253 xw=0.184) elapsed=24864s
+  [ep 2/2 step 840/1256] loss=0.5689 (psbf=0.066 rk=0.745 ex=0.227 cog=0.216 xw=0.002) elapsed=25123s
+  [ep 2/2 step 850/1256] loss=0.9232 (psbf=0.104 rk=0.766 ex=0.490 cog=0.205 xw=0.129) elapsed=25450s
+  [ep 2/2 step 860/1256] loss=0.8191 (psbf=0.119 rk=0.857 ex=0.381 cog=0.184 xw=0.009) elapsed=25725s
+  [ep 2/2 step 870/1256] loss=0.5333 (psbf=0.056 rk=0.657 ex=0.195 cog=0.166 xw=0.087) elapsed=25999s
+  [ep 2/2 step 880/1256] loss=0.6566 (psbf=0.094 rk=0.474 ex=0.341 cog=0.164 xw=0.133) elapsed=26261s
+  [ep 2/2 step 890/1256] loss=0.5960 (psbf=0.075 rk=0.736 ex=0.214 cog=0.297 xw=0.000) elapsed=26515s
+  [ep 2/2 step 900/1256] loss=0.3940 (psbf=0.043 rk=0.522 ex=0.139 cog=0.169 xw=0.012) elapsed=26806s
+[Ep 2 Step 900] VAL auc=0.8994 (sw=0.8812 mw=0.9530) r15=0.7382 (sw=0.6800 mw=0.9088) f1=0.4236 abs=0.9550 neg_empty=0.8349 closed_auc=0.8829 conflict_auc=0.9926 comp=0.8625
+  [ep 2/2 step 910/1256] loss=0.9170 (psbf=0.113 rk=0.999 ex=0.305 cog=0.330 xw=0.169) elapsed=27357s
+  [ep 2/2 step 920/1256] loss=0.6345 (psbf=0.084 rk=0.625 ex=0.258 cog=0.255 xw=0.044) elapsed=27640s
+  [ep 2/2 step 930/1256] loss=0.5468 (psbf=0.030 rk=0.310 ex=0.479 cog=0.463 xw=0.001) elapsed=27896s
+  [ep 2/2 step 940/1256] loss=0.3912 (psbf=0.037 rk=0.428 ex=0.138 cog=0.237 xw=0.062) elapsed=28208s
+  [ep 2/2 step 950/1256] loss=0.5248 (psbf=0.053 rk=0.503 ex=0.261 cog=0.298 xw=0.001) elapsed=28475s
+  [ep 2/2 step 960/1256] loss=0.7674 (psbf=0.099 rk=0.845 ex=0.282 cog=0.234 xw=0.000) elapsed=28736s
+  [ep 2/2 step 970/1256] loss=0.5611 (psbf=0.073 rk=0.667 ex=0.188 cog=0.146 xw=0.018) elapsed=29031s
+  [ep 2/2 step 980/1256] loss=0.4383 (psbf=0.048 rk=0.489 ex=0.206 cog=0.204 xw=0.001) elapsed=29292s
+  [ep 2/2 step 990/1256] loss=0.5106 (psbf=0.071 rk=0.618 ex=0.140 cog=0.133 xw=0.040) elapsed=29602s
+  [ep 2/2 step 1000/1256] loss=0.6234 (psbf=0.075 rk=0.620 ex=0.226 cog=0.356 xw=0.000) elapsed=29873s
+  [ep 2/2 step 1010/1256] loss=0.6452 (psbf=0.049 rk=0.504 ex=0.453 cog=0.492 xw=0.001) elapsed=30133s
+  [ep 2/2 step 1020/1256] loss=0.7038 (psbf=0.081 rk=0.612 ex=0.335 cog=0.232 xw=0.112) elapsed=30417s
+  [ep 2/2 step 1030/1256] loss=0.5423 (psbf=0.085 rk=0.647 ex=0.121 cog=0.165 xw=0.000) elapsed=30688s
+  [ep 2/2 step 1040/1256] loss=0.5915 (psbf=0.078 rk=0.664 ex=0.145 cog=0.402 xw=0.016) elapsed=30949s
+  [ep 2/2 step 1050/1256] loss=0.4710 (psbf=0.065 rk=0.582 ex=0.115 cog=0.241 xw=0.000) elapsed=31251s
+[Ep 2 Step 1050] VAL auc=0.9003 (sw=0.8823 mw=0.9531) r15=0.7473 (sw=0.6924 mw=0.9081) f1=0.4285 abs=0.9558 neg_empty=0.8624 closed_auc=0.8669 conflict_auc=0.9939 comp=0.8651
+  [ep 2/2 step 1060/1256] loss=0.4054 (psbf=0.044 rk=0.386 ex=0.196 cog=0.175 xw=0.002) elapsed=31798s
+  [ep 2/2 step 1070/1256] loss=0.4575 (psbf=0.064 rk=0.544 ex=0.122 cog=0.146 xw=0.019) elapsed=32093s
+  [ep 2/2 step 1080/1256] loss=0.6082 (psbf=0.056 rk=0.476 ex=0.279 cog=0.545 xw=0.076) elapsed=32352s
+  [ep 2/2 step 1090/1256] loss=0.6972 (psbf=0.075 rk=0.601 ex=0.359 cog=0.198 xw=0.082) elapsed=32649s
+  [ep 2/2 step 1100/1256] loss=0.4203 (psbf=0.047 rk=0.522 ex=0.132 cog=0.234 xw=0.004) elapsed=32928s
+  [ep 2/2 step 1110/1256] loss=0.4973 (psbf=0.056 rk=0.495 ex=0.244 cog=0.203 xw=0.055) elapsed=33188s
+  [ep 2/2 step 1120/1256] loss=0.4980 (psbf=0.055 rk=0.632 ex=0.169 cog=0.286 xw=0.007) elapsed=33495s
+  [ep 2/2 step 1130/1256] loss=0.4666 (psbf=0.051 rk=0.434 ex=0.198 cog=0.250 xw=0.010) elapsed=33748s
+  [ep 2/2 step 1140/1256] loss=0.8274 (psbf=0.136 rk=0.747 ex=0.296 cog=0.212 xw=0.037) elapsed=34033s
+  [ep 2/2 step 1150/1256] loss=0.6932 (psbf=0.073 rk=0.618 ex=0.353 cog=0.284 xw=0.000) elapsed=34301s
+  [ep 2/2 step 1160/1256] loss=0.6148 (psbf=0.068 rk=0.674 ex=0.187 cog=0.306 xw=0.121) elapsed=34553s
+  [ep 2/2 step 1170/1256] loss=0.8308 (psbf=0.079 rk=0.434 ex=0.561 cog=0.316 xw=0.128) elapsed=34837s
+  [ep 2/2 step 1180/1256] loss=0.5161 (psbf=0.053 rk=0.397 ex=0.294 cog=0.419 xw=0.000) elapsed=35126s
+  [ep 2/2 step 1190/1256] loss=0.5420 (psbf=0.066 rk=0.706 ex=0.131 cog=0.343 xw=0.005) elapsed=35371s
+  [ep 2/2 step 1200/1256] loss=0.5287 (psbf=0.069 rk=0.440 ex=0.273 cog=0.228 xw=0.001) elapsed=35629s
+[Ep 2 Step 1200] VAL auc=0.9007 (sw=0.8828 mw=0.9529) r15=0.7470 (sw=0.6920 mw=0.9083) f1=0.4351 abs=0.9569 neg_empty=0.8532 closed_auc=0.8725 conflict_auc=0.9921 comp=0.8655
+  [ep 2/2 step 1210/1256] loss=0.7732 (psbf=0.097 rk=0.894 ex=0.264 cog=0.300 xw=0.066) elapsed=36187s
+  [ep 2/2 step 1220/1256] loss=1.0292 (psbf=0.145 rk=0.830 ex=0.583 cog=0.204 xw=0.046) elapsed=36459s
+  [ep 2/2 step 1230/1256] loss=0.3534 (psbf=0.034 rk=0.389 ex=0.146 cog=0.262 xw=0.000) elapsed=36729s
+  [ep 2/2 step 1240/1256] loss=0.9607 (psbf=0.118 rk=0.893 ex=0.481 cog=0.236 xw=0.000) elapsed=37016s
+  [ep 2/2 step 1250/1256] loss=0.3980 (psbf=0.039 rk=0.380 ex=0.148 cog=0.235 xw=0.010) elapsed=37313s
+  [ep 2/2 step 1256/1256] loss=0.5596 (psbf=0.063 rk=0.731 ex=0.128 cog=0.452 xw=0.000) elapsed=37434s
+[Ep 2] VAL auc=0.9011 (sw=0.8836 mw=0.9524) r15=0.7467 (sw=0.6920 mw=0.9071) f1=0.4334 abs=0.9580 neg_empty=0.8899 closed_auc=0.8737 conflict_auc=0.9917 comp=0.8659
+Loading weights:   0%|          | 0/200 [00:00<?, ?it/s]Loading weights: 100%|██████████| 200/200 [00:00<00:00, 5982.85it/s]
+Writing model shards:   0%|          | 0/1 [00:00<?, ?it/s]Writing model shards: 100%|██████████| 1/1 [00:22<00:00, 22.51s/it]Writing model shards: 100%|██████████| 1/1 [00:22<00:00, 22.51s/it]
+Loading weights:   0%|          | 0/200 [00:00<?, ?it/s]Loading weights: 100%|██████████| 200/200 [00:00<00:00, 6454.02it/s]
+Loading weights:   0%|          | 0/200 [00:00<?, ?it/s]Loading weights: 100%|██████████| 200/200 [00:00<00:00, 6461.72it/s]
+Loading weights:   0%|          | 0/200 [00:00<?, ?it/s]Loading weights:   0%|          | 1/200 [00:00<00:53,  3.74it/s]Loading weights:   6%|▌         | 12/200 [00:00<00:04, 39.20it/s]Loading weights:  11%|█         | 22/200 [00:00<00:03, 58.61it/s]Loading weights:  16%|█▌        | 32/200 [00:00<00:02, 71.41it/s]Loading weights:  22%|██▎       | 45/200 [00:00<00:01, 87.59it/s]Loading weights:  28%|██▊       | 57/200 [00:00<00:01, 96.25it/s]Loading weights:  34%|███▍      | 68/200 [00:00<00:01, 94.86it/s]Loading weights:  40%|████      | 81/200 [00:01<00:01, 102.73it/s]Loading weights:  46%|████▋     | 93/200 [00:01<00:01, 106.55it/s]Loading weights:  52%|█████▏    | 104/200 [00:01<00:00, 101.75it/s]Loading weights:  58%|█████▊    | 117/200 [00:01<00:00, 107.34it/s]Loading weights:  64%|██████▍   | 129/200 [00:01<00:00, 109.50it/s]Loading weights:  70%|███████   | 141/200 [00:01<00:00, 106.20it/s]Loading weights:  76%|███████▋  | 153/200 [00:01<00:00, 107.71it/s]Loading weights:  82%|████████▎ | 165/200 [00:01<00:00, 109.65it/s]Loading weights:  88%|████████▊ | 177/200 [00:01<00:00, 106.37it/s]Loading weights:  94%|█████████▍| 189/200 [00:02<00:00, 107.65it/s]Loading weights: 100%|██████████| 200/200 [00:02<00:00, 95.07it/s] 
+Writing model shards:   0%|          | 0/1 [00:00<?, ?it/s]Writing model shards: 100%|██████████| 1/1 [00:03<00:00,  3.46s/it]Writing model shards: 100%|██████████| 1/1 [00:03<00:00,  3.46s/it]
+Loading weights:   0%|          | 0/199 [00:00<?, ?it/s]Loading weights:  19%|█▉        | 38/199 [00:00<00:00, 348.42it/s]Loading weights:  37%|███▋      | 74/199 [00:00<00:00, 339.51it/s]Loading weights:  54%|█████▍    | 108/199 [00:00<00:00, 326.83it/s]Loading weights:  71%|███████▏  | 142/199 [00:00<00:00, 331.06it/s]Loading weights:  89%|████████▉ | 177/199 [00:00<00:00, 335.10it/s]Loading weights: 100%|██████████| 199/199 [00:00<00:00, 350.96it/s]
+[transformers] [1mLlamaModel LOAD REPORT[0m from: /content/runs/fovea_3b_v2/bnb_nf4_0skip_export
+Key                 | Status  | 
+--------------------+---------+-
+embed_tokens.weight | MISSING | 
+
+Notes:
+- MISSING:	those params were newly initialized because missing from the checkpoint. Consider training on your downstream task.
+EXPORT REPORT: {
+  "model_id": "fovea-3b-v2",
+  "bidir_from_layer": 0,
+  "fp16_down_layers": [
+    1,
+    19,
+    20,
+    21
+  ],
+  "hf_max_logit_diff": 0.016099,
+  "hf_top1_parity": true,
+  "calibration": {
+    "bundle_dir": "/content/runs/fovea_3b_v2/hf_bf16_export",
+    "val_calib_docs": 632,
+    "val_calib_windows": 807,
+    "exists_temp": 1.16,
+    "exists_bias": -0.24,
+    "expectile_tau": 0.82,
+    "at_keep_frac_25": {
+      "safe_fold_rate_on_loc_pos": 0.2944,
+      "safe_fold_cond_recall": 0.9931,
+      "unclosed_or_conflict_safe_fold_leak": 0.0,
+      "no_match_recall_on_neg": 0.2868,
+      "no_match_false_positives": 0
+    }
+  },
+  "bnb_nf4_pack_s": 25.8,
+  "bnb_nf4_skip_layers": [],
+  "bnb_nf4_max_logit_diff": 0.349239,
+  "bnb_nf4_rel_diff": 0.349239,
+  "bnb_nf4_prob_diff": 0.058422,
+  "bnb_nf4_exists_diff": 0.447311,
+  "bnb_nf4_exists_prob_diff": 0.099856,
+  "bnb_nf4_top1_parity": true,
+  "bnb_nf4_long_max_diff": 0.602547,
+  "bnb_nf4_long_rel_diff": 0.138322,
+  "bnb_nf4_long_prob_diff": 0.127914,
+  "bnb_nf4_long_pearson": 0.962427,
+  "bnb_nf4_long_exists_diff": 0.059059,
+  "bnb_nf4_long_exists_prob_diff": 0.014726,
+  "bnb_nf4_long_top1_parity": true,
+  "bnb_nf4_static_vram_mb": 2193.8,
+  "bnb_nf4_kernel": "bnb_nf4_bfloat16"
+}
+Traceback (most recent call last):
+  File "/content/fovea/scripts/train_v1.py", line 1887, in <module>
+    main()
+    ~~~~^^
+  File "/content/fovea/scripts/train_v1.py", line 1858, in main
+    rep = _export_v1_bundles(
+        args.base_model,
+    ...<13 lines>...
+        calib_tau=args.calib_tau,
+    )
+  File "/content/fovea/scripts/train_v1.py", line 1079, in _export_v1_bundles
+    report["bnb_nf4_top1_parity"]
+    ...<7 lines>...
+    and report["bnb_nf4_long_exists_prob_diff"] < 0.08
+AssertionError: bnb_nf4 parity failed: {'model_id': 'fovea-3b-v2', 'bidir_from_layer': 0, 'fp16_down_layers': [1, 19, 20, 21], 'hf_max_logit_diff': 0.016099, 'hf_top1_parity': True, 'calibration': {'bundle_dir': '/content/runs/fovea_3b_v2/hf_bf16_export', 'val_calib_docs': 632, 'val_calib_windows': 807, 'exists_temp': 1.16, 'exists_bias': -0.24, 'expectile_tau': 0.82, 'at_keep_frac_25': {'safe_fold_rate_on_loc_pos': 0.2944, 'safe_fold_cond_recall': 0.9931, 'unclosed_or_conflict_safe_fold_leak': 0.0, 'no_match_recall_on_neg': 0.2868, 'no_match_false_positives': 0}}, 'bnb_nf4_pack_s': 25.8, 'bnb_nf4_skip_layers': [], 'bnb_nf4_max_logit_diff': 0.349239, 'bnb_nf4_rel_diff': 0.349239, 'bnb_nf4_prob_diff': 0.058422, 'bnb_nf4_exists_diff': 0.447311, 'bnb_nf4_exists_prob_diff': 0.099856, 'bnb_nf4_top1_parity': True, 'bnb_nf4_long_max_diff': 0.602547, 'bnb_nf4_long_rel_diff': 0.138322, 'bnb_nf4_long_prob_diff': 0.127914, 'bnb_nf4_long_pearson': 0.962427, 'bnb_nf4_long_exists_diff': 0.059059, 'bnb_nf4_long_exists_prob_diff': 0.014726, 'bnb_nf4_long_top1_parity': True, 'bnb_nf4_static_vram_mb': 2193.8, 'bnb_nf4_kernel': 'bnb_nf4_bfloat16'}

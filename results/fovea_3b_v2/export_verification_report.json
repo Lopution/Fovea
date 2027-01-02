@@ -1,0 +1,44 @@
+{
+  "model_id": "fovea-3b-v2",
+  "bidir_from_layer": 0,
+  "fp16_down_layers": [
+    1,
+    19,
+    20,
+    21
+  ],
+  "hf_max_logit_diff": 0.016099,
+  "hf_top1_parity": true,
+  "calibration": {
+    "bundle_dir": "/content/runs/fovea_3b_v2/hf_bf16_export",
+    "val_calib_docs": 632,
+    "val_calib_windows": 807,
+    "exists_temp": 1.16,
+    "exists_bias": -0.24,
+    "expectile_tau": 0.82,
+    "at_keep_frac_25": {
+      "safe_fold_rate_on_loc_pos": 0.2944,
+      "safe_fold_cond_recall": 0.9931,
+      "unclosed_or_conflict_safe_fold_leak": 0.0,
+      "no_match_recall_on_neg": 0.2868,
+      "no_match_false_positives": 0
+    }
+  },
+  "bnb_nf4_pack_s": 25.8,
+  "bnb_nf4_skip_layers": [],
+  "bnb_nf4_max_logit_diff": 0.349239,
+  "bnb_nf4_rel_diff": 0.349239,
+  "bnb_nf4_prob_diff": 0.058422,
+  "bnb_nf4_exists_diff": 0.447311,
+  "bnb_nf4_exists_prob_diff": 0.099856,
+  "bnb_nf4_top1_parity": true,
+  "bnb_nf4_long_max_diff": 0.602547,
+  "bnb_nf4_long_rel_diff": 0.138322,
+  "bnb_nf4_long_prob_diff": 0.127914,
+  "bnb_nf4_long_pearson": 0.962427,
+  "bnb_nf4_long_exists_diff": 0.059059,
+  "bnb_nf4_long_exists_prob_diff": 0.014726,
+  "bnb_nf4_long_top1_parity": true,
+  "bnb_nf4_static_vram_mb": 2193.8,
+  "bnb_nf4_kernel": "bnb_nf4_bfloat16"
+}
