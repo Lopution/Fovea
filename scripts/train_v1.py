@@ -18,6 +18,7 @@ import math
 import multiprocessing as mp
 import os
 import random
+import re
 import shutil
 import sys
 import time
@@ -64,6 +65,204 @@ from fovea.v1 import (
 from scripts.train_lora import _apply_selective_grad_ckpt, load_nanbeige_as_native_llama
 
 
+BIDIR_PACK_MAX_LEN = 1536
+_LAYER_IDX_RE = re.compile(r"\blayers\.(\d+)\.")
+_BIDIR_LORA_PROJS: tuple[tuple[str, str], ...] = (
+    ("self_attn", "q_proj"),
+    ("self_attn", "k_proj"),
+    ("self_attn", "v_proj"),
+    ("self_attn", "o_proj"),
+    ("mlp", "gate_proj"),
+    ("mlp", "up_proj"),
+    ("mlp", "down_proj"),
+)
+
+
+def _can_pack_windows(
+    cur_min_l: int,
+    cur_max_l: int,
+    cur_n_wins: int,
+    add_lens: list[int],
+    *,
+    max_pack_wins: int,
+    pack_budget: int,
+    bidir_from_layer: int,
+    ratio_tol: float,
+    pad_slack: int,
+    align_64: bool = False,
+) -> bool:
+    """Decide whether `add_lens` can safely join the current micro-batch.
+
+    When `bidir_from_layer > 0`, unequal sequence lengths require `bidir_pad_mask`, which disables
+    `enable_gqa=True` and FlashAttention in `transformers` SDPA (2.23x slower at 4K on MiniCPM5 16Q/2KV).
+    We therefore only pack unequal-length bidir batches for short windows (`<= BIDIR_PACK_MAX_LEN`) under
+    a tight tolerance, while equal-length batches and long `bsz=1` windows keep `bidir_pad_mask=None`.
+    """
+    nw_next = cur_n_wins + len(add_lens)
+    if nw_next > max_pack_wins:
+        return False
+    nm = max(cur_max_l, *add_lens)
+    next_min = min(cur_min_l, *add_lens)
+    if bidir_from_layer > 0:
+        if nm == next_min:
+            return nw_next * nm <= pack_budget
+        if nm > BIDIR_PACK_MAX_LEN:
+            return False
+        eff_nm = ((nm + 63) // 64) * 64 if align_64 else nm
+        return nw_next * eff_nm <= pack_budget and nm <= int(next_min * 1.15) + 32
+    eff_nm = ((nm + 63) // 64) * 64 if align_64 else nm
+    return nw_next * eff_nm <= pack_budget and nm <= int(next_min * ratio_tol) + pad_slack
+
+
+def build_lora_config(args: argparse.Namespace, num_layers: int) -> Any:
+    """Build PEFT `LoraConfig`, supporting higher rank and unfrozen RMSNorms on bidir layers."""
+    from peft import LoraConfig
+
+    bidir_from = int(getattr(args, "bidir_from_layer", 0))
+    bidir_r = int(getattr(args, "bidir_lora_r", 0))
+    bidir_alpha = int(getattr(args, "bidir_lora_alpha", 0))
+    bidir_lr_mult = float(getattr(args, "bidir_lr_mult", 1.0))
+    unfreeze_norms = bool(getattr(args, "bidir_unfreeze_norms", False))
+
+    if bidir_from < 0 or bidir_from > num_layers:
+        raise ValueError(f"--bidir-from-layer {bidir_from} out of range [0, {num_layers}]")
+    if bidir_lr_mult <= 0.0:
+        raise ValueError(f"--bidir-lr-mult must be > 0, got {bidir_lr_mult}")
+    if (bidir_r > 0 or bidir_alpha > 0 or unfreeze_norms or bidir_lr_mult != 1.0) and bidir_from <= 0:
+        raise ValueError(
+            "--bidir-lora-r, --bidir-lora-alpha, --bidir-lr-mult != 1.0, and --bidir-unfreeze-norms "
+            "require --bidir-from-layer > 0"
+        )
+    if bidir_alpha > 0 and bidir_r <= 0:
+        raise ValueError("--bidir-lora-alpha requires --bidir-lora-r > 0")
+
+    rank_pattern: dict[str, int] = {}
+    alpha_pattern: dict[str, int] = {}
+    modules_to_save: list[str] = []
+    if bidir_from > 0:
+        bidir_idxs = range(bidir_from - 1, num_layers)
+        if bidir_r > 0:
+            eff_alpha = bidir_alpha if bidir_alpha > 0 else 2 * bidir_r
+            for li in bidir_idxs:
+                for sub, proj in _BIDIR_LORA_PROJS:
+                    key = f"layers.{li}.{sub}.{proj}"
+                    rank_pattern[key] = bidir_r
+                    alpha_pattern[key] = eff_alpha
+        if unfreeze_norms:
+            for li in bidir_idxs:
+                modules_to_save.append(f"layers.{li}.input_layernorm")
+                modules_to_save.append(f"layers.{li}.post_attention_layernorm")
+
+    return LoraConfig(
+        r=int(args.lora_r),
+        lora_alpha=int(args.lora_alpha),
+        lora_dropout=float(args.lora_dropout),
+        bias="none",
+        target_modules=[p for _, p in _BIDIR_LORA_PROJS],
+        rank_pattern=rank_pattern,
+        alpha_pattern=alpha_pattern,
+        modules_to_save=modules_to_save or None,
+    )
+
+
+def prepare_bidir_unfrozen_norms(
+    peft_backbone: nn.Module,
+    bidir_from_layer: int,
+    num_layers: int,
+    *,
+    native_rmsnorm_cls: type[nn.Module] | None = None,
+) -> list[nn.Parameter]:
+    """Keep unfrozen bidir RMSNorms in FP32 master weights (prevents BF16 AdamW ULP stalling) and cast output back.
+
+    If `--use-liger` replaced `LlamaRMSNorm` with `LigerRMSNorm`, swaps ONLY the active `modules_to_save`
+    norms back to native `LlamaRMSNorm` so FP32 weights never trigger mixed-dtype Triton kernel errors.
+    """
+    if bidir_from_layer <= 0:
+        return []
+    cur: Any = peft_backbone
+    layers = None
+    for _ in range(6):
+        if hasattr(cur, "layers"):
+            layers = cur.layers
+            break
+        if hasattr(cur, "model"):
+            cur = cur.model
+        elif hasattr(cur, "base_model"):
+            cur = cur.base_model
+        else:
+            break
+    if layers is None:
+        raise RuntimeError("Could not locate decoder layers on PEFT backbone for bidir norm setup")
+
+    norm_ps: list[nn.Parameter] = []
+    for li in range(bidir_from_layer - 1, num_layers):
+        lay = layers[li]
+        for attr in ("input_layernorm", "post_attention_layernorm"):
+            wrap = getattr(lay, attr)
+            if not (hasattr(wrap, "modules_to_save") and "default" in wrap.modules_to_save):
+                raise RuntimeError(f"Expected PEFT modules_to_save['default'] on layers.{li}.{attr}")
+            active = wrap.modules_to_save["default"]
+            if native_rmsnorm_cls is not None and not isinstance(active, native_rmsnorm_cls):
+                w = active.weight.detach()
+                eps = float(getattr(active, "variance_epsilon", getattr(active, "eps", 1e-6)))
+                fresh = native_rmsnorm_cls(int(w.shape[0]), eps=eps).to(device=w.device, dtype=torch.float32)
+                with torch.no_grad():
+                    fresh.weight.copy_(w.to(dtype=torch.float32))
+                wrap.modules_to_save["default"] = fresh
+                active = fresh
+            else:
+                active.to(dtype=torch.float32)
+            active.weight.requires_grad_(True)
+            active.register_forward_hook(lambda _mod, inp, out: out.to(inp[0].dtype))
+            norm_ps.append(active.weight)
+    return norm_ps
+
+
+def build_optimizer_param_groups(
+    model: FoveaV1TrainModel,
+    args: argparse.Namespace,
+) -> tuple[list[dict[str, Any]], list[nn.Parameter], list[nn.Parameter]]:
+    """Split trainable backbone & head params cleanly by decay and optional bidir LR multiplier."""
+    bidir_from = int(getattr(args, "bidir_from_layer", 0))
+    bidir_lr_mult = float(getattr(args, "bidir_lr_mult", 1.0))
+    lr_lora = float(args.lr_lora)
+    lr_bidir = lr_lora * bidir_lr_mult
+    wd_bb = float(args.weight_decay)
+
+    causal_decay: list[nn.Parameter] = []
+    causal_nodecay: list[nn.Parameter] = []
+    bidir_decay: list[nn.Parameter] = []
+    bidir_nodecay: list[nn.Parameter] = []
+    backbone_ps: list[nn.Parameter] = []
+    for name, p in model.backbone.named_parameters():
+        if not p.requires_grad:
+            continue
+        backbone_ps.append(p)
+        m = _LAYER_IDX_RE.search(name)
+        is_bidir = bool(bidir_from > 0 and m is not None and (int(m.group(1)) + 1) >= bidir_from)
+        if is_bidir:
+            (bidir_decay if p.ndim >= 2 else bidir_nodecay).append(p)
+        else:
+            (causal_decay if p.ndim >= 2 else causal_nodecay).append(p)
+
+    head_ps = [p for p in model.head.parameters() if p.requires_grad]
+    head_decay = [p for p in head_ps if p.ndim >= 2]
+    head_nodecay = [p for p in head_ps if p.ndim < 2]
+
+    groups: list[dict[str, Any]] = []
+    for ps, lr_g, wd_g in (
+        (causal_decay, lr_lora, wd_bb),
+        (causal_nodecay, lr_lora, 0.0),
+        (bidir_decay, lr_bidir, wd_bb),
+        (bidir_nodecay, lr_bidir, 0.0),
+        (head_decay, float(args.lr_heads), float(args.head_weight_decay)),
+        (head_nodecay, float(args.lr_heads), 0.0),
+    ):
+        if ps:
+            groups.append({"params": ps, "lr": lr_g, "weight_decay": wd_g})
+    return groups, backbone_ps, head_ps
+
+
 class FoveaV1TrainModel(nn.Module):
     """Pure-causal (or optional late-bidir) single-exit LlamaModel + zero-CRF FoveaV1Head."""
 
@@ -102,7 +301,9 @@ class FoveaV1TrainModel(nn.Module):
             return []
         lens = [len(w.input_ids) for w in windows]
         max_l = max(lens)
-        if bsz > 1 and device.type == "cuda" and pad_align > 1:
+        has_unequal = any(l < max_l for l in lens)
+        # Never inject artificial padding into equal-length bidir batches (preserves bidir_pad_mask=None + Flash/GQA).
+        if bsz > 1 and device.type == "cuda" and pad_align > 1 and (self.bidir_from_layer == 0 or has_unequal):
             max_l = ((max_l + pad_align - 1) // pad_align) * pad_align
 
         if bsz == 1:
@@ -364,10 +565,21 @@ def evaluate_v1(
         j = i + 1
         while j < n_jobs and len(batch) < 12:
             cl = len(flat_jobs[j][2].input_ids)
-            nm = max(max_l, cl)
-            if (len(batch) + 1) * nm <= batch_tokens and nm <= int(min_l * 1.5) + 64:
+            if _can_pack_windows(
+                min_l,
+                max_l,
+                len(batch),
+                [cl],
+                max_pack_wins=12,
+                pack_budget=batch_tokens,
+                bidir_from_layer=model.bidir_from_layer,
+                ratio_tol=1.5,
+                pad_slack=64,
+                align_64=False,
+            ):
                 batch.append(flat_jobs[j])
-                max_l = nm
+                max_l = max(max_l, cl)
+                min_l = min(min_l, cl)
                 j += 1
             else:
                 break
@@ -816,6 +1028,10 @@ def _export_v1_bundles(
         ref_aux_cap.close()
 
     merged = peft_model.merge_and_unload().eval()
+    target_dtype = merged.embed_tokens.weight.dtype
+    for _pname, _p in merged.named_parameters():
+        if "inv_freq" not in _pname and _p.dtype != target_dtype:
+            _p.data = _p.data.to(dtype=target_dtype)
     fp16_down = _detect_outlier_down_layers(merged, tok, device, bidir_from_layer=bidir_from)
 
     hf_export_dir.mkdir(parents=True, exist_ok=True)
@@ -1123,6 +1339,10 @@ def _extract_train_hparams(args: argparse.Namespace) -> dict[str, Any]:
         "struct_dim": int(args.struct_dim),
         "bm25_drop_p": float(args.bm25_drop_p),
         "bidir_from_layer": int(args.bidir_from_layer),
+        "bidir_lora_r": int(getattr(args, "bidir_lora_r", 0)),
+        "bidir_lora_alpha": int(getattr(args, "bidir_lora_alpha", 0)),
+        "bidir_lr_mult": float(getattr(args, "bidir_lr_mult", 1.0)),
+        "bidir_unfreeze_norms": bool(getattr(args, "bidir_unfreeze_norms", False)),
         "d_model": int(args.d_model),
         "head_layers": int(args.head_layers),
         "dropout": float(args.dropout),
@@ -1131,6 +1351,7 @@ def _extract_train_hparams(args: argparse.Namespace) -> dict[str, Any]:
         "lora_dropout": float(getattr(args, "lora_dropout", 0.05)),
         "lr_lora": float(args.lr_lora),
         "lr_heads": float(args.lr_heads),
+        "warmup_ratio": float(getattr(args, "warmup_ratio", 0.06)),
         "weight_decay": float(getattr(args, "weight_decay", 1e-2)),
         "head_weight_decay": float(getattr(args, "head_weight_decay", 0.01)),
         "multi_win_mode": str(getattr(args, "multi_win_mode", "2win")),
@@ -1244,6 +1465,10 @@ def main() -> None:
     ap.add_argument("--max-samples", type=int, default=0)
     ap.add_argument("--max-tokens", type=int, default=8192)
     ap.add_argument("--bidir-from-layer", type=int, default=0, help="0 = 100%% pure-causal backbone (default!)")
+    ap.add_argument("--bidir-lora-r", type=int, default=0, help="Optional higher LoRA rank on bidir layers >= bidir-from-layer (0 = uniform --lora-r)")
+    ap.add_argument("--bidir-lora-alpha", type=int, default=0, help="Optional LoRA alpha on bidir layers (0 = 2 * --bidir-lora-r)")
+    ap.add_argument("--bidir-lr-mult", type=float, default=1.0, help="LR multiplier for trainable params inside bidir layers >= bidir-from-layer")
+    ap.add_argument("--bidir-unfreeze-norms", action="store_true", help="Unfreeze FP32 input/post_attention RMSNorms on bidir layers via PEFT modules_to_save")
     ap.add_argument("--d-model", type=int, default=256)
     ap.add_argument("--head-layers", type=int, default=2)
     ap.add_argument("--dropout", type=float, default=0.20)
@@ -1252,6 +1477,7 @@ def main() -> None:
     ap.add_argument("--lora-dropout", type=float, default=0.05)
     ap.add_argument("--lr-lora", type=float, default=1.0e-4)
     ap.add_argument("--lr-heads", type=float, default=5.0e-4)
+    ap.add_argument("--warmup-ratio", type=float, default=0.06, help="Linear warmup fraction of total steps")
     ap.add_argument("--weight-decay", type=float, default=1e-2)
     ap.add_argument("--head-weight-decay", type=float, default=0.01, help="Weight decay on ndim>=2 head weights (0.0 for biases/norms)")
     ap.add_argument("--multi-win-mode", choices=("2win", "3win"), default="2win", help="Multi-window sampling: 2win ([pos,neg] default) or 3win ([pos_a,pos_b,neg_c])")
@@ -1340,6 +1566,9 @@ def main() -> None:
     if args.pretokenize_workers <= 0:
         val_prepped = _prep_sample_windows(val_samples, tokenizer, args.max_tokens, include_bm25=include_bm25)
 
+    import transformers.models.llama.modeling_llama as _llama_mod_orig
+
+    _native_rmsnorm_cls: type[nn.Module] = _llama_mod_orig.LlamaRMSNorm
     backbone = load_nanbeige_as_native_llama(
         args.base_model, qlora=args.qlora, attn_implementation="sdpa", use_liger=False
     )
@@ -1347,6 +1576,11 @@ def main() -> None:
     if args.use_liger:
         from liger_kernel.transformers import apply_liger_kernel_to_llama
 
+        _liger_global_orig = {
+            "LlamaRMSNorm": _llama_mod_orig.LlamaRMSNorm,
+            "LlamaMLP": _llama_mod_orig.LlamaMLP,
+            "apply_rotary_pos_emb": _llama_mod_orig.apply_rotary_pos_emb,
+        }
         liger_rope = not bool(args.liger_no_rope)
         try:
             apply_liger_kernel_to_llama(
@@ -1356,13 +1590,6 @@ def main() -> None:
             )
             print(f"Liger-Kernel enabled per-instance on training LlamaModel (rope={liger_rope}, lossless BF16)", flush=True)
         except (TypeError, AttributeError):
-            import transformers.models.llama.modeling_llama as _llama_mod
-
-            _liger_global_orig = {
-                "LlamaRMSNorm": _llama_mod.LlamaRMSNorm,
-                "LlamaMLP": _llama_mod.LlamaMLP,
-                "apply_rotary_pos_emb": _llama_mod.apply_rotary_pos_emb,
-            }
             del backbone
             gc.collect()
             apply_liger_kernel_to_llama(
@@ -1373,7 +1600,7 @@ def main() -> None:
                 args.base_model, qlora=args.qlora, attn_implementation="sdpa", use_liger=False
             )
             print(f"Liger-Kernel enabled globally on LlamaModel (rope={liger_rope}, lossless BF16)", flush=True)
-    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+    from peft import get_peft_model, prepare_model_for_kbit_training
 
     if args.qlora:
         backbone = prepare_model_for_kbit_training(backbone, use_gradient_checkpointing=bool(args.grad_ckpt or args.grad_ckpt_layers > 0))
@@ -1391,18 +1618,27 @@ def main() -> None:
     num_layers = int(backbone.config.num_hidden_layers)
     layer_tag = f"L{num_layers}"
 
-    lora_cfg = LoraConfig(
-        r=args.lora_r,
-        lora_alpha=args.lora_alpha,
-        lora_dropout=float(args.lora_dropout),
-        bias="none",
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-    )
+    lora_cfg = build_lora_config(args, num_layers)
     backbone = get_peft_model(backbone, lora_cfg).to(device)
+    bidir_norm_ps: list[nn.Parameter] = []
+    if args.bidir_unfreeze_norms:
+        bidir_norm_ps = prepare_bidir_unfrozen_norms(
+            backbone,
+            args.bidir_from_layer,
+            num_layers,
+            native_rmsnorm_cls=_native_rmsnorm_cls,
+        )
+        print(
+            f"Unfroze {len(bidir_norm_ps)} FP32 RMSNorms on bidir layers L{args.bidir_from_layer}-L{num_layers} "
+            f"({sum(p.numel() for p in bidir_norm_ps):,} params, wd=0.0, output-cast hook active)",
+            flush=True,
+        )
+    _orig_lora_cast_restore: tuple[Any, Any] | None = None
     if args.fast_lora_cast and device.type == "cuda":
         from peft.tuners.lora.layer import Linear as _PeftLoraLinear
 
         _orig_lora_cast = _PeftLoraLinear._cast_input_dtype
+        _orig_lora_cast_restore = (_PeftLoraLinear, _orig_lora_cast)
 
         def _fast_lora_input_cast(self_l: Any, x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
             if torch.is_autocast_enabled("cuda") and x.dtype == torch.bfloat16:
@@ -1437,14 +1673,14 @@ def main() -> None:
     model = FoveaV1TrainModel(backbone, head, bidir_from_layer=args.bidir_from_layer)
 
     # Step-0 Trainability Assertion (eliminates SWE-Pruner v1 silent frozen-backbone failures!)
-    lora_ps = [p for p in model.backbone.parameters() if p.requires_grad]
-    head_ps = [p for p in model.head.parameters() if p.requires_grad]
+    opt_groups, lora_ps, head_ps = build_optimizer_param_groups(model, args)
     assert len(lora_ps) > 0 and sum(p.numel() for p in lora_ps) > 0, "Step-0 FAIL: 0 trainable LoRA params!"
     assert len(head_ps) > 0 and sum(p.numel() for p in head_ps) > 0, "Step-0 FAIL: 0 trainable head params!"
     backbone.print_trainable_parameters()
     print(
         f"FoveaV1Head (arch_v{args.arch_version}, {layer_tag}, aux={aux_layers_tup}, struct_dim={args.struct_dim}, "
-        f"pure_causal={args.bidir_from_layer == 0}, layers={args.head_layers}): {sum(p.numel() for p in head_ps):,} params",
+        f"pure_causal={args.bidir_from_layer == 0}, bidir_from={args.bidir_from_layer}, layers={args.head_layers}): "
+        f"{sum(p.numel() for p in head_ps):,} params",
         flush=True,
     )
 
@@ -1465,20 +1701,11 @@ def main() -> None:
     adamw_kwargs: dict[str, Any] = {}
     if device.type == "cuda":
         adamw_kwargs["fused"] = True
-    head_decay_ps = [p for p in head_ps if p.ndim >= 2]
-    head_nodecay_ps = [p for p in head_ps if p.ndim < 2]
-    opt = torch.optim.AdamW(
-        [
-            {"params": lora_ps, "lr": args.lr_lora, "weight_decay": float(args.weight_decay)},
-            {"params": head_decay_ps, "lr": args.lr_heads, "weight_decay": float(args.head_weight_decay)},
-            {"params": head_nodecay_ps, "lr": args.lr_heads, "weight_decay": 0.0},
-        ],
-        **adamw_kwargs,
-    )
+    opt = torch.optim.AdamW(opt_groups, **adamw_kwargs)
     n_train_items = len(train_prepped) if train_prepped is not None else len(train_samples)
     steps_per_ep = max(1, math.ceil(n_train_items / args.grad_accum))
     total_steps = max(1, steps_per_ep * args.epochs)
-    warmup = max(1, int(total_steps * 0.06))
+    warmup = max(1, int(total_steps * float(args.warmup_ratio)))
 
     def _lr_mult(step: int) -> float:
         if step < warmup:
@@ -1702,15 +1929,23 @@ def main() -> None:
                 k2 = k + 1
                 while k2 < len(normal_docs):
                     dw = normal_docs[k2]
-                    nw_next = mb_wins + len(dw)
-                    nm = max(max_l, *(len(x[0].input_ids) for x in dw))
-                    nm_aligned = ((nm + 63) // 64) * 64
-                    next_min = min(min_l, *(len(x[0].input_ids) for x in dw))
-                    if nw_next <= args.max_pack_wins and nw_next * nm_aligned <= pack_budget and nm <= int(next_min * 1.35) + 64:
+                    add_lens = [len(x[0].input_ids) for x in dw]
+                    if _can_pack_windows(
+                        min_l,
+                        max_l,
+                        mb_wins,
+                        add_lens,
+                        max_pack_wins=args.max_pack_wins,
+                        pack_budget=pack_budget,
+                        bidir_from_layer=model.bidir_from_layer,
+                        ratio_tol=1.35,
+                        pad_slack=64,
+                        align_64=True,
+                    ):
                         mb_docs.append(dw)
-                        mb_wins = nw_next
-                        max_l = nm
-                        min_l = next_min
+                        mb_wins += len(dw)
+                        max_l = max(max_l, *add_lens)
+                        min_l = min(min_l, *add_lens)
                         k2 += 1
                     else:
                         break
@@ -1756,6 +1991,9 @@ def main() -> None:
                 head_gn = sum(float(p.grad.abs().sum().item()) for p in head_ps if p.grad is not None)
                 assert lora_gn > 0.0 and math.isfinite(lora_gn), f"Step-0 FAIL: zero/NaN LoRA grad ({lora_gn})!"
                 assert head_gn > 0.0 and math.isfinite(head_gn), f"Step-0 FAIL: zero/NaN head grad ({head_gn})!"
+                if bidir_norm_ps:
+                    norm_gn = sum(float(p.grad.abs().sum().item()) for p in bidir_norm_ps if p.grad is not None)
+                    assert norm_gn > 0.0 and math.isfinite(norm_gn), f"Step-0 FAIL: zero/NaN bidir norm grad ({norm_gn})!"
                 grad_verified = True
 
             torch.nn.utils.clip_grad_norm_(lora_ps + head_ps, 1.0)
@@ -1843,6 +2081,8 @@ def main() -> None:
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
+        if _orig_lora_cast_restore is not None:
+            _orig_lora_cast_restore[0]._cast_input_dtype = _orig_lora_cast_restore[1]
         if _liger_global_orig is not None:
             import transformers.models.llama.modeling_llama as _llama_mod
 

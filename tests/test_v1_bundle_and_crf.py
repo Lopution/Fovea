@@ -1242,5 +1242,217 @@ def test_clean_room_audit_p0_p1_regressions(tmp_path: Path) -> None:
     assert not hook._is_search_cmd("find . -name '*.py' -okdir rm {} \\;")
 
 
+def test_stage2_bidir_lora_norms_and_p17_packing(tmp_path: Path) -> None:
+    """Verify layered bidir LoRA rank_pattern, FP32 unfrozen RMSNorms (incl. Liger swap & merge/resume), P1-7 packing, and manifest guard."""
+    import argparse
+    import copy
+    import pytest
+    from peft import PeftModel, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
+    from transformers.models.llama.modeling_llama import LlamaRMSNorm
+    from scripts.train_v1 import (
+        BIDIR_PACK_MAX_LEN,
+        FoveaV1TrainModel,
+        _can_pack_windows,
+        _extract_train_hparams,
+        build_lora_config,
+        build_optimizer_param_groups,
+        check_manifest_drift,
+        prepare_bidir_unfrozen_norms,
+    )
+
+    def _mk_args(**over: object) -> argparse.Namespace:
+        base: dict[str, object] = dict(
+            base_model="openbmb/MiniCPM5-1B",
+            arch_version=2,
+            aux_layers="8,16",
+            struct_dim=7,
+            bm25_drop_p=0.25,
+            bidir_from_layer=19,
+            bidir_lora_r=32,
+            bidir_lora_alpha=64,
+            bidir_lr_mult=1.5,
+            bidir_unfreeze_norms=True,
+            d_model=256,
+            head_layers=2,
+            dropout=0.1,
+            lora_r=16,
+            lora_alpha=32,
+            lora_dropout=0.05,
+            lr_lora=1e-4,
+            lr_heads=5e-4,
+            warmup_ratio=0.10,
+            weight_decay=1e-2,
+            head_weight_decay=0.01,
+            multi_win_mode="2win",
+            focal_gamma=1.5,
+            pos_balance=0.42,
+            w_line=3.0,
+            w_rank=0.25,
+            xwin_weight=0.20,
+            label_eps=0.02,
+            w_exists=0.5,
+            w_exists_neg=1.5,
+            w_neg_spike=0.2,
+            neg_spike_margin=1.5,
+            w_cog=0.3,
+            w_unclosed_pos=2.5,
+            w_conflict_pos=4.0,
+            calib_tau=0.82,
+            epochs=2,
+            max_tokens=16384,
+            grad_accum=16,
+            seed=42,
+        )
+        base.update(over)
+        return argparse.Namespace(**base)
+
+    # 1. Fail loudly on invalid bidir arg combos
+    with pytest.raises(ValueError, match="require --bidir-from-layer > 0"):
+        build_lora_config(_mk_args(bidir_from_layer=0, bidir_lora_r=32, bidir_unfreeze_norms=False, bidir_lr_mult=1.0), 24)
+    with pytest.raises(ValueError, match="out of range"):
+        build_lora_config(_mk_args(bidir_from_layer=25), 24)
+    with pytest.raises(ValueError, match="bidir-lora-alpha requires"):
+        build_lora_config(_mk_args(bidir_from_layer=19, bidir_lora_r=0, bidir_lora_alpha=64), 24)
+    # Uniform pure-causal config still works cleanly (empty dict rank_pattern, NOT None)
+    lcfg_causal = build_lora_config(
+        _mk_args(bidir_from_layer=0, bidir_lora_r=0, bidir_lora_alpha=0, bidir_lr_mult=1.0, bidir_unfreeze_norms=False),
+        24,
+    )
+    assert lcfg_causal.rank_pattern == {} and lcfg_causal.modules_to_save is None
+
+    # 2. Exact layer split on 24L geometry (bidir_from_layer=19 -> 0-based layers 18..23 get r=32 & unfrozen norms)
+    lcfg_24 = build_lora_config(_mk_args(bidir_from_layer=19, bidir_lora_r=32, bidir_lora_alpha=0, bidir_unfreeze_norms=True), 24)
+    assert "layers.17.self_attn.q_proj" not in lcfg_24.rank_pattern
+    assert lcfg_24.rank_pattern["layers.18.self_attn.q_proj"] == 32
+    assert lcfg_24.alpha_pattern["layers.23.mlp.down_proj"] == 64
+    assert lcfg_24.modules_to_save is not None and len(lcfg_24.modules_to_save) == 12
+    assert "layers.17.input_layernorm" not in lcfg_24.modules_to_save
+    assert "layers.18.input_layernorm" in lcfg_24.modules_to_save and "layers.23.post_attention_layernorm" in lcfg_24.modules_to_save
+
+    # 3. End-to-end 6L BF16 + mock LigerRMSNorm swap + FP32 AdamW update + non-autocast eval + resume + merge_and_unload
+    class _MockLigerRMSNorm(torch.nn.Module):
+        def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(hidden_size))
+            self.eps = eps
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            assert x.dtype == self.weight.dtype, "LigerRMSNorm requires matching input/weight dtype"
+            v = x.float().pow(2).mean(-1, keepdim=True)
+            return (x.float() * torch.rsqrt(v + self.eps)).to(x.dtype) * self.weight
+
+    torch.manual_seed(11)
+    mcfg = LlamaConfig(
+        vocab_size=256, hidden_size=64, intermediate_size=128, num_hidden_layers=6,
+        num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=256,
+    )
+    mcfg._attn_implementation = "sdpa"
+    base_native = LlamaModel(mcfg).to(torch.bfloat16)
+    base_reload = copy.deepcopy(base_native)
+    base_resume = copy.deepcopy(base_native)
+    # Simulate Liger replacing RMSNorm on all layers before PEFT
+    for lay in base_native.layers:
+        for attr in ("input_layernorm", "post_attention_layernorm"):
+            old = getattr(lay, attr)
+            rep = _MockLigerRMSNorm(64, eps=float(old.variance_epsilon)).to(torch.bfloat16)
+            with torch.no_grad():
+                rep.weight.copy_(old.weight)
+            setattr(lay, attr, rep)
+
+    args6 = _mk_args(bidir_from_layer=5, bidir_lora_r=32, bidir_lora_alpha=64, bidir_lr_mult=2.0, bidir_unfreeze_norms=True, lr_lora=2e-3)
+    lcfg6 = build_lora_config(args6, 6)
+    pm = get_peft_model(base_native, lcfg6)
+    norm_ps = prepare_bidir_unfrozen_norms(pm, 5, 6, native_rmsnorm_cls=LlamaRMSNorm)
+    assert len(norm_ps) == 4 and all(p.dtype == torch.float32 and p.requires_grad for p in norm_ps)
+    # Causal layers 0..3 stay r=16; bidir layers 4..5 get r=32
+    assert pm.base_model.model.layers[3].self_attn.q_proj.r["default"] == 16
+    assert pm.base_model.model.layers[4].self_attn.q_proj.r["default"] == 32
+
+    head6 = FoveaV1Head(FoveaV1HeadConfig(hidden_size=64, d_model=32, num_heads=4, num_layers=1, struct_dim=5, dropout=0.0, bidir_from_layer=5, layer_tag="L6", arch_version=2, aux_layers=(2, 4)))
+    tmodel = FoveaV1TrainModel(pm, head6, bidir_from_layer=5)
+    groups, bb_ps, hd_ps = build_optimizer_param_groups(tmodel, args6)
+    # Verify unfrozen 1D norms got bidir_lr_mult * lr_lora AND weight_decay=0.0
+    norm_ids = {id(p) for p in norm_ps}
+    norm_group = [g for g in groups if any(id(p) in norm_ids for p in g["params"])]
+    assert len(norm_group) == 1
+    assert abs(norm_group[0]["lr"] - 4e-3) < 1e-12 and norm_group[0]["weight_decay"] == 0.0
+    assert sum(len(g["params"]) for g in groups) == len(bb_ps) + len(hd_ps)
+
+    opt = torch.optim.AdamW(groups)
+    ids = torch.randint(0, 256, (1, 16))
+    for _ in range(5):
+        opt.zero_grad()
+        hs = tmodel.backbone(input_ids=ids, use_cache=False).last_hidden_state
+        assert hs.dtype == torch.bfloat16
+        hs.float().pow(2).mean().backward()
+        assert all(p.grad is not None and torch.isfinite(p.grad).all() and float(p.grad.abs().sum()) > 0 for p in norm_ps)
+        opt.step()
+    assert max(float((p.detach() - 1.0).abs().max()) for p in norm_ps) > 0.01
+
+    # Resume state_dict round-trip preserves trained FP32 norms
+    sd = get_peft_model_state_dict(pm)
+    pm_res = get_peft_model(base_resume, lcfg6)
+    norm_ps_res = prepare_bidir_unfrozen_norms(pm_res, 5, 6, native_rmsnorm_cls=LlamaRMSNorm)
+    set_peft_model_state_dict(pm_res, sd)
+    assert all(p.dtype == torch.float32 for p in norm_ps_res)
+    for p_orig, p_res in zip(norm_ps, norm_ps_res):
+        assert torch.allclose(p_orig, p_res, atol=0.0)
+
+    # Save -> PeftModel.from_pretrained(BF16 native) -> non-autocast forward -> merge_and_unload uniform BF16
+    ad_dir = tmp_path / "lora_adapter"
+    pm.save_pretrained(ad_dir)
+    pm_rel = PeftModel.from_pretrained(base_reload, ad_dir).eval()
+    with torch.no_grad():
+        out_rel = pm_rel(input_ids=ids, use_cache=False).last_hidden_state
+    assert out_rel.dtype == torch.bfloat16
+    merged = pm_rel.merge_and_unload().eval()
+    assert isinstance(merged.layers[4].input_layernorm, LlamaRMSNorm)
+    assert all(p.dtype == torch.bfloat16 for p in merged.parameters())
+    assert torch.equal(merged.layers[4].input_layernorm.weight, norm_ps[0].detach().to(torch.bfloat16))
+    assert float((merged.layers[4].input_layernorm.weight.float() - 1.0).abs().max()) > 0.0
+
+    # 4. P1-7 bidir packing rules + equal-length zero-pad_mask preservation
+    assert _can_pack_windows(4096, 4096, 1, [4096], max_pack_wins=8, pack_budget=16384, bidir_from_layer=19, ratio_tol=1.35, pad_slack=64)
+    assert not _can_pack_windows(2048, 2048, 1, [2060], max_pack_wins=8, pack_budget=16384, bidir_from_layer=19, ratio_tol=1.35, pad_slack=64)
+    assert _can_pack_windows(800, 800, 1, [900], max_pack_wins=8, pack_budget=16384, bidir_from_layer=19, ratio_tol=1.35, pad_slack=64)
+    assert not _can_pack_windows(800, 800, 1, [1100], max_pack_wins=8, pack_budget=16384, bidir_from_layer=19, ratio_tol=1.35, pad_slack=64)
+    assert _can_pack_windows(2048, 2048, 1, [2400], max_pack_wins=8, pack_budget=16384, bidir_from_layer=0, ratio_tol=1.35, pad_slack=64)
+    assert BIDIR_PACK_MAX_LEN == 1536
+
+    # Equal-length bidir batch on CUDA/CPU must keep bidir_pad_mask=None (no artificial 64-align padding)
+    seen_masks: list[object] = []
+    def _cap_mask(_mod: object, args_m: tuple[object, ...], kwargs_m: dict[str, object]) -> None:
+        seen_masks.append(kwargs_m.get("attention_mask"))
+    h_cap = tmodel.backbone.base_model.model.layers[4].register_forward_pre_hook(_cap_mask, with_kwargs=True)
+    try:
+        tok = _ZeroBosTokenizer()
+        w_eq = build_sandwich_windows("find bug", ["a = 1", "b = 2", "c = 3"], tok)[0]
+        lf_eq = extract_universal_layout_feats(["a = 1", "b = 2", "c = 3"])
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        tmodel = tmodel.to(dev).eval()
+        with torch.no_grad():
+            tmodel.forward_windows_batch([w_eq, w_eq], [lf_eq, lf_eq], dev, pad_align=64)
+        assert seen_masks and seen_masks[-1] is None, f"Equal-length bidir batch unexpectedly built pad mask: {seen_masks[-1]}"
+    finally:
+        h_cap.remove()
+
+    # 5. Manifest drift guard covers new bidir/warmup fields
+    m_prev = tmp_path / "fovea_manifest.json"
+    m_prev.write_text(json.dumps({"head_config": {"bidir_from_layer": 5}, "train_hparams": _extract_train_hparams(args6)}), encoding="utf-8")
+    assert check_manifest_drift(args6, m_prev) == {}
+    with pytest.raises(ValueError, match="bidir_lora_r"):
+        check_manifest_drift(
+            _mk_args(bidir_from_layer=5, bidir_lora_r=16, bidir_lora_alpha=64, bidir_lr_mult=2.0, bidir_unfreeze_norms=True, lr_lora=2e-3),
+            m_prev,
+        )
+    diffs = check_manifest_drift(
+        _mk_args(bidir_from_layer=5, bidir_lora_r=16, bidir_lora_alpha=64, bidir_lr_mult=2.0, bidir_unfreeze_norms=True, lr_lora=2e-3),
+        m_prev,
+        allow_diff={"bidir_lora_r"},
+    )
+    assert diffs == {"bidir_lora_r": (32, 16)}
+
+
+
 
 
