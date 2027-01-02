@@ -216,7 +216,12 @@ def test_pessimistic_expectile_policy_and_skeleton_renderer(tmp_path: Path) -> N
             "is_closed": 0.95 if safe else 0.20,
             "conflict_or_override": 0.05 if safe else 0.70,
         }
-        lg = rng.normal(2.5 if safe else -0.5, 0.5, size=20).astype(np.float32)
+        if safe:
+            # Realistic localized evidence: 2 high-logit lines out of 20 (~10% < 250/800 budget)
+            lg = rng.normal(-2.5, 0.3, size=20).astype(np.float32)
+            lg[[4, 5]] = 3.5
+        else:
+            lg = rng.normal(-0.5, 0.5, size=20).astype(np.float32)
         tels.append(extract_policy_telemetry(lg, cog, n_lines=20, doc_chars=800, budget_chars=250))
         tgts.append([0.5, -0.4] if safe else [0.2, 1.0])
     pol = fit_expectile_policy(np.stack(tels), np.stack(tgts), tau=0.88, steps=250)
@@ -224,9 +229,16 @@ def test_pessimistic_expectile_policy_and_skeleton_renderer(tmp_path: Path) -> N
     pol.save(p_file)
     pol2 = pol.load(p_file)
 
-    # Safe closed sample -> SAFE_FOLD
+    # Safe localized closed sample -> SAFE_FOLD; monotonic regret decreases as budget grows
     m_sf, _ = pol2.route(tels[0], {"exists": 0.95, "is_closed": 0.95, "conflict_or_override": 0.05})
     assert m_sf == "SAFE_FOLD"
+    lg_loc = np.full(20, -2.5, dtype=np.float32)
+    lg_loc[[2, 3, 4]] = 3.5
+    reg_sfs = [
+        pol2.predict_regret(extract_policy_telemetry(lg_loc, {"exists": 0.95, "is_closed": 0.95, "conflict_or_override": 0.05}, n_lines=20, doc_chars=1000, budget_chars=int(1000 * b)))[1]
+        for b in (0.15, 0.25, 0.35, 0.50, 0.65)
+    ]
+    assert all(reg_sfs[i] >= reg_sfs[i + 1] for i in range(len(reg_sfs) - 1)), f"Non-monotonic reg_sf: {reg_sfs}"
     # Unclosed global aggregation -> MUST route to lossless FOCUS_MAP even if exists=0.98!
     m_unc, _ = pol2.route(tels[0], {"exists": 0.98, "is_closed": 0.20, "conflict_or_override": 0.05})
     assert m_unc == "FOCUS_MAP"
@@ -797,17 +809,438 @@ def test_v2_xwin_relative_stitching_and_server_contract(tmp_path: Path) -> None:
     try:
         srv.state.engine = _StubEng()  # type: ignore[assignment]
         srv.state.lock = asyncio.Lock()
-        h_int8 = asyncio.run(srv.health())
+        h_int8 = json.loads(asyncio.run(srv.health(None)).body.decode("utf-8"))  # type: ignore[arg-type]
         assert h_int8["quant"] == "bnb_int8"
-        resp = asyncio.run(srv.manual_offload_http())
+        resp = asyncio.run(srv.offload_now(None))  # type: ignore[arg-type]
         body = json.loads(resp.body.decode("utf-8"))
         assert body["offloaded"] is False and body["resident_on_gpu"] is True
 
         srv.state.engine._is_bnb_int8 = False
         srv.state.engine._is_bnb_nf4 = True
-        h_nf4 = asyncio.run(srv.health())
+        h_nf4 = json.loads(asyncio.run(srv.health(None)).body.decode("utf-8"))  # type: ignore[arg-type]
         assert h_nf4["quant"] == "bnb_nf4"
     finally:
         srv.state.engine, srv.state.lock = prev_eng, prev_lock
+
+
+def test_clean_shaper_rewrite_behavioral_regressions(tmp_path: Path) -> None:
+    """Behavioral regression suite for the from-scratch shaper/server/hook/engine P0 & P1 fixes."""
+    import asyncio
+    import importlib.util
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from typing import Any
+    from starlette.testclient import TestClient
+    import fovea.server as srv
+    from fovea.backends import CompiledResult
+    from fovea.shaper import collapse_short_seen, outline_source, shape_test_run, shape_window_calibrated
+
+    # 1. Calibrated window ranking: long high-logit line beats short low-logit line (no tanh/len^0.05 inversion)
+    lines_rank = [f"noise_line_{i:03d} " + ("x" * 60) for i in range(80)]
+    lines_rank[30] = "short_low_val = 1"
+    lines_rank[50] = "critical_long_gold_line = " + ("y" * 220)
+    probs_rank = np.full(80, 0.05, dtype=np.float64)
+    logits_rank = np.full(80, -3.0, dtype=np.float32)
+    probs_rank[30], logits_rank[30] = 0.88, 2.0
+    probs_rank[50], logits_rank[50] = 0.98, 4.0
+    out_r = shape_window_calibrated(lines_rank, probs_rank, budget_chars=800, calibrated=True, rank_scores=logits_rank)
+    assert "critical_long_gold_line" in out_r.shaped_text
+
+    # 2. Uniform detector NEVER suppresses high-probability neural anomalies (e.g. status=500 in HTTP logs)
+    u_lines = [f"2027-01-02T00:00:{i % 60:02d}Z GET /api/v1/items/{i} status=200 latency={10 + (i % 5)}ms" for i in range(90)]
+    u_lines[45] = "2027-01-02T00:00:45Z GET /api/v1/items/45 status=500 latency=12ms"
+    u_probs = np.full(90, 0.02, dtype=np.float64)
+    u_probs[45] = 0.95
+    out_u = shape_window_calibrated(u_lines, u_probs, budget_chars=1200, calibrated=True)
+    assert "status=500" in out_u.shaped_text
+
+    # 3. Under-budget output with seen_lines collapses seen run without dropping any non-seen lines
+    s_lines = [f"line_{i:02d}_payload_content_padding_text" for i in range(20)]
+    s_lines[10] = "{"
+    out_s = shape_window_calibrated(s_lines, np.full(20, 0.1), budget_chars=5000, seen_lines=set(range(2, 8)))
+    assert "↺ [2-7]" in out_s.shaped_text and "line_15_payload_content_padding_text" in out_s.shaped_text and "{" in out_s.shaped_text
+
+    # 4. shape_test_run preserves AssertionError even when line mentions PASSED
+    t_lines = [f"tests/test_ok_{i}.py::test_fn PASSED" for i in range(70)]
+    t_lines[30] = "AssertionError: Expected PASSED, got FAILED"
+    t_lines.append("1 failed, 69 passed in 1.2s")
+    out_t = shape_test_run(t_lines)
+    assert out_t is not None and "AssertionError: Expected PASSED, got FAILED" in out_t.shaped_text
+
+    # 5. outline_source separates current query_names from 220 polluted historical conversation_names
+    src_lines = ["class App:"]
+    for i in range(15):
+        src_lines.append(f"    def handler_{i}(self, x: int) -> int:")
+        for j in range(16):
+            src_lines.append(f"        step_{j} = x + {i * 100 + j}")
+        src_lines.append("        return step_15")
+    src_probs = np.full(len(src_lines), 0.05, dtype=np.float64)
+    # Neural peak inside handler_11
+    h11_idx = next(idx for idx, ln in enumerate(src_lines) if "def handler_11" in ln)
+    src_probs[h11_idx + 2 : h11_idx + 8] = 0.96
+    polluted = {f"handler_{i}" for i in range(15)} | {f"stale_sym_{k}" for k in range(210)}
+    out_o = outline_source(src_lines, src_probs, conversation_names=polluted, query_names={"handler_11"})
+    assert out_o is not None and "step_15" in out_o.shaped_text
+    assert f"step_5 = x + {11 * 100 + 5}" in out_o.shaped_text
+    assert f"step_5 = x + {0 * 100 + 5}" not in out_o.shaped_text  # polluted history did NOT open handler_0!
+
+    # 6. collapse_short_seen collapses paying heredoc echo (>=100 chars) at 0 ms GPU
+    hd_lines = [
+        "alpha_payload_line_001_with_sufficient_padding_bytes",
+        "beta_payload_line_002_with_sufficient_padding_bytes",
+        "gamma_payload_line_003_with_sufficient_padding_bytes",
+        "delta_payload_line_004_with_sufficient_padding_bytes",
+        "DONE",
+    ]
+    heredoc_cmd = "cat <<'EOF'\n" + "\n".join(hd_lines[:-1]) + "\nEOF"
+    hd_out = collapse_short_seen(hd_lines, wrote_text=heredoc_cmd)
+    assert "seen" in hd_out.steps and "↺ [1-4]" in hd_out.shaped_text and "DONE" in hd_out.shaped_text
+
+    # 7. Real Starlette HTTP /v1/shape contract: short_seen skips engine; source_whole skips dump compaction; cognitive v1 sets is_calibrated
+    class _CountingScorer:
+        backend_name = "fovea"
+        model_dir = Path("/tmp")
+        device = "cpu"
+        dtype = "float32"
+        compute_kernel = "stub"
+        packed_checkpoint = False
+        available_exits = ["DEEP"]
+        resident_on_gpu = False
+        supports_offload = False
+        static_vram_mb = 0.0
+        load_time_s = 0.0
+        offload_count = 0
+        last_wake_ms = 0.0
+        calls = 0
+
+        def ensure_resident_on_gpu(self) -> float:
+            return 0.0
+
+        def offload_resident_to_cpu(self) -> float:
+            return 0.0
+
+        def score_document(self, query: str, lines: list[str], **kwargs: Any) -> CompiledResult:
+            self.calls += 1
+            n = len(lines)
+            logits = np.full(n, -3.0, dtype=np.float32)
+            logits[min(20, n - 1)] = 4.0
+            probs = 1.0 / (1.0 + np.exp(-logits))
+            return CompiledResult(
+                mode="SAFE_FOLD",
+                line_logits=logits,
+                line_probs=probs,
+                abstain_prob=0.04,
+                safe_fold_prob=0.92,
+                escalate_deep_prob=0.02,
+                exit_layer="DEEP",
+                cognitive_probs={"exists": 0.96, "is_closed": 0.95, "conflict_or_override": 0.03},
+            )
+
+    prev_eng, prev_lock = srv.state.engine, srv.state.lock
+    scorer = _CountingScorer()
+    try:
+        srv.state.engine = scorer  # type: ignore[assignment]
+        srv.state.lock = asyncio.Lock()
+        client = TestClient(srv.app)
+        # short_seen uses 0 scorer calls
+        r_ss = client.post(
+            "/v1/shape",
+            json={
+                "text": "\n".join(hd_lines),
+                "shape_kind": "short_seen",
+                "wrote_text": heredoc_cmd,
+            },
+        )
+        assert r_ss.status_code == 200 and scorer.calls == 0 and r_ss.json()["steps"] == ["seen"]
+
+        # Normal shape routes via SAFE_FOLD cognitive tier cleanly
+        big_txt = "\n".join(f"log_entry_{i:03d}: worker processed batch payload padding padding" for i in range(120))
+        r_sh = client.post("/v1/shape", json={"text": big_txt, "intent": "find log_entry_020", "budget_chars": 1500})
+        assert r_sh.status_code == 200 and scorer.calls == 1
+        assert "safe_fold" in r_sh.json()["mode"] and "log_entry_020" in r_sh.json()["shaped_text"]
+    finally:
+        srv.state.engine, srv.state.lock = prev_eng, prev_lock
+
+    # 8. Hook ShapeState concurrent flock safety + parallel stepIdx does NOT wipe state
+    hook_path = Path(__file__).resolve().parent.parent / "adapters" / "antigravity" / "fovea-shaper.py"
+    spec = importlib.util.spec_from_file_location("fovea_shaper_hook", hook_path)
+    assert spec is not None and spec.loader is not None
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    cid = f"pytest-concurrent-{os.getpid()}"
+    try:
+        def _worker(idx: int) -> None:
+            with hook._locked_store(cid) as st:
+                hook._sync_meta_in_place(st, cache_read_tokens=50_000, last_edit_step=0)
+                hook._record_state_in_place(st, [f"line_{idx}_a_payload", f"line_{idx}_b_payload"], [1, 2], 1, conv_names=[f"sym_{idx:03d}"])
+
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            list(ex.map(_worker, range(12)))
+        with hook._locked_store(cid) as st:
+            assert len(st["names"]) == 12, f"Lost concurrent writes under flock: {len(st['names'])}"
+            # Compaction (>40% cache_read drop) resets cleanly
+            hook._sync_meta_in_place(st, cache_read_tokens=10_000, last_edit_step=0)
+            assert st["names"] == [] and st["pairs"] == []
+    finally:
+        for suf in (".json", ".lock"):
+            sf = hook._seen_file(cid).with_suffix(suf)
+            if sf.exists():
+                sf.unlink()
+
+
+def test_clean_room_audit_p0_p1_regressions(tmp_path: Path) -> None:
+    """Prove every P0/P1 caught by the clean-room adversarial audit is permanently fixed."""
+    import asyncio
+    import gzip
+    import importlib.util
+    import re
+    from typing import Any
+    from starlette.testclient import TestClient
+    import fovea.server as srv
+    from fovea.backends import CompiledResult
+    from fovea.shaper import (
+        MARKER_RE,
+        collapse_carriage_returns,
+        compact_data_dump,
+        fold_markdown_doc,
+        outline_source,
+        shape_test_run,
+        shape_window_calibrated,
+    )
+    from fovea.shaper.lines import collect_hidden_and_collapsed
+
+    # P0-3: collapse_carriage_returns strictly preserves 1:1 line count while retaining errors
+    cr_in = "ERROR: retry 1 failed\rOK: retry 2 succeeded\nline2\nline3"
+    cr_out, _ = collapse_carriage_returns(cr_in)
+    assert len(cr_out.split("\n")) == 3 and "ERROR: retry 1 failed" in cr_out.split("\n")[0] and "OK: retry 2 succeeded" in cr_out.split("\n")[0]
+
+    # P0-8: shape_test_run keeps camelCase *Error / Timeout / assert even with ✓ / Warning, and doesn't end fail section on "tests 2 cases"
+    t_lines = [f"PASSED test_ok_{i}" for i in range(120)]
+    t_lines[20] = "  ✓ test_x: TypeError: cannot read property 'foo' of undefined"
+    t_lines[45] = "Warning: Timeout exceeded connecting to db"
+    t_lines[80] = "=== FAILURES ==="
+    t_lines[81] = "tests 2 cases here"
+    t_lines[82] = "critical_traceback_context_line"
+    t_lines[90] = "=== short test summary info ==="
+    t_lines.append("1 failed, 119 passed in 1.0s")
+    tr = shape_test_run(t_lines)
+    assert tr is not None
+    assert "TypeError" in tr.shaped_text and "Timeout exceeded" in tr.shaped_text and "critical_traceback_context_line" in tr.shaped_text
+    assert tr.raw_view_lines and tr.line_spans
+
+    # P1-9: MARKER_RE must NOT match JS/TS `...props,` or `[display only] = 1`
+    assert MARKER_RE.match("  ...props,") is None
+    assert MARKER_RE.match("[display only] = 1") is None
+    assert MARKER_RE.match("… [10-20]") is not None and MARKER_RE.match("↺ [5-9]") is not None
+
+    # P1-11: uniform preserves local anomalies (<0.40 when calibrated, and high-score when uncalibrated)
+    u_lines = [f"2026-01-01 req id={i} status=200 latency=12ms ok" for i in range(80)]
+    u_lines[40] = "2026-01-01 req id=40 status=500 latency=12ms ok"
+    p_cal = np.full(80, 0.02, dtype=np.float64); p_cal[40] = 0.35
+    assert "status=500" in shape_window_calibrated(u_lines, p_cal, budget_chars=1200, calibrated=True).shaped_text
+    p_uncal = np.full(80, 0.02, dtype=np.float64); p_uncal[40] = 0.95
+    assert "status=500" in shape_window_calibrated(u_lines, p_uncal, budget_chars=1200, calibrated=False).shaped_text
+
+    # P1-12: fold_markdown_doc returns None when neural probs exist but are all < 0.15 (never falls back to conv names)
+    md = ["# Doc"] + [ln for i in range(10) for ln in ([f"## Section{i}"] + [f"Body paragraph {i}.{j} padding text." for j in range(10)])]
+    assert fold_markdown_doc(md, np.full(len(md), 0.12), conversation_names={"Section7"}) is None
+
+    # P1-13: _keep_headings pulls `# Heading` ONLY when is_markdown=True (never `# Python comment` when is_markdown=False)
+    py_out = ["# Secret Python Comment"] + [f"def fn_{i}({', '.join(f'arg_{k}' for k in range(1 + (i % 6)))}): return 'payload_{i:04d}'" for i in range(80)]
+    p_py = np.full(len(py_out), 0.02, dtype=np.float64); p_py[0] = 0.001; p_py[45] = 0.95
+    w_py = shape_window_calibrated(py_out, p_py, budget_chars=300, is_read=False, is_markdown=False, head=0, tail=0)
+    assert "# Secret Python Comment" not in w_py.shaped_text
+    w_md = shape_window_calibrated(py_out, p_py, budget_chars=300, is_read=False, is_markdown=True, head=0, tail=0)
+    assert "# Secret Python Comment" in w_md.shaped_text
+
+    # P1-16: collect_hidden_and_collapsed keeps collecting hid even after 500 short col lines; dumps distinguishes missing vs null & escapes `|`
+    many = [f"short_line_{i:04d}" for i in range(520)] + [f"very_long_hidden_line_payload_{i:04d}_abcdef" for i in range(10)]
+    hid, col = collect_hidden_and_collapsed(many, [False] * len(many), [False] * len(many))
+    assert len(col) == 500 and len(hid) == 10
+    j_txt = json.dumps([{"a": "x|y", "b": None}, {"a": "z"}] * 25, indent=2)
+    d_out = compact_data_dump(j_txt)
+    assert d_out is not None and "x\\|y | null" in d_out.shaped_text and "z | <absent>" in d_out.shaped_text
+    # Round-3 P0-3: JSON key \r\n escaped & literal "-" never collides with missing key
+    jk = json.dumps({"k\r\n1": 1, "items": [{"a": "-", "b": 0}, {"b": 0}] * 30}, indent=2)
+    dk = compact_data_dump(jk)
+    assert dk is not None and "\r" not in dk.shaped_text and "- | 0" in dk.shaped_text and "<absent> | 0" in dk.shaped_text
+
+    # P0-1, P0-2, P0-4, P0-5, P1-15: Server wire contracts (/v1/rank, test_run fallthrough, dump fallthrough, NaN, validation, gzip)
+    class _EdgeScorer:
+        backend_name = "fovea"
+        model_dir = Path("/tmp")
+        device = "cpu"
+        dtype = "float32"
+        compute_kernel = "stub"
+        packed_checkpoint = False
+        available_exits = ["DEEP"]
+        resident_on_gpu = False
+        supports_offload = False
+        static_vram_mb = 0.0
+        load_time_s = 0.0
+        offload_count = 0
+        last_wake_ms = 0.0
+        emit_nan = False
+
+        def ensure_resident_on_gpu(self) -> float: return 0.0
+        def offload_resident_to_cpu(self) -> float: return 0.0
+
+        def score_document(self, query: str, lines: list[str], **kwargs: Any) -> CompiledResult:
+            n = len(lines)
+            lg = np.full(n, -2.0, dtype=np.float32)
+            if self.emit_nan and n > 0:
+                lg[0] = np.nan
+            elif n > 5:
+                lg[5] = 4.5
+            pr = np.where(np.isfinite(lg), 1.0 / (1.0 + np.exp(-np.clip(lg, -30.0, 30.0))), np.nan)
+            return CompiledResult(
+                mode="SAFE_FOLD", line_logits=lg, line_probs=pr,
+                abstain_prob=0.05, safe_fold_prob=0.90, escalate_deep_prob=0.02,
+                input_tokens=42, exit_layer="DEEP",
+                cognitive_probs={"exists": 0.95, "is_closed": 0.95, "conflict_or_override": 0.02},
+            )
+
+    prev_eng, prev_lock, prev_spill = srv.state.engine, srv.state.lock, srv.state.spill_dir
+    sc = _EdgeScorer()
+    try:
+        srv.state.engine = sc  # type: ignore[assignment]
+        srv.state.lock = asyncio.Lock()
+        srv.state.spill_dir = tmp_path / "spills"
+        client = TestClient(srv.app)
+
+        # P0-1: GET /v1/rank -> 204; POST /v1/rank -> {"answers": ..., "usage": {"input_tokens": ...}}
+        assert client.get("/v1/rank").status_code == 204
+        r_rank = client.post("/v1/rank", json={"items": ["a.py", "b.py"], "questions": {"files": {"probe": None}}})
+        assert r_rank.status_code == 200
+        rj = r_rank.json()
+        assert "answers" in rj and len(rj["answers"]["files"]["scores"]) == 2 and rj["usage"]["input_tokens"] == 42
+
+        # P0-2: test_run fallthrough (>7800 chars) has NO double line-number prefixes & preserves [cut: spill]
+        big_t = [f"PASSED test_a_{i}" for i in range(60)] + [f"ERROR detail line {i} " + ("z" * 160) for i in range(60)]
+        r_tf = client.post("/v1/shape", json={"text": "\n".join(big_t), "shape_kind": "test_run", "number_lines": True, "budget_chars": 2000, "save_spill": True})
+        assert r_tf.status_code == 200
+        tfj = r_tf.json()
+        assert tfj["total_lines"] == 120 and "[cut:" in tfj["shaped_text"]
+        assert not any(re.match(r"^\d+\|\d+\|", ln) for ln in tfj["shaped_text"].split("\n"))
+
+        # P0-4: dump fallthrough ignores raw seen_lines on compacted rows and preserves total_lines
+        big_json = json.dumps([{"id": i, "payload": f"row_val_{i}_" + ("k" * 80)} for i in range(80)], indent=2)
+        r_df = client.post("/v1/shape", json={"text": big_json, "budget_chars": 1200, "seen_lines": list(range(1, 20)), "save_spill": True})
+        assert r_df.status_code == 200
+        dfj = r_df.json()
+        assert dfj["total_lines"] == len(big_json.split("\n")) and "↺ [" not in dfj["shaped_text"] and dfj["kept_line_numbers"] == []
+
+        # P0-5 & P1-15: NaN logits never crash JSONResponse; invalid budget_chars/max_hops return 400
+        sc.emit_nan = True
+        r_nan = client.post("/v1/shape", json={"text": "\n".join(f"line_{i}_payload_padding" for i in range(80)), "budget_chars": 900})
+        assert r_nan.status_code == 200
+        sc.emit_nan = False
+        assert client.post("/v1/shape", json={"text": "hello", "budget_chars": "abc"}).status_code == 400
+        assert client.post("/v1/shape", json={"text": "hello", "max_hops": "nope"}).status_code == 400
+        # Oversized gzip bomb rejected cleanly with 400
+        bomb = gzip.compress(b'{"text":"' + (b"a" * (srv.MAX_BODY_BYTES + 1024)) + b'"}', compresslevel=1)
+        assert client.post("/v1/shape", content=bomb, headers={"Content-Encoding": "gzip", "Content-Type": "application/json"}).status_code == 400
+    finally:
+        srv.state.engine, srv.state.lock, srv.state.spill_dir = prev_eng, prev_lock, prev_spill
+
+    # P0-7, P1-10, P1-16: Hook shell parsing, prose-free query_names, and _BLOCK_META_RE backreference
+    hook_path = Path(__file__).resolve().parent.parent / "adapters" / "antigravity" / "fovea-shaper.py"
+    spec = importlib.util.spec_from_file_location("fovea_shaper_hook_audit", hook_path)
+    assert spec is not None and spec.loader is not None
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    assert not hook._is_search_cmd('find . -name "*.py" | xargs pytest')
+    assert not hook._is_search_cmd("rg foo src/ | python3 analyze.py")
+    assert hook._is_search_cmd('rg "<<" src/')
+    assert hook._is_search_cmd("rg pattern src/ || true")
+    assert hook._is_test_cmd('echo "foo\\\\" && pytest tests/')
+    assert hook._extract_code_query_names("load and save this data please") == []
+    assert "parse_token" in hook._extract_code_query_names("inspect `parse_token` and AuthService")
+    assert "REAL USER QUERY" in hook._clean_text("<ADDITIONAL_METADATA>unclosed REAL USER QUERY <SYSTEM_MESSAGE>sys</SYSTEM_MESSAGE>", 200)
+    ok_f, path_f = hook._extract_whole_shell_file('cat "my file.py" # comment', "/tmp")
+    assert ok_f and path_f == Path("/tmp/my file.py")
+    assert hook._extract_whole_shell_file("bat -r 1:50 foo.py", "/tmp") == (False, None)
+    assert hook._extract_whole_shell_file("bat -r1:50 foo.py", "/tmp") == (False, None)
+    assert hook._extract_whole_shell_file("echo hdr && cat foo.py", "/tmp") == (False, None)
+    assert hook._extract_whole_shell_file("cat -n foo.py", "/tmp") == (False, None)
+    assert hook._extract_whole_shell_file("nl -ba foo.py", "/tmp") == (False, None)
+    assert not hook._is_search_cmd("find . -name '*.py' -exec pytest {} +")
+    assert hook._extract_code_query_names("config (stale?)") == []
+    assert hook._is_narrow_shell_slice("cat /root/.local/share/fovea/spills/fovea-abc.log | tail -n +50 | head -n 40")
+
+    # Round-2 P0/P1 regressions: test_run fallthrough never invokes uniform; NaN in fold_markdown_doc returns None;
+    # JS const arrow fn recognized; server rejects bad types/non-dict MCP params; MCP fovea_search blocks symlink escape; cli plain diff -u
+    from fovea.cli import _parse_unified_diff_hunks
+    tr_many = [f"E   AssertionError: fail_{i} " + ("x" * 160) for i in range(60)]
+    w_tr = shape_window_calibrated(tr_many, np.full(60, 0.55), budget_chars=3000, prior_steps=("tests",), calibrated=False)
+    assert "[uniform:" not in w_tr.shaped_text
+    assert fold_markdown_doc(md, np.full(len(md), np.nan), conversation_names={"Section7"}) is None
+    js_lines = []
+    for i in range(25):
+        js_lines.append(f"const handleRequest_{i} = async (req, res) => {{")
+        for j in range(8):
+            js_lines.append(f"  const v_{j} = req.body[{j}] + {i};")
+        js_lines.append("};")
+    js_out = outline_source(js_lines, np.full(len(js_lines), 0.02), query_names={"handleRequest_12"})
+    assert js_out is not None and "req.body[4] + 12" in js_out.shaped_text
+    plain_diff = "--- a/foo.py\n+++ b/foo.py\n@@ -1,2 +1,2 @@\n-old\n+new\n"
+    dh, _ = _parse_unified_diff_hunks(plain_diff)
+    assert len(dh) == 1 and dh[0]["file"] == "foo.py"
+    sp_diff = "diff --git a/foo b/bar.py b/foo b/bar.py\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+    dh2, _ = _parse_unified_diff_hunks(sp_diff)
+    assert len(dh2) == 1 and dh2[0]["file"] == "foo b/bar.py"
+
+    # Server bad types, explicit query_names=[], non-dict MCP params, and MCP symlink boundary
+    try:
+        srv.state.engine = sc  # type: ignore[assignment]
+        srv.state.lock = asyncio.Lock()
+        client2 = TestClient(srv.app)
+        assert client2.post("/v1/shape", json={"text": "hi", "seen_lines": 123}).status_code == 400
+        assert client2.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["x"]}).status_code == 400
+        # Symlink outside root must NOT be read by fovea_search
+        outside = tmp_path / "secret.txt"
+        outside.write_text("TOP_SECRET_LEAK_TOKEN_999\n", encoding="utf-8")
+        repo_r = tmp_path / "repo"
+        repo_r.mkdir()
+        (repo_r / "ok.py").write_text("def hello(): return 'ok'\n", encoding="utf-8")
+        (repo_r / "link.txt").symlink_to(outside)
+        r_mcp_s = client2.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "fovea_search", "arguments": {"root": str(repo_r), "query": "secret"}}})
+        assert r_mcp_s.status_code == 200 and "TOP_SECRET_LEAK_TOKEN_999" not in r_mcp_s.text
+        # Round-3 P1-6: strict payload type validation
+        assert client2.post("/v1/shape", json={"text": 12345}).status_code == 400
+        assert client2.post("/v1/shape", json={"text": "hi", "is_read": "false"}).status_code == 400
+        assert client2.post("/v1/rank", json={"items": ["a"], "questions": {"q": "p"}, "state": []}).status_code == 400
+    finally:
+        srv.state.engine, srv.state.lock = prev_eng, prev_lock
+
+    # Round-3 P0-1, P0-2, P0-4, P1-2, P1-3, P1-5 regressions
+    tw = [f"test_{i} PASSED" for i in range(50)]
+    tw[15] = "Expected: 'PASSED' Warning"
+    tw[30] = "  at handleWarning (src/auth.ts:42:10)"
+    tw[20] = "× test auth Warning"
+    ow = shape_test_run(tw, first_line=10, number_lines=True)
+    assert ow is not None and all(ln in ow.kept_line_numbers for ln in (25, 30, 40))
+
+    py_nan = ["def big_fn():"] + [f"    x_{i} = {i}" for i in range(180)] + ["def other_fn():"] + [f"    y_{i} = {i}" for i in range(40)]
+    p_nan = np.zeros(len(py_nan)); p_nan[25] = np.nan; p_nan[140] = 0.90
+    o_nan = outline_source(py_nan, p_nan, query_names={"big_fn"}, keep_share=0.10)
+    assert o_nan is not None and 141 in o_nan.kept_line_numbers
+
+    del_diff = "--- a/keep.py\n+++ b/keep.py\n@@ -1,1 +1,1 @@\n-a=1\n+a=2\n--- a/gone.py\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-gone=1\n"
+    dd, _ = _parse_unified_diff_hunks(del_diff)
+    assert [h["file"] for h in dd] == ["keep.py", "gone.py"]
+    crlf_lock = "diff --git a/Cargo.lock b/Cargo.lock\r\n--- a/Cargo.lock\r\n+++ b/Cargo.lock\r\n@@ -1,1 +1,1 @@\r\n-a=1\r\n+a=2\r\n"
+    dl, dsk = _parse_unified_diff_hunks(crlf_lock)
+    assert dl == [] and dsk == ["Cargo.lock"]
+
+    from fovea.shaper import collapse_short_seen
+    all_seen_read = collapse_short_seen([f"read_line_{i}_with_enough_padding_chars_here" for i in range(10)], seen_lines=set(range(1, 11)), is_read=True)
+    assert all_seen_read.steps == ("none",)
+    assert hook._is_narrow_shell_slice("head -n 100 spill.log | tail -n 50 | nl")
+    assert hook._extract_whole_shell_file("bat --diff a.py", "/tmp") == (False, None)
+    assert hook._extract_whole_shell_file("cat-file -p HEAD", "/tmp") == (False, None)
+    assert not hook._is_search_cmd("find . -name '*.py' -okdir rm {} \\;")
+
+
 
 

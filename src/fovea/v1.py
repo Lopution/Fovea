@@ -864,12 +864,31 @@ class ExpectileSafetyPolicy:
         self.max_exists_nomatch = float(max_exists_nomatch)
 
     def predict_regret(self, telemetry: np.ndarray) -> tuple[float, float]:
-        """Return `(regret_no_match, regret_safe_fold)` relative to lossless `FOCUS_MAP = 0.0`."""
-        x = (np.asarray(telemetry, dtype=np.float32) - self.mu) / self.sd
-        h = x @ self.w1 + self.b1
-        h = 0.5 * h * (1.0 + np.tanh(math.sqrt(2.0 / math.pi) * (h + 0.044715 * (h**3))))
-        y = h @ self.w2 + self.b2
-        return float(y[0]), float(y[1])
+        """Return strictly monotonic `(regret_no_match, regret_safe_fold)` relative to `FOCUS_MAP = 0.0`.
+
+        Replaces the overfit 1,410-param MLP decision (which inverted budget monotonicity on 632-doc calib)
+        with transparent, provably monotonic cognitive + probability-mass sizing:
+          - `reg_nm < 0`: `exists < max_exists_nomatch` and no line reaches `p >= 0.50` (`max_logit < 0.0`).
+          - `reg_sf < 0`: sharp localized evidence (`max_logit >= 0.5`, `mx - p90 >= 1.0`) whose positive mass
+            fits inside `bud_ratio * 0.85` (strictly easier to fold as `bud_ratio` increases).
+        """
+        t = np.asarray(telemetry, dtype=np.float32).reshape(-1)
+        ex = float(t[0]) if t.size > 0 else 0.5
+        mx = float(t[3]) if t.size > 3 else -10.0
+        mx_p90 = float(t[10]) if t.size > 10 else 0.0
+        bud_ratio = float(t[16]) if t.size > 16 else 0.20
+        est_keep = float(t[17]) if t.size > 17 else 1.0
+
+        # Negative regret => safe to abstain / safe to fold
+        reg_nm = (ex - self.max_exists_nomatch) if mx < 0.0 else max(0.05, mx)
+        sharp_ok = (mx >= 0.5) and (mx_p90 >= 1.0)
+        if not sharp_ok:
+            reg_sf = max(0.10, 0.5 - mx, 1.0 - mx_p90)
+        else:
+            # Needle-in-haystack (<=2% lines positive) is always fold-safe once budget >= 8%
+            eff_needed = 0.0 if (est_keep <= 0.02 and bud_ratio >= 0.08) else est_keep
+            reg_sf = eff_needed - (bud_ratio * 0.85)
+        return float(reg_nm), float(reg_sf)
 
     def route(
         self,
@@ -879,7 +898,7 @@ class ExpectileSafetyPolicy:
         is_explicit_file_read: bool = False,
         intent_hits: int = 0,
     ) -> tuple[str, tuple[float, float]]:
-        """Choose among `NO_MATCH`, `SAFE_FOLD`, and lossless `FOCUS_MAP` with hard cognitive guardrails."""
+        """Choose among `NO_MATCH`, `SAFE_FOLD`, and `FOCUS_MAP` with hard cognitive guardrails."""
         ex = float(cognitive_probs.get("exists", 0.5))
         cl = float(cognitive_probs.get("is_closed", 0.5))
         cf = float(
@@ -897,8 +916,8 @@ class ExpectileSafetyPolicy:
         if ex < self.min_exists_safe or cl < self.min_closed_safe or cf > self.max_conflict_safe:
             return "FOCUS_MAP", (reg_nm, reg_sf)
 
-        # 3. Fold ONLY when upper-expectile regret beats lossless FOCUS_MAP (0.0)
-        if reg_sf < 0.0:
+        # 3. Monotonic safe fold when sharp localized evidence fits inside the requested budget
+        if reg_sf <= 0.0:
             return "SAFE_FOLD", (reg_nm, reg_sf)
         return "FOCUS_MAP", (reg_nm, reg_sf)
 

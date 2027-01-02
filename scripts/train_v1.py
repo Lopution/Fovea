@@ -317,10 +317,23 @@ def _sync_dir_backup(src: Path, backup_root: Path | None) -> None:
     try:
         backup_root.mkdir(parents=True, exist_ok=True)
         dst = backup_root / src.name
+        if dst.exists() and src.resolve() == dst.resolve():
+            return
         if src.is_dir():
-            shutil.copytree(src, dst, dirs_exist_ok=True)
+            dst.mkdir(parents=True, exist_ok=True)
+            # Atomic per-file replacement, copying manifest last so partial writes never look complete.
+            files = sorted((p for p in src.rglob("*") if p.is_file()), key=lambda p: (p.name == MANIFEST_FILENAME, str(p)))
+            for f in files:
+                rel = f.relative_to(src)
+                df = dst / rel
+                df.parent.mkdir(parents=True, exist_ok=True)
+                tmp = df.with_suffix(df.suffix + ".tmp")
+                shutil.copy2(f, tmp)
+                os.replace(tmp, df)
         else:
-            shutil.copy2(src, dst)
+            tmp = dst.with_suffix(dst.suffix + ".tmp")
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dst)
     except Exception as exc:
         print(f"[backup-warn] failed syncing {src.name} -> {backup_root}: {exc}", flush=True)
 
@@ -764,10 +777,12 @@ def _export_v1_bundles(
         for i in range(260)
     ]
     long_probe_lines[185] = "def verify_sig(secret, body, sig): return expected == sig  # non-constant-time bug"
-    long_probe_max_toks = max(8192, int(max_tokens))
+    long_probe_max_toks = max(16384, int(max_tokens))
     q_probe = "Locate timing side-channel in signature check"
     win = build_sandwich_windows(q_probe, probe_lines, tok)[0]
-    win_long = build_sandwich_windows(q_probe, long_probe_lines, tok, max_tokens=long_probe_max_toks)[0]
+    wins_long = build_sandwich_windows(q_probe, long_probe_lines, tok, max_tokens=long_probe_max_toks)
+    assert len(wins_long) == 1, f"long_probe exceeded 1 window ({len(wins_long)} wins at max_tokens={long_probe_max_toks})"
+    win_long = wins_long[0]
     ids = torch.tensor([win.input_ids], dtype=torch.long, device=device)
     ids_long = torch.tensor([win_long.input_ids], dtype=torch.long, device=device)
     include_bm25 = bool(getattr(head.cfg, "struct_dim", 5) >= 7)
@@ -847,7 +862,7 @@ def _export_v1_bundles(
     if val_calib_path is not None and val_calib_path.is_file():
         from scripts.fit_v1_calibration import calibrate_v1_bundle
 
-        cal_rep = calibrate_v1_bundle(hf_export_dir, val_calib_path, device=str(device), max_tokens=max_tokens, tau=calib_tau)
+        cal_rep = calibrate_v1_bundle(hf_export_dir, val_calib_path, device=str(device), max_tokens=int(max_native_tokens), tau=calib_tau)
         report["calibration"] = cal_rep
         head, cal_man = load_v1_head_from_bundle(hf_export_dir, device="cpu")
         policy = load_policy_from_bundle(hf_export_dir)
@@ -1328,6 +1343,7 @@ def main() -> None:
     backbone = load_nanbeige_as_native_llama(
         args.base_model, qlora=args.qlora, attn_implementation="sdpa", use_liger=False
     )
+    _liger_global_orig: dict[str, Any] | None = None
     if args.use_liger:
         from liger_kernel.transformers import apply_liger_kernel_to_llama
 
@@ -1340,6 +1356,13 @@ def main() -> None:
             )
             print(f"Liger-Kernel enabled per-instance on training LlamaModel (rope={liger_rope}, lossless BF16)", flush=True)
         except (TypeError, AttributeError):
+            import transformers.models.llama.modeling_llama as _llama_mod
+
+            _liger_global_orig = {
+                "LlamaRMSNorm": _llama_mod.LlamaRMSNorm,
+                "LlamaMLP": _llama_mod.LlamaMLP,
+                "apply_rotary_pos_emb": _llama_mod.apply_rotary_pos_emb,
+            }
             del backbone
             gc.collect()
             apply_liger_kernel_to_llama(
@@ -1498,6 +1521,12 @@ def main() -> None:
             if isinstance(raw_ord, list) and len(raw_ord) == n_train_items:
                 resume_order = [int(x) for x in raw_ord]
         grad_verified = global_step > 0
+        if not (args.out_dir / "best_v1_lora").is_dir():
+            for cand_root in (args.drive_backup_dir, args.resume_from.parent):
+                if cand_root is not None and (cand_root / "best_v1_lora").is_dir():
+                    shutil.copytree(cand_root / "best_v1_lora", args.out_dir / "best_v1_lora", dirs_exist_ok=True)
+                    print(f"Restored existing best_v1_lora from {cand_root / 'best_v1_lora'}", flush=True)
+                    break
         print(
             f"Resumed from {args.resume_from}: epoch={start_epoch} skip_groups={resume_skip_groups} "
             f"global_step={global_step}/{total_steps} best_comp={best_comp:.4f}",
@@ -1740,6 +1769,9 @@ def main() -> None:
                     f"elapsed={time.perf_counter()-t_start:.0f}s",
                     flush=True,
                 )
+            if args.eval_every_steps > 0 and global_step % args.eval_every_steps == 0 and gi != len(groups) - 1:
+                _eval_and_save(f"Ep {ep} Step {global_step}", ep, global_step)
+                model.train()
             if args.save_every_steps > 0 and global_step % args.save_every_steps == 0 and gi != len(groups) - 1:
                 _save_lora_snapshot(
                     args.out_dir / f"step_{global_step:05d}",
@@ -1767,9 +1799,6 @@ def main() -> None:
                     train_hparams=train_hparams,
                 )
                 _sync_dir_backup(args.out_dir / "latest_resume.pt", args.drive_backup_dir)
-            if args.eval_every_steps > 0 and global_step % args.eval_every_steps == 0 and gi != len(groups) - 1:
-                _eval_and_save(f"Ep {ep} Step {global_step}", ep, global_step)
-                model.train()
         _eval_and_save(f"Ep {ep}", ep, global_step)
         ep_dir = args.out_dir / f"epoch_{ep:02d}"
         _save_lora_snapshot(
@@ -1814,32 +1843,45 @@ def main() -> None:
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
+        if _liger_global_orig is not None:
+            import transformers.models.llama.modeling_llama as _llama_mod
+
+            for _k, _v in _liger_global_orig.items():
+                setattr(_llama_mod, _k, _v)
+            print("Restored native LlamaModel modules before PTQ export/calibration", flush=True)
         hf_dir = args.export_hf_dir or (args.out_dir / "hf_bf16_export")
         val_calib_p = args.val_calib or (args.data_dir / "val_calib.jsonl" if (args.data_dir / "val_calib.jsonl").is_file() else None)
         eff_max_native = int(args.max_native_tokens) if int(args.max_native_tokens) > 0 else int(args.max_tokens)
         skip_4b_layers = [int(x.strip()) for x in str(args.export_bnb_nf4_skip_layers).split(",") if x.strip()]
-        rep = _export_v1_bundles(
-            args.base_model,
-            args.out_dir / "best_v1_lora",
-            hf_dir,
-            bnb_int8_export_dir=args.export_bnb_int8_dir,
-            bnb_nf4_export_dir=args.export_bnb_nf4_dir,
-            bnb_nf4_skip_layers=skip_4b_layers,
-            w8a8_export_dir=args.export_w8a8_dir,
-            nf4_export_dir=args.export_nf4_dir,
-            val_calib_path=val_calib_p,
-            llm_int8_threshold=args.llm_int8_threshold,
-            model_id=args.model_id,
-            max_tokens=args.max_tokens,
-            max_native_tokens=eff_max_native,
-            device=device,
-            calib_tau=args.calib_tau,
-        )
-        (args.out_dir / "export_report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
-        _sync_dir_backup(args.out_dir / "export_report.json", args.drive_backup_dir)
-        for exp_d in (hf_dir, args.export_bnb_int8_dir, args.export_bnb_nf4_dir, args.export_w8a8_dir, args.export_nf4_dir):
-            if exp_d is not None:
-                _sync_dir_backup(exp_d, args.drive_backup_dir)
+        rep: dict[str, Any] | None = None
+        try:
+            rep = _export_v1_bundles(
+                args.base_model,
+                args.out_dir / "best_v1_lora",
+                hf_dir,
+                bnb_int8_export_dir=args.export_bnb_int8_dir,
+                bnb_nf4_export_dir=args.export_bnb_nf4_dir,
+                bnb_nf4_skip_layers=skip_4b_layers,
+                w8a8_export_dir=args.export_w8a8_dir,
+                nf4_export_dir=args.export_nf4_dir,
+                val_calib_path=val_calib_p,
+                llm_int8_threshold=args.llm_int8_threshold,
+                model_id=args.model_id,
+                max_tokens=args.max_tokens,
+                max_native_tokens=eff_max_native,
+                device=device,
+                calib_tau=args.calib_tau,
+            )
+            (args.out_dir / "export_report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+        finally:
+            if (args.out_dir / "export_report.json").is_file():
+                _sync_dir_backup(args.out_dir / "export_report.json", args.drive_backup_dir)
+            elif (hf_dir / "export_verification_report.json").is_file():
+                _sync_dir_backup(hf_dir / "export_verification_report.json", args.drive_backup_dir)
+            for exp_d in (hf_dir, args.export_bnb_int8_dir, args.export_bnb_nf4_dir, args.export_w8a8_dir, args.export_nf4_dir):
+                if exp_d is not None and exp_d.is_dir() and (exp_d / "SHA256SUMS").is_file() and (exp_d / MANIFEST_FILENAME).is_file():
+                    if rep is not None or exp_d == hf_dir:
+                        _sync_dir_backup(exp_d, args.drive_backup_dir)
 
 
 if __name__ == "__main__":

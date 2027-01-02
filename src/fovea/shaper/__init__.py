@@ -1,0 +1,65 @@
+"""Clean, modular, neural-first shaper package modeled on `oh-my-pi/packages/coding-agent/src/spotlight/shape/`."""
+from fovea.shaper.dumps import compact_data_dump
+from fovea.shaper.lines import (
+    AGAIN_CHARS,
+    BARE_DELIM_RE,
+    EXEMPT_DIFF_MAX,
+    FRAME_MARKER_CHARS,
+    LINE_KEEP_CHARS,
+    MARKER_RE,
+    MAX_LINE_CHARS,
+    OUTLINE_WHOLE_MAX,
+    SEEN_MARGIN,
+    SEEN_RUN,
+    SHORT_SEEN_RUN,
+    WITNESS_CHARS,
+    OmpShapeOutput,
+    SourcePeak,
+    cap_line,
+    collapse_carriage_returns,
+    extract_identifiers,
+    extract_words,
+    indent_width,
+    is_diff,
+    is_grid,
+    norm_line,
+    write_spill,
+)
+from fovea.shaper.outline import fold_markdown_doc, outline_source
+from fovea.shaper.test_runs import shape_test_run
+from fovea.shaper.window import collapse_short_seen, shape_window_calibrated
+
+_write_spill = write_spill
+
+__all__ = [
+    "AGAIN_CHARS",
+    "BARE_DELIM_RE",
+    "EXEMPT_DIFF_MAX",
+    "FRAME_MARKER_CHARS",
+    "LINE_KEEP_CHARS",
+    "MARKER_RE",
+    "MAX_LINE_CHARS",
+    "OUTLINE_WHOLE_MAX",
+    "SEEN_MARGIN",
+    "SEEN_RUN",
+    "SHORT_SEEN_RUN",
+    "WITNESS_CHARS",
+    "OmpShapeOutput",
+    "SourcePeak",
+    "_write_spill",
+    "cap_line",
+    "collapse_carriage_returns",
+    "collapse_short_seen",
+    "compact_data_dump",
+    "extract_identifiers",
+    "extract_words",
+    "fold_markdown_doc",
+    "indent_width",
+    "is_diff",
+    "is_grid",
+    "norm_line",
+    "outline_source",
+    "shape_test_run",
+    "shape_window_calibrated",
+    "write_spill",
+]

@@ -114,16 +114,18 @@ def test_omp_shaper_outline_docs_tests_dump() -> None:
     # 4. Lossless JSON dump compaction
     pretty = json.dumps({"items": [{"id": i, "status": "ok", "tags": ["a", "b"]} for i in range(30)]}, indent=2)
     comp = compact_data_dump(pretty)
-    assert comp is not None and len(comp[0]) < len(pretty) * 0.6
+    assert comp is not None and len(comp.shaped_text) < len(pretty) * 0.6
 
-    # 5. Calibrated window shaper + seen dedup
+    # 5. Calibrated window shaper + seen dedup (pure seen run emits `↺ [A-B]`)
     w_lines = [f"2026-12-29T12:00:{i:02d}Z INFO worker_{i % 5} handled request id={i * 17}" for i in range(120)]
+    w_lines[25] = "WARN: pool saturation reached 90% on primary replica"
     w_lines[60] = "ERROR: ConnectionRefusedError while dialing primary replica 10.0.4.12:5432"
     w_lines[61] = "  at DatabasePool.connect (src/db/pool.py:142)"
     w_lines[62] = "  caused by: upstream socket reset after 1500ms timeout"
     w_probs = np.full(120, 0.05, dtype=np.float32)
+    w_probs[25] = 0.90
     w_probs[60:63] = 0.98
-    out_w = shape_window_calibrated(w_lines, w_probs, budget_chars=1200, seen_lines=set(range(10, 30)), number_lines=True)
+    out_w = shape_window_calibrated(w_lines, w_probs, budget_chars=1200, seen_lines=set(range(4, 26)), number_lines=True)
     assert "ConnectionRefusedError" in out_w.shaped_text
     assert "↺ [" in out_w.shaped_text
 
@@ -198,24 +200,36 @@ def test_risk_routing_three_way_no_match_vs_uncertain() -> None:
         text_len=20_000,
         is_explicit_file_read=True,
         intent_hits=2,
-        budget_risk_probs=[0.08, 0.04, 0.02, 0.01],
     )
     assert mode_sf == "safe_fold"
     assert bud_sf == 3000
 
-    # 4. v0.3+/v0.4 budget-aware risk head widens automatically when current 10-15% budget risks missing evidence
-    mode_br, bud_br = resolve_shape_risk_mode(
+    # 4. 4-tier cognitive router: localized closed FOCUS_MAP gets 1.15x cushion, unclosed/conflict widens to uncertain (1.60x)
+    mode_fm, bud_fm = resolve_shape_risk_mode(
         abstain_prob=0.05,
-        safe_fold_prob=0.72,
+        safe_fold_prob=0.40,
         max_logit=3.10,
         budget_chars=3000,
         text_len=25_000,
         is_explicit_file_read=False,
         intent_hits=2,
-        budget_risk_probs=[0.62, 0.41, 0.14, 0.05],  # 10% & 20% risky, 30% safe!
+        engine_mode="FOCUS_MAP",
+        cognitive_probs={"exists": 0.92, "is_closed": 0.88, "conflict_or_override": 0.08},
     )
-    assert mode_br == "uncertain"
-    assert bud_br == 7500  # 30% of 25_000 = 7500 chars!
+    assert mode_fm == "focus_map" and bud_fm == 3450
+
+    mode_unc, bud_unc = resolve_shape_risk_mode(
+        abstain_prob=0.05,
+        safe_fold_prob=0.40,
+        max_logit=3.10,
+        budget_chars=3000,
+        text_len=25_000,
+        is_explicit_file_read=False,
+        intent_hits=2,
+        engine_mode="FOCUS_MAP",
+        cognitive_probs={"exists": 0.92, "is_closed": 0.25, "conflict_or_override": 0.08},
+    )
+    assert mode_unc == "uncertain" and bud_unc == 4800
 
 
 def test_v03_multi_granularity_pooling_and_budget_risk_backprop() -> None:
@@ -528,20 +542,24 @@ def test_p0_boundary_invariants_rerank_budget_risk_and_megaline() -> None:
         assert float(res.line_logits[pos]) == 10.0
         assert pos in res.kept_indices
 
-    # 2. Risk routing never shrinks requested budget on either `uncertain` branch across 600..24000
+    # 2. Risk routing never shrinks requested budget on `uncertain` across 600..24000
     for budget in (600, 3000, 9000, 12000, 18000, 24000):
-        for p_abs in (0.60, 0.10):
+        for cog in (
+            {"exists": 0.35, "is_closed": 0.90, "conflict_or_override": 0.05},
+            {"exists": 0.90, "is_closed": 0.20, "conflict_or_override": 0.05},
+            {"exists": 0.90, "is_closed": 0.90, "conflict_or_override": 0.70},
+        ):
             mode, eff = resolve_shape_risk_mode(
-                abstain_prob=p_abs,
-                safe_fold_prob=0.80,
+                abstain_prob=1.0 - cog["exists"],
+                safe_fold_prob=0.40,
                 max_logit=3.0,
                 budget_chars=budget,
                 text_len=60000,
                 is_explicit_file_read=True,
                 intent_hits=1,
-                budget_risk_probs=[0.6, 0.5, 0.4, 0.3],
+                cognitive_probs=cog,
             )
-            assert mode == "uncertain", f"expected uncertain for budget={budget}, p={p_abs}, got {mode}"
+            assert mode == "uncertain", f"expected uncertain for budget={budget}, cog={cog}, got {mode}"
             assert eff >= budget, f"uncertain shrunk budget {budget} -> {eff}"
     # Verify no_match still compresses aggressively
     nm_mode, nm_eff = resolve_shape_risk_mode(
@@ -964,7 +982,8 @@ def test_pluggable_line_scorer_backends_and_server_decoupling() -> None:
     try:
         state.engine = bm25
         state.backend = "bm25"
-        h = asyncio.run(health())
+        resp = asyncio.run(health(None))  # type: ignore[arg-type]
+        h = json.loads(resp.body.decode("utf-8"))
         assert h["status"] == "ok" and h["backend"] == "bm25" and h["available_exits"] == ["BM25"]
     finally:
         state.engine, state.backend = prev_engine, prev_backend

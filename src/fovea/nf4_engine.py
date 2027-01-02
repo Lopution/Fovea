@@ -427,6 +427,13 @@ class _FoveaBaseEngine:
         head_bidir = max((int(getattr(h.cfg, "bidir_from_layer", 0) or 0) for h in self.heads_by_exit.values()), default=0)
         self.bidir_from_layer = meta_bidir or head_bidir
 
+    @property
+    def supports_offload(self) -> bool:
+        return (
+            not getattr(self, "_is_bnb_int8", False)
+            and self.device.split(":", 1)[0] in ("cuda", "mps", "xpu")
+        )
+
     def offload_resident_to_cpu(self) -> float:
         return 0.0
 
@@ -617,6 +624,8 @@ class _FoveaBaseEngine:
         hop_peak_frac: float = 0.25,
         hop_rel_margin: float = 1.5,
         hop_max_anchors: int = 2,
+        is_explicit_file_read: bool = False,
+        intent_hits: int = 0,
     ) -> CompiledResult:
         if not self._resident_on_gpu:
             self.ensure_resident_on_gpu()
@@ -642,7 +651,14 @@ class _FoveaBaseEngine:
         # if tokenizer is available and the document fits in 1 window, run active_exit directly in 1 pass (never silently downgrade to fast_exit!).
         fast_ex = getattr(self, "fast_exit", "L16")
         deep_ex = getattr(self, "deep_exit", "L22")
-        use_global_rerank = bool(global_rerank and fast_ex in self.heads_by_exit and deep_ex in self.heads_by_exit and n > 64)
+        use_global_rerank = bool(
+            global_rerank
+            and fast_ex != deep_ex
+            and (not getattr(self, "_is_v1_bundle", False))
+            and fast_ex in self.heads_by_exit
+            and deep_ex in self.heads_by_exit
+            and n > 64
+        )
         if use_global_rerank and getattr(self, "tokenizer", None) is not None:
             wl, _ = expand_long_lines(lines, max_line_chars=1200, max_chunks_per_line=(0 if full_line_scan else 16))
             pre_wins = build_sandwich_windows(query, wl, self.tokenizer, source=source, history=history, max_tokens=eff_max_tokens, max_line_chars=1200)
@@ -791,6 +807,11 @@ class _FoveaBaseEngine:
             windows_scored = max(windows_scored, max(1, int(math.ceil(total_toks / max(eff_max_tokens, 1)))))
         v1_probs = getattr(self, "_last_v1_probs", None)
         v1_spans = getattr(self, "_last_v1_spans", ())
+        v1_cog_agg: dict[str, float] | None = (
+            dict(getattr(self, "_last_v1_cog")) if isinstance(getattr(self, "_last_v1_cog", None), dict) else None
+        )
+        win_peak_gap_agg = float(getattr(self, "_last_win_peak_gap", 0.0))
+        base_n_windows = int(getattr(self, "_last_n_windows", 1))
         hops_used = 1
 
         if max_hops > 1 and doc_abs < abstain_thresh and n > 0:
@@ -815,13 +836,43 @@ class _FoveaBaseEngine:
                 hops_used += 1
                 merged = np.maximum(merged, hop_logits)
                 hop_vp = getattr(self, "_last_v1_probs", None)
-                if v1_probs is not None and hop_vp is not None:
+                if v1_probs is not None and hop_vp is not None and len(hop_vp) == len(v1_probs):
                     v1_probs = np.maximum(v1_probs, hop_vp)
                 hop_vs = getattr(self, "_last_v1_spans", None)
                 if hop_vs:
-                    v1_spans = tuple(sorted(set((v1_spans or ()) + tuple(hop_vs))))
+                    raw_sp = sorted(set((v1_spans or ()) + tuple(hop_vs)))
+                    m_sp: list[tuple[int, int]] = []
+                    for sa, sb in raw_sp:
+                        if m_sp and sa <= m_sp[-1][1] + 1:
+                            m_sp[-1] = (m_sp[-1][0], max(m_sp[-1][1], sb))
+                        else:
+                            m_sp.append((sa, sb))
+                    v1_spans = tuple(m_sp)
+                hop_cog = getattr(self, "_last_v1_cog", None)
+                if v1_cog_agg is not None and isinstance(hop_cog, dict):
+                    def _cf_val(d: dict[str, Any]) -> float:
+                        if "conflict_or_override" in d:
+                            return float(d["conflict_or_override"])
+                        return max(float(d.get("override_risk", 0.0)), float(d.get("has_conflict", 0.0)))
+
+                    v1_cog_agg["exists"] = max(float(v1_cog_agg.get("exists", 0.0)), float(hop_cog.get("exists", 0.0)))
+                    v1_cog_agg["is_closed"] = min(float(v1_cog_agg.get("is_closed", 1.0)), float(hop_cog.get("is_closed", 1.0)))
+                    v1_cog_agg["conflict_or_override"] = max(_cf_val(v1_cog_agg), _cf_val(hop_cog))
+                win_peak_gap_agg = max(win_peak_gap_agg, float(getattr(self, "_last_win_peak_gap", 0.0)))
                 doc_abs = min(doc_abs, hop_abs)
-                doc_safe = max(doc_safe, hop_safe)
+                if v1_cog_agg is not None:
+                    agg_cf = (
+                        float(v1_cog_agg["conflict_or_override"])
+                        if "conflict_or_override" in v1_cog_agg
+                        else max(float(v1_cog_agg.get("override_risk", 0.0)), float(v1_cog_agg.get("has_conflict", 0.0)))
+                    )
+                    doc_safe = float(
+                        float(v1_cog_agg.get("exists", 0.0))
+                        * float(v1_cog_agg.get("is_closed", 1.0))
+                        * (1.0 - agg_cf)
+                    )
+                else:
+                    doc_safe = max(doc_safe, hop_safe)
                 doc_esc = max(doc_esc, hop_esc)
                 if hop_brisk is not None and doc_brisk is not None:
                     doc_brisk = [min(a, b) for a, b in zip(doc_brisk, hop_brisk)]
@@ -837,11 +888,11 @@ class _FoveaBaseEngine:
 
         _sync_device(self.device)
         ms = (time.perf_counter() - t0) * 1000.0
-        windows_scored = max(windows_scored, int(getattr(self, "_last_n_windows", 1)))
+        windows_scored = max(windows_scored, base_n_windows)
 
         policy = self.policy_by_exit.get(actual_exit, self.policy_by_exit.get(active_exit, self.policy))
         crc_lam = getattr(self, "crc_lambda", None)
-        v1_cog: dict[str, float] | None = getattr(self, "_last_v1_cog", None)
+        v1_cog: dict[str, float] | None = v1_cog_agg
         safety_pol: ExpectileSafetyPolicy | None = getattr(self, "safety_policy", None)
         if v1_cog is not None and safety_pol is not None and n > 0:
             doc_chars = sum(len(ln) + 1 for ln in lines)
@@ -851,10 +902,15 @@ class _FoveaBaseEngine:
                 n_lines=n,
                 doc_chars=doc_chars,
                 budget_chars=max(1, int(doc_chars * keep_frac)),
-                n_windows=windows_scored,
-                win_peak_gap=float(getattr(self, "_last_win_peak_gap", 0.0)),
+                n_windows=base_n_windows,
+                win_peak_gap=win_peak_gap_agg,
             )
-            r_mode, _ = safety_pol.route(tel, v1_cog)
+            r_mode, _ = safety_pol.route(
+                tel,
+                v1_cog,
+                is_explicit_file_read=is_explicit_file_read,
+                intent_hits=intent_hits,
+            )
             if r_mode == "NO_MATCH":
                 mode = "ABSTAIN"
                 kept = []
@@ -872,10 +928,15 @@ class _FoveaBaseEngine:
                 k = max(1, int(round(n * keep_frac)))
                 top = np.argsort(-merged)[:k].tolist()
                 kept = sorted({j for i in top for j in range(max(0, i - context_pad), min(n, i + context_pad + 1))})
+                v1_cf = (
+                    float(v1_cog["conflict_or_override"])
+                    if "conflict_or_override" in v1_cog
+                    else max(float(v1_cog.get("override_risk", 0.0)), float(v1_cog.get("has_conflict", 0.0)))
+                )
                 safe_cog = (
-                    v1_cog["exists"] >= 0.55
-                    and v1_cog["is_closed"] >= 0.50
-                    and v1_cog["conflict_or_override"] <= 0.35
+                    float(v1_cog.get("exists", 0.0)) >= 0.55
+                    and float(v1_cog.get("is_closed", 0.0)) >= 0.50
+                    and v1_cf <= 0.35
                 )
                 if safe_cog and v1_probs is not None and crc_lam is not None and crc_lam > 0.0:
                     tok_w = np.asarray([max(1.0, len(ln) / 4.0) for ln in lines], dtype=np.float64)
@@ -1511,12 +1572,20 @@ class FoveaHFEngine(_FoveaBaseEngine):
             emb_i8 = self.model_dir / "embed_int8.safetensors"
             lcfg = AutoConfig.from_pretrained(self.model_dir)
             orig_vocab: int | None = None
+            orig_pad: Any = None
+            orig_eos: Any = None
             if self._is_bnb_nf4 and isinstance(getattr(lcfg, "quantization_config", None), dict):
                 lcfg.quantization_config["bnb_4bit_compute_dtype"] = str(self.dtype).replace("torch.", "")
             if emb_i8.is_file() and not _hf_dir_has_embed_weight(self.model_dir):
                 # Avoid a +973 MiB dummy embed_tokens GPU/CPU startup spike before replacing with CPU mmap.
+                # Clear pad_token_id/eos_token_id while vocab_size=1 so models with pad_token_id>=1 (e.g. MiniCPM5-1B)
+                # do not fail nn.Embedding(1, H, padding_idx=1).
                 orig_vocab = int(lcfg.vocab_size)
+                orig_pad = getattr(lcfg, "pad_token_id", None)
+                orig_eos = getattr(lcfg, "eos_token_id", None)
                 lcfg.vocab_size = 1
+                lcfg.pad_token_id = None
+                lcfg.eos_token_id = None
             self.backbone = AutoModel.from_pretrained(
                 self.model_dir,
                 config=lcfg,
@@ -1527,6 +1596,12 @@ class FoveaHFEngine(_FoveaBaseEngine):
             ).eval()
             if orig_vocab is not None:
                 self.backbone.config.vocab_size = orig_vocab
+                self.backbone.config.pad_token_id = orig_pad
+                self.backbone.config.eos_token_id = orig_eos
+                if hasattr(self.backbone, "vocab_size"):
+                    self.backbone.vocab_size = orig_vocab
+                if hasattr(self.backbone, "padding_idx"):
+                    self.backbone.padding_idx = orig_pad
             if emb_i8.is_file():
                 self.backbone.embed_tokens = MmapInt8EmbeddingModule(emb_i8, out_dtype=self.dtype)
                 gc.collect()
